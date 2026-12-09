@@ -25,7 +25,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -58,6 +61,15 @@ import dagger.hilt.android.AndroidEntryPoint
 class MainActivity : ComponentActivity() {
 
     private val roleViewModel: AppRoleViewModel by viewModels()
+    private var pendingArmSovereignMic by mutableStateOf(false)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_ARM_SOVEREIGN_MIC, false)) {
+            pendingArmSovereignMic = true
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
@@ -65,6 +77,9 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
         )
         super.onCreate(savedInstanceState)
+        if (intent?.getBooleanExtra(EXTRA_ARM_SOVEREIGN_MIC, false) == true) {
+            pendingArmSovereignMic = true
+        }
         setContent {
             val role by roleViewModel.selectedRole.collectAsStateWithLifecycle()
 
@@ -135,6 +150,8 @@ class MainActivity : ComponentActivity() {
                             }
                         )
                         AppDeviceRole.SOVEREIGN_VAULT -> SovereignVaultHost(
+                            autoArmMicRequested = pendingArmSovereignMic,
+                            onConsumeAutoArmMic = { pendingArmSovereignMic = false },
                             onStartActivity = { intent -> runCatching { startActivity(intent) } },
                             onOpenRolePicker = {
                                 roleViewModel.selectRole(AppDeviceRole.UNSELECTED)
@@ -144,6 +161,10 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    companion object {
+        const val EXTRA_ARM_SOVEREIGN_MIC = "com.personalai.primary.EXTRA_ARM_SOVEREIGN_MIC"
     }
 }
 
@@ -396,6 +417,8 @@ private fun SecondaryModeHost(
 
 @Composable
 private fun SovereignVaultHost(
+    autoArmMicRequested: Boolean,
+    onConsumeAutoArmMic: () -> Unit,
     onStartActivity: (Intent) -> Unit,
     onOpenRolePicker: () -> Unit,
     viewModel: SovereignVaultViewModel = hiltViewModel()
@@ -410,6 +433,14 @@ private fun SovereignVaultHost(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
         viewModel.onUoaiRegistrationResult(result.resultCode, result.data)
+    }
+
+    LaunchedEffect(autoArmMicRequested) {
+        if (autoArmMicRequested) {
+            onConsumeAutoArmMic()
+            viewModel.clearCaptureError()
+            viewModel.startListening()
+        }
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current

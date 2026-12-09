@@ -2,6 +2,7 @@ package com.personalai.primary.sovereign.ble
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.ActivityManager
 import android.app.ForegroundServiceStartNotAllowedException
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -427,6 +428,8 @@ class SovereignBleHostManager @Inject constructor(
             _hostState.value = _hostState.value.copy(isAdvertising = false, lastHostError = "BLE advertising unsupported")
             return
         }
+        advertiseCallback?.let { prev -> runCatching { leAdv.stopAdvertising(prev) } }
+        advertiseCallback = null
         advertiser = leAdv
 
         val identity = credentialsStore.getOrCreateIdentity()
@@ -702,9 +705,10 @@ class SovereignBleHostManager @Inject constructor(
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     if (connectedDevice?.address == device.address || connectedDevice == null) {
                         resetConnectionSession()
-                        // Restart advertising cleanly in case OEM stack paused it while connected
+                        // Always restart advertising cleanly: many Android 14+ BLE controllers silently
+                        // stop connectable advertising when a GATT link opens without notifying callback.
                         bluetoothAdapter?.takeIf { _hostState.value.isHosting && it.isEnabled }?.let {
-                            if (!_hostState.value.isAdvertising) startAdvertising(it)
+                            startAdvertising(it)
                         }
                     }
                 }
@@ -1083,6 +1087,18 @@ class SovereignBleHostManager @Inject constructor(
                 if (SovereignVaultService.isServiceRunning) {
                     SovereignVaultService.resumeStandby(context)
                     buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, true, message = "Resumed live listening")
+                } else if (!isAppVisibleInForeground()) {
+                    // Android 14+ throws SecurityException inside startForeground(MICROPHONE) when started
+                    // from PROC_STATE_FGS (background). Avoid triggering an ugly error state and instead
+                    // post a 1-tap notification on Sovereign Vault to arm the mic cleanly.
+                    postTapToArmNotification()
+                    buildAck(
+                        envelope.commandId,
+                        CommandType.SV_CONTROL_CAPTURE,
+                        false,
+                        ProtocolErrorCode.SERVICE_NOT_RUNNING,
+                        "Android blocks starting a stopped mic from background. Tap the notification on your Sovereign Vault phone once — then use Pause Mic (Standby) for instant remote resume."
+                    )
                 } else {
                     val startIntent = Intent(context, SovereignVaultService::class.java).apply {
                         action = SovereignVaultService.ACTION_START
@@ -1101,7 +1117,7 @@ class SovereignBleHostManager @Inject constructor(
                                 "Android requires tapping Arm on the Sovereign device once after full Stop. Use Pause Mic for instant remote resume."
                             )
                         } else {
-                            buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, false, ProtocolErrorCode.INTERNAL_ERROR, e.message ?: "Failed starting capture")
+                            buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, false, ProtocolErrorCode.INTERNAL_ERROR, "Unable to start mic on Sovereign Vault.")
                         }
                     }
                 }
@@ -1664,6 +1680,14 @@ class SovereignBleHostManager @Inject constructor(
         return pct to charging
     }
 
+    private fun isAppVisibleInForeground(): Boolean {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (pm != null && !pm.isInteractive) return false
+        val info = ActivityManager.RunningAppProcessInfo()
+        ActivityManager.getMyMemoryState(info)
+        return info.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+    }
+
     private fun postTapToArmNotification() {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
@@ -1679,13 +1703,14 @@ class SovereignBleHostManager @Inject constructor(
             3020,
             Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(MainActivity.EXTRA_ARM_SOVEREIGN_MIC, true)
             },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val notif = NotificationCompat.Builder(context, ARM_PROMPT_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("Primary requested Live Listening")
-            .setContentText("Tap to open Sovereign Vault and tap Start Listening (use Pause Mic for instant remote resume).")
+            .setContentTitle("Tap to Start Sovereign Vault Mic")
+            .setContentText("Your paired phone requested live listening. Tap once to start (use Pause Mic for instant remote resume).")
             .setAutoCancel(true)
             .setContentIntent(openIntent)
             .build()

@@ -1,0 +1,207 @@
+import SunboProtocol
+import SwiftUI
+
+public enum SunboTab: Hashable {
+    case live
+    case ask
+    case secondMind
+    case audio
+    case settings
+}
+
+/// Top-level iOS Sunbo Primary Companion shell:
+/// - Unpaired → `SovereignPairingScreen` (strictly Sovereign Vault role 0x02)
+/// - Paired → Persistent live remote-mic bar + 5-tab workspace (`Live`, `Ask`, `2nd Mind`, `Audio`, `Settings`)
+///   + floating Undo/Notice snackbar + Quick Capture Thought modal.
+public struct RootShellView: View {
+    @Bindable public var controller: RemoteSovereignController
+
+    @State private var selectedTab: SunboTab = .live
+    @State private var secondMindSegment: SecondMindSegment = .vault
+    @State private var showCaptureSheet = false
+
+    public init(controller: RemoteSovereignController) {
+        self.controller = controller
+    }
+
+    public var body: some View {
+        Group {
+            if !controller.isPaired {
+                SovereignPairingScreen(controller: controller)
+            } else {
+                pairedWorkspace
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let banner = controller.banner {
+                toastBanner(banner)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, controller.isPaired ? 64 : 20)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.32, dampingFraction: 0.85), value: controller.banner)
+        .sheet(isPresented: $showCaptureSheet) {
+            QuickCaptureThoughtSheet(isConnected: controller.isReady) { title, content, category, pinned, createTask in
+                controller.captureManualMemory(
+                    title: title,
+                    content: content,
+                    category: category,
+                    pinned: pinned,
+                    createTask: createTask
+                )
+            }
+        }
+    }
+
+    private var pairedWorkspace: some View {
+        VStack(spacing: 0) {
+            if shouldShowTopStatusBar {
+                compactLiveMicBar
+            }
+
+            TabView(selection: $selectedTab) {
+                LiveControlTab(
+                    controller: controller,
+                    onOpenAsk: { selectedTab = .ask },
+                    onOpenSecondMind: { seg in
+                        secondMindSegment = seg
+                        selectedTab = .secondMind
+                    },
+                    onOpenAudio: { tid in
+                        controller.highlightedTranscriptId = tid
+                        selectedTab = .audio
+                    },
+                    onOpenSettings: { selectedTab = .settings },
+                    onOpenCaptureSheet: { showCaptureSheet = true }
+                )
+                .tabItem {
+                    Label("Live", systemImage: "waveform.circle.fill")
+                }
+                .tag(SunboTab.live)
+
+                AskSunboTab(
+                    controller: controller,
+                    onOpenTranscript: { tid in
+                        controller.highlightedTranscriptId = tid
+                        selectedTab = .audio
+                    }
+                )
+                .tabItem {
+                    Label("Ask", systemImage: "sparkles")
+                }
+                .tag(SunboTab.ask)
+
+                SecondMindHubTab(
+                    controller: controller,
+                    selectedSegment: $secondMindSegment,
+                    onOpenTranscript: { tid in
+                        controller.highlightedTranscriptId = tid
+                        selectedTab = .audio
+                    },
+                    onOpenCaptureSheet: { showCaptureSheet = true }
+                )
+                .tabItem {
+                    Label("2nd Mind", systemImage: "brain.head.profile")
+                }
+                .tag(SunboTab.secondMind)
+
+                VaultAudioTab(controller: controller)
+                    .tabItem {
+                        Label("Audio", systemImage: "text.bubble")
+                    }
+                    .tag(SunboTab.audio)
+
+                VaultSettingsTab(controller: controller)
+                    .tabItem {
+                        Label("Settings", systemImage: "gearshape.fill")
+                    }
+                    .tag(SunboTab.settings)
+            }
+            .tint(SunboPalette.heroCoral)
+        }
+        .background(SunboPalette.canvas.ignoresSafeArea())
+    }
+
+    private var shouldShowTopStatusBar: Bool {
+        if selectedTab == .live { return false }
+        if controller.liveStatus?.isListening == true || controller.liveStatus?.isStandby == true {
+            return true
+        }
+        return controller.snapshot.pendingOutboxCount > 0
+    }
+
+    private var compactLiveMicBar: some View {
+        let isListening = controller.liveStatus?.isListening == true
+        let isStandby = controller.liveStatus?.isStandby == true
+
+        return HStack(spacing: 10) {
+            Circle()
+                .fill(isListening ? SunboPalette.emerald : (isStandby ? SunboPalette.amber : SunboPalette.linkBlue))
+                .frame(width: 8, height: 8)
+
+            Text(
+                isListening
+                ? "Sovereign Vault Listening"
+                : (isStandby ? "Vault Mic in Standby" : "\(controller.snapshot.pendingOutboxCount) offline edit(s) queued")
+            )
+            .font(.caption.weight(.bold))
+            .foregroundStyle(SunboPalette.inkPrimary)
+
+            Spacer()
+
+            if controller.isReady && (isListening || isStandby) {
+                Button(isListening ? "Pause" : "Resume") {
+                    controller.controlCapture(isListening ? .pauseStandby : .resumeStandby)
+                }
+                .font(.caption.weight(.bold))
+                .foregroundStyle(isListening ? SunboPalette.amber : SunboPalette.emerald)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(isListening ? SunboPalette.amberSoft : SunboPalette.emeraldSoft)
+                .clipShape(Capsule())
+            } else {
+                Button("Live") { selectedTab = .live }
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(SunboPalette.linkBlue)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(SunboPalette.surface)
+        .overlay(alignment: .bottom) { Divider() }
+    }
+
+    private func toastBanner(_ banner: UndoBannerState) -> some View {
+        HStack(spacing: 12) {
+            Text(banner.message)
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.white)
+                .lineLimit(2)
+
+            Spacer(minLength: 4)
+
+            if let undoLabel = banner.undoActionLabel {
+                Button(undoLabel) {
+                    controller.performBannerUndo()
+                }
+                .font(.footnote.weight(.bold))
+                .foregroundStyle(SunboPalette.goldStar)
+            }
+
+            Button {
+                controller.dismissBanner()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white.opacity(0.75))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(SunboPalette.inkPrimary)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+    }
+}

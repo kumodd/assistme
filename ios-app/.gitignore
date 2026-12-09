@@ -1,0 +1,9 @@
+.build/
+.derivedData/
+.derivedData-ios/
+.derivedData-device/
+SunboProtocol/.build/
+SunboProtocol/.swiftpm/
+SunboPrimary.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+.DS_Store

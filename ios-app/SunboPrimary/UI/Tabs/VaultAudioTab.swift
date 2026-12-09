@@ -1,0 +1,318 @@
+import SunboProtocol
+import SwiftUI
+
+/// Tab 4: Vault Audio & Transcripts — full FTS5 search, remote ASR batch & per-clip triggers,
+/// on-demand encrypted L2CAP WAV streaming into 25 MB temp LRU cache, and remote audio deletion.
+public struct VaultAudioTab: View {
+    @Bindable public var controller: RemoteSovereignController
+
+    @State private var segmentPendingDelete: RemoteSegmentDto?
+
+    private let filterOptions: [(code: String, label: String)] = [
+        ("ALL", "All"),
+        ("PENDING", "Pending"),
+        ("FAILED", "Failed"),
+        ("EN", "English"),
+        ("HI", "Hindi"),
+        ("AUDIO_ONLY", "Has Audio")
+    ]
+
+    public var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                headerArea
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if controller.snapshot.pendingAsrCount > 0 || controller.snapshot.failedAsrCount > 0 {
+                            batchAsrActionsRow
+                        }
+
+                        if controller.highlightedTranscriptId != nil {
+                            HStack {
+                                StatusPill("Showing Cited Source", fg: SunboPalette.heroCoral, bg: SunboPalette.heroCoralSoft, systemImage: "pin.fill")
+                                Spacer()
+                                Button("Clear Highlight") {
+                                    controller.highlightedTranscriptId = nil
+                                }
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(SunboPalette.linkBlue)
+                            }
+                        }
+
+                        if controller.filteredSegments.isEmpty {
+                            MindSurfaceCard(background: SunboPalette.surfaceMuted, borderColor: SunboPalette.borderSubtle) {
+                                Text("No clips match this filter. Clips captured on your Sovereign Vault appear here with zero automatic raw audio transfer.")
+                                    .font(.footnote)
+                                    .foregroundStyle(SunboPalette.inkMuted)
+                            }
+                        } else {
+                            ForEach(controller.filteredSegments) { item in
+                                segmentCard(item)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .padding(.bottom, 28)
+                }
+                .refreshable {
+                    await controller.syncDeltaNow(forceFull: false)
+                    await controller.refreshLiveStatus()
+                }
+            }
+            .background(SunboPalette.canvas.ignoresSafeArea())
+            .navigationBarTitleDisplayMode(.inline)
+            .alert("Delete Raw Audio on Vault?", isPresented: Binding(
+                get: { segmentPendingDelete != nil },
+                set: { if !$0 { segmentPendingDelete = nil } }
+            )) {
+                Button("Delete Raw Audio", role: .destructive) {
+                    if let seg = segmentPendingDelete {
+                        controller.triggerPipeline(.deleteSegmentAudio, segmentId: seg.segmentId)
+                    }
+                    segmentPendingDelete = nil
+                }
+                Button("Cancel", role: .cancel) { segmentPendingDelete = nil }
+            } message: {
+                Text("This permanently deletes the encrypted WAV file on your Sovereign Vault while preserving the transcript and extracted 2nd Mind memories.")
+            }
+        }
+    }
+
+    private var headerArea: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 2) {
+                    StarEyebrowBadge("On-Demand Encrypted L2CAP Audio")
+                    Text("Vault Audio")
+                        .font(.largeTitle.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                }
+                Spacer()
+                StatusPill(
+                    "\(controller.snapshot.activeAudioChunkCount) WAV • \(SunboFormatters.formatStorageBytes(controller.snapshot.activeAudioBytes))",
+                    fg: SunboPalette.linkBlue,
+                    bg: SunboPalette.linkBlueSoft
+                )
+            }
+
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(SunboPalette.inkMuted)
+                TextField("Search transcripts or #clip…", text: $controller.audioSearchQuery)
+                    .font(.subheadline)
+                if !controller.audioSearchQuery.isEmpty {
+                    Button { controller.audioSearchQuery = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(SunboPalette.inkMuted)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(SunboPalette.surface)
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(SunboPalette.border, lineWidth: 1))
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(filterOptions, id: \.code) { opt in
+                        let selected = controller.audioLanguageFilter == opt.code
+                        SoftPillButton(
+                            opt.label,
+                            fg: selected ? .white : SunboPalette.inkSecondary,
+                            bg: selected ? SunboPalette.inkPrimary : SunboPalette.surface,
+                            border: selected ? nil : SunboPalette.border
+                        ) {
+                            controller.audioLanguageFilter = opt.code
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 6)
+    }
+
+    private var batchAsrActionsRow: some View {
+        HStack(spacing: 10) {
+            if controller.snapshot.pendingAsrCount > 0 {
+                SoftPillButton(
+                    "Run Pending ASR (\(controller.snapshot.pendingAsrCount))",
+                    systemImage: "waveform.badge.magnifyingglass",
+                    fg: .white,
+                    bg: SunboPalette.linkBlue,
+                    border: nil,
+                    fullWidth: true,
+                    disabled: !controller.isReady
+                ) {
+                    controller.triggerPipeline(.runPendingAsr)
+                }
+            }
+            if controller.snapshot.failedAsrCount > 0 {
+                SoftPillButton(
+                    "Retry Failed (\(controller.snapshot.failedAsrCount))",
+                    systemImage: "arrow.clockwise",
+                    fg: SunboPalette.heroCoral,
+                    bg: SunboPalette.heroCoralSoft,
+                    border: SunboPalette.heroCoral.opacity(0.3),
+                    fullWidth: true,
+                    disabled: !controller.isReady
+                ) {
+                    controller.triggerPipeline(.retryAllFailedAsr)
+                }
+            }
+        }
+    }
+
+    private func segmentCard(_ item: MirroredSegmentWithTranscript) -> some View {
+        let seg = item.segment
+        let tr = item.transcript
+        let isHighlighted = (tr?.transcriptId != nil && tr?.transcriptId == controller.highlightedTranscriptId)
+        let isPlaying = controller.audioPlayer.playingSegmentId == seg.segmentId
+        let isFetching = controller.fetchingAudioSegmentId == seg.segmentId
+        let isCached = controller.audioPlayer.cachedWavURL(for: seg.segmentId) != nil
+
+        let (asrLabel, asrFg, asrBg): (String, Color, Color) = switch seg.asrStatusName {
+        case "COMPLETED", "DONE": ("Transcribed", SunboPalette.emerald, SunboPalette.emeraldSoft)
+        case "PROCESSING": ("Transcribing…", SunboPalette.linkBlue, SunboPalette.linkBlueSoft)
+        case "FAILED": ("ASR Failed", SunboPalette.heroCoral, SunboPalette.heroCoralSoft)
+        default: ("Pending ASR", SunboPalette.amber, SunboPalette.amberSoft)
+        }
+
+        return MindSurfaceCard(
+            background: isHighlighted ? SunboPalette.heroCoralSoft.opacity(0.35) : SunboPalette.surface,
+            borderColor: isHighlighted ? SunboPalette.heroCoral : SunboPalette.border,
+            padding: 15
+        ) {
+            HStack(spacing: 8) {
+                Text("Clip #\(seg.sequenceNumber)")
+                    .font(.subheadline.weight(.bold).monospacedDigit())
+                    .foregroundStyle(SunboPalette.inkPrimary)
+                StatusPill(asrLabel, fg: asrFg, bg: asrBg)
+                Spacer()
+                Text(SunboFormatters.formatDurationMs(seg.durationMs))
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(SunboPalette.inkSecondary)
+            }
+
+            HStack(spacing: 8) {
+                Text(SunboFormatters.formatTimestampShort(seg.startTimestampMs))
+                if let lang = tr?.language, !lang.isEmpty {
+                    Text("• \(lang.uppercased())")
+                }
+                if let prov = tr?.asrProvider, !prov.isEmpty {
+                    Text("• \(prov)")
+                }
+            }
+            .font(.caption2)
+            .foregroundStyle(SunboPalette.inkMuted)
+
+            if let text = tr?.text, !text.isEmpty {
+                Text(text)
+                    .font(.subheadline)
+                    .foregroundStyle(SunboPalette.inkPrimary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let err = seg.asrError, !err.isEmpty {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(SunboPalette.heroCoral)
+            } else {
+                Text("Waiting for Sovereign Vault ASR pipeline…")
+                    .font(.footnote)
+                    .foregroundStyle(SunboPalette.inkMuted)
+            }
+
+            // On-Demand Playback / Streaming Progress
+            if isFetching {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        ProgressView().controlSize(.mini)
+                        Text("Streaming encrypted WAV over Bluetooth L2CAP… \(Int(controller.fetchingAudioProgress * 100))%")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(SunboPalette.linkBlue)
+                    }
+                    ProgressView(value: Double(controller.fetchingAudioProgress))
+                        .tint(SunboPalette.linkBlue)
+                }
+                .padding(10)
+                .background(SunboPalette.linkBlueSoft.opacity(0.6))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else if isPlaying {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Image(systemName: "speaker.wave.2.fill")
+                            .foregroundStyle(SunboPalette.heroCoral)
+                        Text("Playing clip #\(seg.sequenceNumber)")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(SunboPalette.inkPrimary)
+                        Spacer()
+                        Button("Stop") {
+                            controller.audioPlayer.stop()
+                        }
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(SunboPalette.heroCoral)
+                    }
+                    ProgressView(value: Double(controller.audioPlayer.playbackProgress))
+                        .tint(SunboPalette.heroCoral)
+                }
+                .padding(10)
+                .background(SunboPalette.heroCoralSoft.opacity(0.6))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            Divider()
+
+            HStack(spacing: 10) {
+                if seg.audioDeleted {
+                    StatusPill("Raw Audio Pruned", fg: SunboPalette.inkMuted, bg: SunboPalette.surfaceMuted, systemImage: "checkmark.shield")
+                } else {
+                    SoftPillButton(
+                        isPlaying ? "Stop" : (isCached ? "Play (Cached)" : "Play Over BLE"),
+                        systemImage: isPlaying ? "stop.fill" : "play.fill",
+                        fg: isPlaying ? .white : SunboPalette.linkBlue,
+                        bg: isPlaying ? SunboPalette.heroCoral : SunboPalette.linkBlueSoft,
+                        border: nil,
+                        disabled: isFetching || (!isCached && !controller.isReady)
+                    ) {
+                        controller.togglePlayClip(seg)
+                    }
+                }
+
+                Spacer()
+
+                if !seg.audioDeleted {
+                    Button {
+                        controller.triggerPipeline(.retrySegmentAsr, segmentId: seg.segmentId)
+                    } label: {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(SunboPalette.inkSecondary)
+                            .padding(8)
+                            .background(SunboPalette.tonalPill)
+                            .clipShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!controller.isReady)
+                    .accessibilityLabel("Re-transcribe clip on Sovereign Vault")
+
+                    Button {
+                        segmentPendingDelete = seg
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(SunboPalette.heroCoral)
+                            .padding(8)
+                            .background(SunboPalette.heroCoralSoft)
+                            .clipShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!controller.isReady)
+                    .accessibilityLabel("Delete raw audio on Sovereign Vault")
+                }
+            }
+        }
+    }
+}

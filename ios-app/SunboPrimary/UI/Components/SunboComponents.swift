@@ -1,0 +1,404 @@
+import SunboProtocol
+import SwiftUI
+
+/// 24pt rounded editorial white card with hairline blush border.
+public struct MindSurfaceCard<Content: View>: View {
+    private let background: Color
+    private let borderColor: Color
+    private let padding: CGFloat
+    private let content: () -> Content
+
+    public init(
+        background: Color = SunboPalette.surface,
+        borderColor: Color = SunboPalette.border,
+        padding: CGFloat = 18,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.background = background
+        self.borderColor = borderColor
+        self.padding = padding
+        self.content = content
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            content()
+        }
+        .padding(padding)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(background)
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .stroke(borderColor, lineWidth: 1)
+        )
+    }
+}
+
+/// Compact pill status badge with optional leading dot or SF Symbol.
+public struct StatusPill: View {
+    public let text: String
+    public let fg: Color
+    public let bg: Color
+    public var systemImage: String? = nil
+    public var dot: Bool = false
+
+    public init(
+        _ text: String,
+        fg: Color = SunboPalette.inkSecondary,
+        bg: Color = SunboPalette.tonalPill,
+        systemImage: String? = nil,
+        dot: Bool = false
+    ) {
+        self.text = text
+        self.fg = fg
+        self.bg = bg
+        self.systemImage = systemImage
+        self.dot = dot
+    }
+
+    public var body: some View {
+        HStack(spacing: 5) {
+            if dot {
+                Circle()
+                    .fill(fg)
+                    .frame(width: 7, height: 7)
+            } else if let systemImage {
+                Image(systemName: systemImage)
+                    .font(.caption2.weight(.semibold))
+            }
+            Text(text)
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
+        }
+        .foregroundStyle(fg)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(bg)
+        .clipShape(Capsule())
+    }
+}
+
+/// Editorial soft or filled pill button with tactile response.
+public struct SoftPillButton: View {
+    public let title: String
+    public var systemImage: String? = nil
+    public var fg: Color = SunboPalette.inkPrimary
+    public var bg: Color = SunboPalette.tonalPill
+    public var border: Color? = SunboPalette.tonalPillBorder
+    public var fullWidth: Bool = false
+    public var disabled: Bool = false
+    public let action: () -> Void
+
+    public init(
+        _ title: String,
+        systemImage: String? = nil,
+        fg: Color = SunboPalette.inkPrimary,
+        bg: Color = SunboPalette.tonalPill,
+        border: Color? = SunboPalette.tonalPillBorder,
+        fullWidth: Bool = false,
+        disabled: Bool = false,
+        action: @escaping () -> Void
+    ) {
+        self.title = title
+        self.systemImage = systemImage
+        self.fg = fg
+        self.bg = bg
+        self.border = border
+        self.fullWidth = fullWidth
+        self.disabled = disabled
+        self.action = action
+    }
+
+    public var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.subheadline.weight(.semibold))
+                }
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(disabled ? SunboPalette.inkMuted : fg)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .frame(maxWidth: fullWidth ? .infinity : nil)
+            .background(disabled ? SunboPalette.surfaceMuted : bg)
+            .clipShape(Capsule())
+            .overlay {
+                if let border {
+                    Capsule().stroke(disabled ? SunboPalette.border : border, lineWidth: 1)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+    }
+}
+
+/// Gold-star eyebrow badge matching Sunbo's signature editorial header style.
+public struct StarEyebrowBadge: View {
+    public let text: String
+
+    public init(_ text: String) {
+        self.text = text
+    }
+
+    public var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "sparkle")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(SunboPalette.goldStar)
+            Text(text.uppercased())
+                .font(.caption2.weight(.bold))
+                .tracking(0.8)
+                .foregroundStyle(SunboPalette.inkSecondary)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(SunboPalette.surface)
+        .clipShape(Capsule())
+        .overlay(Capsule().stroke(SunboPalette.border, lineWidth: 1))
+    }
+}
+
+/// Gallery section header with optional trailing action.
+public struct GallerySectionLabel<Trailing: View>: View {
+    public let title: String
+    public var subtitle: String? = nil
+    private let trailing: () -> Trailing
+
+    public init(_ title: String, subtitle: String? = nil, @ViewBuilder trailing: @escaping () -> Trailing) {
+        self.title = title
+        self.subtitle = subtitle
+        self.trailing = trailing
+    }
+
+    public var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(SunboPalette.inkPrimary)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(SunboPalette.inkMuted)
+                }
+            }
+            Spacer()
+            trailing()
+        }
+    }
+}
+
+public extension GallerySectionLabel where Trailing == EmptyView {
+    init(_ title: String, subtitle: String? = nil) {
+        self.init(title, subtitle: subtitle) { EmptyView() }
+    }
+}
+
+/// Compact metric card used in the 2x2 Live overview grid.
+public struct MetricTile: View {
+    public let value: String
+    public let label: String
+    public let systemImage: String
+    public let tint: Color
+    public let tintBg: Color
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Image(systemName: systemImage)
+                    .font(.footnote.weight(.bold))
+                    .foregroundStyle(tint)
+                    .frame(width: 28, height: 28)
+                    .background(tintBg)
+                    .clipShape(Circle())
+                Spacer()
+            }
+            Text(value)
+                .font(.title2.weight(.bold).monospacedDigit())
+                .foregroundStyle(SunboPalette.inkPrimary)
+            Text(label)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(SunboPalette.inkSecondary)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(SunboPalette.surface)
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(SunboPalette.border, lineWidth: 1)
+        )
+    }
+}
+
+/// Renders structured Markdown headings, bullets, and inline styling cleanly in SwiftUI.
+public struct MarkdownBlockText: View {
+    public let text: String
+    public var font: Font = .body
+
+    public init(_ text: String, font: Font = .body) {
+        self.text = text
+        self.font = font
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty {
+                    Spacer().frame(height: 2)
+                } else if trimmed.hasPrefix("### ") {
+                    Text(inlineAttributed(String(trimmed.dropFirst(4))))
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                        .padding(.top, 4)
+                } else if trimmed.hasPrefix("## ") {
+                    Text(inlineAttributed(String(trimmed.dropFirst(3))))
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                        .padding(.top, 6)
+                } else if trimmed.hasPrefix("# ") {
+                    Text(inlineAttributed(String(trimmed.dropFirst(2))))
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                        .padding(.top, 6)
+                } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
+                    HStack(alignment: .top, spacing: 8) {
+                        Text("•")
+                            .font(font.weight(.bold))
+                            .foregroundStyle(SunboPalette.heroCoral)
+                        Text(inlineAttributed(String(trimmed.dropFirst(2))))
+                            .font(font)
+                            .foregroundStyle(SunboPalette.inkPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } else {
+                    Text(inlineAttributed(trimmed))
+                        .font(font)
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .textSelection(.enabled)
+    }
+
+    private var lines: [String] {
+        text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+    }
+
+    private func inlineAttributed(_ raw: String) -> AttributedString {
+        (try? AttributedString(
+            markdown: raw,
+            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        )) ?? AttributedString(raw)
+    }
+}
+
+/// Priority indicator pill for tasks.
+public struct PriorityBadge: View {
+    public let priority: Int
+
+    public var body: some View {
+        let (label, fg, bg): (String, Color, Color) = switch priority {
+        case 3...: ("High", SunboPalette.heroCoral, SunboPalette.heroCoralSoft)
+        case 2: ("Medium", SunboPalette.amber, SunboPalette.amberSoft)
+        default: ("Normal", SunboPalette.linkBlue, SunboPalette.linkBlueSoft)
+        }
+        StatusPill(label, fg: fg, bg: bg)
+    }
+}
+
+/// Bluetooth link badge used across headers and settings.
+public struct BleStateBadge: View {
+    public let state: BleConnectionState
+
+    public var body: some View {
+        let (label, fg, bg): (String, Color, Color) = switch state {
+        case .ready: ("Connected", SunboPalette.emerald, SunboPalette.emeraldSoft)
+        case .synchronizing: ("Syncing", SunboPalette.linkBlue, SunboPalette.linkBlueSoft)
+        case .connecting, .connected, .authenticating: ("Connecting", SunboPalette.amber, SunboPalette.amberSoft)
+        case .syncError: ("Sync Retry", SunboPalette.heroCoral, SunboPalette.heroCoralSoft)
+        case .disconnected: ("Offline", SunboPalette.inkMuted, SunboPalette.tonalPill)
+        }
+        StatusPill(label, fg: fg, bg: bg, dot: true)
+    }
+}
+
+/// Reusable modal sheet to capture a manual thought into Sovereign Vault (with offline outbox fallback).
+public struct QuickCaptureThoughtSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    public let isConnected: Bool
+    public let onSave: (_ title: String, _ content: String, _ category: String, _ pinned: Bool, _ createTask: Bool) -> Void
+
+    @State private var title: String = ""
+    @State private var content: String = ""
+    @State private var category: String = "FACT"
+    @State private var pinned: Bool = false
+    @State private var createTask: Bool = false
+
+    private let categories = ["FACT", "IDEA", "DECISION", "ACTION_ITEM", "MEETING", "PERSON", "NOTE"]
+
+    public var body: some View {
+        NavigationStack {
+            Form {
+                if !isConnected {
+                    Section {
+                        Label(
+                            "Offline mode — your thought will save locally and sync automatically once Bluetooth reconnects.",
+                            systemImage: "clock.arrow.circlepath"
+                        )
+                        .font(.footnote)
+                        .foregroundStyle(SunboPalette.amber)
+                    }
+                }
+
+                Section("Thought Details") {
+                    TextField("Headline or title", text: $title)
+                    TextField("Details, context, or quote…", text: $content, axis: .vertical)
+                        .lineLimit(4...8)
+                }
+
+                Section("Category & Options") {
+                    Picker("Category", selection: $category) {
+                        ForEach(categories, id: \.self) { cat in
+                            Text(SunboFormatters.formatHumanEnum(cat)).tag(cat)
+                        }
+                    }
+                    Toggle("Pin to top of Vault", isOn: $pinned)
+                    Toggle("Also create a follow-up Task", isOn: $createTask)
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(SunboPalette.canvas)
+            .navigationTitle("Capture Thought")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let cleanContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let finalTitle = cleanTitle.isEmpty ? String(cleanContent.prefix(48)) : cleanTitle
+                        let finalContent = cleanContent.isEmpty ? finalTitle : cleanContent
+                        onSave(finalTitle, finalContent, category, pinned, createTask)
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(
+                        title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        && content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
+                }
+            }
+        }
+    }
+}

@@ -16,6 +16,7 @@ import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.personalai.primary.MainActivity
 import com.personalai.primary.sovereign.SovereignSettingsRepository
+import com.personalai.primary.sync.PrimarySyncService
 import com.personalai.protocol.BleConnectionState
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.Job
@@ -54,6 +55,9 @@ class SovereignBleHostService : LifecycleService() {
         }
 
         lifecycleScope.launch { sovereignSettingsRepo.setRemoteBleHostEnabled(true) }
+        if (PrimarySyncService.isServiceRunning) {
+            PrimarySyncService.stop(this)
+        }
 
         val initial = buildNotification(
             hostState = hostManager.hostState.value,

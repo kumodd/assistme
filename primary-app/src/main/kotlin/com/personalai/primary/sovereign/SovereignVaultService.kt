@@ -129,14 +129,24 @@ class SovereignVaultService : LifecycleService() {
                 fgsType
             )
         } catch (e: SecurityException) {
-            stateMachine.dispatch(SovereignCaptureEvent.ErrorOccurred("Microphone FGS denied: ${e.message}"))
+            Log.w(TAG, "Microphone FGS denied by Android OS: ${e.message}")
+            val raw = e.message.orEmpty()
+            val friendly = if (raw.contains("eligible state", ignoreCase = true) ||
+                raw.contains("FOREGROUND_SERVICE_MICROPHONE", ignoreCase = true)
+            ) {
+                "Android requires opening Sunbo on this phone once to start the mic. Use Pause Mic (Standby) for instant remote resume."
+            } else {
+                "Microphone permission or foreground access was denied. Tap Start Listening while Sunbo is open."
+            }
+            stateMachine.dispatch(SovereignCaptureEvent.ErrorOccurred(friendly))
             stopSelf()
             return
         } catch (e: Throwable) {
+            Log.w(TAG, "Unable to start foreground capture: ${e.message}")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
-                stateMachine.dispatch(SovereignCaptureEvent.ErrorOccurred("Android requires tapping Start Listening inside the app."))
+                stateMachine.dispatch(SovereignCaptureEvent.ErrorOccurred("Android requires tapping Start Listening while Sunbo is open."))
             } else {
-                stateMachine.dispatch(SovereignCaptureEvent.ErrorOccurred("Unable to start foreground capture: ${e.message}"))
+                stateMachine.dispatch(SovereignCaptureEvent.ErrorOccurred("Unable to start live listening. Tap Start Listening again."))
             }
             stopSelf()
             return

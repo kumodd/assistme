@@ -1,0 +1,295 @@
+import CoreBluetooth
+import SunboProtocol
+import SwiftUI
+
+/// First-launch & unpair screen for discovering and pairing strictly with an Android **Sovereign Vault** host.
+/// Filters out Secondary Recorders at the CoreBluetooth advertisement layer (`role == 0x02`).
+public struct SovereignPairingScreen: View {
+    @Bindable public var controller: RemoteSovereignController
+
+    public init(controller: RemoteSovereignController) {
+        self.controller = controller
+    }
+
+    public var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    heroHeader
+
+                    if let sas = controller.pendingSas {
+                        sasVerificationCard(sas)
+                    } else {
+                        bluetoothStatusBanner
+                        discoveryCard
+                        howToPairCard
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 16)
+            }
+            .background(SunboPalette.canvas.ignoresSafeArea())
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
+    private var heroHeader: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            StarEyebrowBadge("Sunbo • iPhone Primary Companion")
+
+            Text("Connect to your\nSovereign Vault")
+                .font(.largeTitle.weight(.bold))
+                .foregroundStyle(SunboPalette.inkPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("All audio capture, transcription, memory extraction, and Gemma 4 reasoning stay private on your Android Sovereign Vault. Your iPhone controls and reads it over encrypted Bluetooth.")
+                .font(.subheadline)
+                .foregroundStyle(SunboPalette.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.top, 4)
+    }
+
+    @ViewBuilder
+    private var bluetoothStatusBanner: some View {
+        if controller.bluetoothState == .poweredOff {
+            MindSurfaceCard(background: SunboPalette.amberSoft, borderColor: SunboPalette.amber.opacity(0.25)) {
+                HStack(spacing: 12) {
+                    Image(systemName: "bolt.horizontal.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(SunboPalette.amber)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Bluetooth is Off")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(SunboPalette.inkPrimary)
+                        Text("Turn on Bluetooth in Control Center or Settings to discover your Sovereign Vault.")
+                            .font(.caption)
+                            .foregroundStyle(SunboPalette.inkSecondary)
+                    }
+                }
+            }
+        } else if controller.bluetoothState == .unauthorized {
+            MindSurfaceCard(background: SunboPalette.heroCoralSoft, borderColor: SunboPalette.heroCoral.opacity(0.25)) {
+                HStack(spacing: 12) {
+                    Image(systemName: "hand.raised.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(SunboPalette.heroCoral)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Bluetooth Permission Needed")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(SunboPalette.inkPrimary)
+                        Text("Allow Sunbo to use Bluetooth in iOS Settings → Sunbo to link with your Sovereign Vault.")
+                            .font(.caption)
+                            .foregroundStyle(SunboPalette.inkSecondary)
+                    }
+                }
+            }
+        }
+
+        if let err = controller.lastBleError, !err.isEmpty {
+            MindSurfaceCard(background: SunboPalette.heroCoralSoft, borderColor: SunboPalette.heroCoral.opacity(0.3), padding: 14) {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(SunboPalette.heroCoral)
+                    Text(err)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                }
+            }
+        }
+    }
+
+    private var discoveryCard: some View {
+        MindSurfaceCard {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Nearby Sovereign Vaults")
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                    Text(controller.isScanning ? "Scanning for Sovereign Vault beacons…" : "Only Sovereign Vault devices (0x02) appear here")
+                        .font(.caption)
+                        .foregroundStyle(SunboPalette.inkMuted)
+                }
+                Spacer()
+                if controller.isScanning {
+                    ProgressView()
+                        .tint(SunboPalette.heroCoral)
+                }
+            }
+
+            HStack(spacing: 10) {
+                SoftPillButton(
+                    controller.isScanning ? "Stop Scan" : "Scan for Vault",
+                    systemImage: controller.isScanning ? "stop.fill" : "dot.radiowaves.left.and.right",
+                    fg: .white,
+                    bg: controller.isScanning ? SunboPalette.inkPrimary : SunboPalette.heroCoral,
+                    border: nil,
+                    fullWidth: true,
+                    disabled: controller.bluetoothState == .poweredOff || controller.bluetoothState == .unauthorized
+                ) {
+                    if controller.isScanning {
+                        controller.stopScan()
+                    } else {
+                        controller.startScan()
+                    }
+                }
+            }
+
+            if controller.discoveredVaults.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "antenna.radiowaves.left.and.right")
+                        .font(.title2)
+                        .foregroundStyle(SunboPalette.inkMuted.opacity(0.6))
+                    Text(controller.isScanning
+                         ? "Listening for your Android Sovereign Vault…"
+                         : "Tap \"Scan for Vault\" while your Android Sovereign Vault has its Pairing Window open.")
+                        .font(.footnote)
+                        .foregroundStyle(SunboPalette.inkMuted)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 18)
+                .background(SunboPalette.surfaceMuted)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            } else {
+                VStack(spacing: 10) {
+                    ForEach(controller.discoveredVaults) { vault in
+                        discoveredVaultRow(vault)
+                    }
+                }
+            }
+        }
+    }
+
+    private func discoveredVaultRow(_ vault: DiscoveredSovereignVault) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "cpu.fill")
+                .font(.title3)
+                .foregroundStyle(SunboPalette.heroCoral)
+                .frame(width: 42, height: 42)
+                .background(SunboPalette.heroCoralSoft)
+                .clipShape(Circle())
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(vault.name)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(SunboPalette.inkPrimary)
+                HStack(spacing: 6) {
+                    StatusPill("Sovereign Vault • AI", fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft)
+                    Text("\(vault.rssi) dBm")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(SunboPalette.inkMuted)
+                }
+                if let tag = vault.deviceTagHex {
+                    Text("Tag \(tag.prefix(8).uppercased())")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(SunboPalette.inkMuted)
+                }
+            }
+
+            Spacer()
+
+            SoftPillButton(
+                "Pair",
+                fg: .white,
+                bg: SunboPalette.linkBlue,
+                border: nil
+            ) {
+                controller.beginPairing(vault)
+            }
+        }
+        .padding(12)
+        .background(SunboPalette.surfaceMuted)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(SunboPalette.borderSubtle, lineWidth: 1)
+        )
+    }
+
+    private func sasVerificationCard(_ sas: PendingSovereignSas) -> some View {
+        MindSurfaceCard(background: SunboPalette.surface, borderColor: SunboPalette.emerald.opacity(0.45)) {
+            HStack(spacing: 10) {
+                Image(systemName: "lock.shield.fill")
+                    .font(.title2)
+                    .foregroundStyle(SunboPalette.emerald)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Verify 6-Digit Security Code")
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                    Text("Confirm this code matches \(sas.serverDeviceName)")
+                        .font(.caption)
+                        .foregroundStyle(SunboPalette.inkSecondary)
+                }
+            }
+
+            Text(formattedSas(sas.sasCode))
+                .font(.system(size: 40, weight: .bold, design: .monospaced))
+                .tracking(6)
+                .foregroundStyle(SunboPalette.inkPrimary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 20)
+                .background(SunboPalette.emeraldSoft)
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+
+            Text("ECDH P-256 + HKDF-SHA256 Master Key will be stored strictly in this iPhone's hardware Keychain (never synced to iCloud).")
+                .font(.caption)
+                .foregroundStyle(SunboPalette.inkSecondary)
+
+            HStack(spacing: 10) {
+                SoftPillButton("Cancel", fg: SunboPalette.inkSecondary, bg: SunboPalette.tonalPill, fullWidth: true) {
+                    controller.cancelPendingPairing()
+                }
+                SoftPillButton("Codes Match • Pair", systemImage: "checkmark.shield.fill", fg: .white, bg: SunboPalette.emerald, border: nil, fullWidth: true) {
+                    controller.confirmSasAndSavePairing()
+                }
+            }
+        }
+    }
+
+    private var howToPairCard: some View {
+        MindSurfaceCard(background: SunboPalette.surfaceMuted, borderColor: SunboPalette.borderSubtle) {
+            Text("How to Pair in 15 Seconds")
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(SunboPalette.inkPrimary)
+
+            VStack(alignment: .leading, spacing: 10) {
+                stepRow(number: "1", text: "On your Android phone running Sunbo in Sovereign Vault role, open Settings → Remote Primary Bluetooth.")
+                stepRow(number: "2", text: "Enable Remote Control Host and tap Open Pairing Window (3 min).")
+                stepRow(number: "3", text: "Tap Scan for Vault above, select your Sovereign Vault, and confirm the matching 6-digit code on both phones.")
+            }
+
+            Divider()
+
+            HStack(spacing: 8) {
+                Image(systemName: "lock.fill")
+                    .font(.caption)
+                    .foregroundStyle(SunboPalette.emerald)
+                Text("100% Local Encrypted Bluetooth • Zero Cloud Servers • No Local Recording on iPhone")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(SunboPalette.inkMuted)
+            }
+        }
+    }
+
+    private func stepRow(number: String, text: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text(number)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(SunboPalette.heroCoral)
+                .frame(width: 22, height: 22)
+                .background(SunboPalette.heroCoralSoft)
+                .clipShape(Circle())
+            Text(text)
+                .font(.footnote)
+                .foregroundStyle(SunboPalette.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func formattedSas(_ code: String) -> String {
+        guard code.count == 6 else { return code }
+        let idx = code.index(code.startIndex, offsetBy: 3)
+        return "\(code[..<idx]) \(code[idx...])"
+    }
+}

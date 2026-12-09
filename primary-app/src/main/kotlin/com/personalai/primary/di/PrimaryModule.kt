@@ -6,8 +6,11 @@ import com.personalai.primary.data.db.CommandAuditDao
 import com.personalai.primary.data.db.MemoryDao
 import com.personalai.primary.data.db.PairedRecorderDao
 import com.personalai.primary.data.db.PrimaryDatabase
+import com.personalai.primary.data.db.SovereignSyncDao
 import com.personalai.primary.data.db.SyncedContentDao
 import com.personalai.primary.data.db.TranscriptDao
+import com.personalai.primary.remote.SovereignMirrorDao
+import com.personalai.primary.remote.SovereignMirrorDatabase
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -33,7 +36,8 @@ object PrimaryModule {
                 PrimaryDatabase.MIGRATION_1_2,
                 PrimaryDatabase.MIGRATION_2_3,
                 PrimaryDatabase.MIGRATION_3_4,
-                PrimaryDatabase.MIGRATION_4_5
+                PrimaryDatabase.MIGRATION_4_5,
+                PrimaryDatabase.MIGRATION_5_6
             )
             .build()
     }
@@ -52,6 +56,24 @@ object PrimaryModule {
 
     @Provides
     fun provideMemoryDao(db: PrimaryDatabase): MemoryDao = db.memoryDao()
+
+    @Provides
+    fun provideSovereignSyncDao(db: PrimaryDatabase): SovereignSyncDao = db.sovereignSyncDao()
+
+    @Provides
+    @Singleton
+    fun provideSovereignMirrorDatabase(@ApplicationContext context: Context): SovereignMirrorDatabase {
+        return Room.databaseBuilder(
+            context,
+            SovereignMirrorDatabase::class.java,
+            "sovereign_mirror_db"
+        )
+            .fallbackToDestructiveMigration()
+            .build()
+    }
+
+    @Provides
+    fun provideSovereignMirrorDao(db: SovereignMirrorDatabase): SovereignMirrorDao = db.mirrorDao()
 
     @Provides
     @Singleton

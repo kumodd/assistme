@@ -1,0 +1,1723 @@
+package com.personalai.primary.sovereign.ble
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.ForegroundServiceStartNotAllowedException
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothGattServer
+import android.bluetooth.BluetoothGattServerCallback
+import android.bluetooth.BluetoothGattService
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.bluetooth.le.AdvertiseCallback
+import android.bluetooth.le.AdvertiseData
+import android.bluetooth.le.AdvertiseSettings
+import android.bluetooth.le.BluetoothLeAdvertiser
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.os.BatteryManager
+import android.os.Build
+import android.os.ParcelUuid
+import android.os.PowerManager
+import android.os.StatFs
+import android.os.SystemClock
+import android.util.Base64
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.personalai.primary.MainActivity
+import com.personalai.primary.asr.AsrLanguageMode
+import com.personalai.primary.asr.UoaiAsrScript
+import com.personalai.primary.audio.AudioRetentionManager
+import com.personalai.primary.audio.AudioRetentionPolicy
+import com.personalai.primary.data.db.AsrProcessingStatus
+import com.personalai.primary.data.db.MemoryDao
+import com.personalai.primary.data.db.SummaryType
+import com.personalai.primary.data.db.SyncedContentDao
+import com.personalai.primary.data.prefs.PrimarySettingsRepository
+import com.personalai.primary.memory.LlmProviderType
+import com.personalai.primary.memory.MemoryCoordinator
+import com.personalai.primary.memory.SecondMindInsightsEngine
+import com.personalai.primary.memory.uoai.UoaiClient
+import com.personalai.primary.memory.uoai.UoaiConnectionState
+import com.personalai.primary.sovereign.SovereignCaptureEvent
+import com.personalai.primary.sovereign.SovereignPipelineCoordinator
+import com.personalai.primary.sovereign.SovereignRoomCommandDedupeStore
+import com.personalai.primary.sovereign.SovereignSettingsRepository
+import com.personalai.primary.sovereign.SovereignStateMachine
+import com.personalai.primary.sovereign.SovereignVaultService
+import com.personalai.primary.sovereign.SovereignVaultSyncExporter
+import com.personalai.protocol.AcknowledgementPayload
+import com.personalai.protocol.AuthChallengePayload
+import com.personalai.protocol.AuthVerifyPayload
+import com.personalai.protocol.AudioSourcePreset
+import com.personalai.protocol.BleChunkFraming
+import com.personalai.protocol.BleConnectionState
+import com.personalai.protocol.BleMessageType
+import com.personalai.protocol.BleProtocolConstants
+import com.personalai.protocol.CommandReplayGuard
+import com.personalai.protocol.CommandType
+import com.personalai.protocol.CommandValidationResult
+import com.personalai.protocol.DeviceInfoPayload
+import com.personalai.protocol.FetchSegmentChunkRequestPayload
+import com.personalai.protocol.FetchSegmentChunkResponsePayload
+import com.personalai.protocol.MessageIdGenerator
+import com.personalai.protocol.PacketReassembler
+import com.personalai.protocol.PairingExchangeRequestPayload
+import com.personalai.protocol.PairingExchangeResponsePayload
+import com.personalai.protocol.PeerRoleType
+import com.personalai.protocol.PingPayload
+import com.personalai.protocol.PingResponsePayload
+import com.personalai.protocol.ProtocolCrypto
+import com.personalai.protocol.ProtocolEnvelope
+import com.personalai.protocol.ProtocolErrorCode
+import com.personalai.protocol.RecorderState
+import com.personalai.protocol.SessionKeys
+import com.personalai.protocol.SovereignAskCancelPayload
+import com.personalai.protocol.SovereignAskRequestPayload
+import com.personalai.protocol.SovereignAskStreamEventPayload
+import com.personalai.protocol.SovereignCaptureAction
+import com.personalai.protocol.SovereignCaptureControlPayload
+import com.personalai.protocol.SovereignCitedSourceDto
+import com.personalai.protocol.SovereignConfigUpdatePayload
+import com.personalai.protocol.SovereignFetchAudioRequestPayload
+import com.personalai.protocol.SovereignFetchAudioResponsePayload
+import com.personalai.protocol.SovereignL2capFraming
+import com.personalai.protocol.SovereignLiveCaptionPayload
+import com.personalai.protocol.SovereignLiveStatusPayload
+import com.personalai.protocol.SovereignMutationAckData
+import com.personalai.protocol.SovereignPipelineAction
+import com.personalai.protocol.SovereignPipelineTriggerPayload
+import com.personalai.protocol.SovereignReportRequestPayload
+import com.personalai.protocol.SovereignReportResponsePayload
+import com.personalai.protocol.SovereignReportType
+import com.personalai.protocol.SovereignSyncDeltaRequestPayload
+import com.personalai.protocol.SovereignSyncDeltaResponsePayload
+import com.personalai.protocol.SovereignVaultMutationPayload
+import com.personalai.protocol.StatusEventType
+import com.personalai.protocol.SyncTransportMode
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.security.SecureRandom
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import javax.inject.Inject
+import javax.inject.Singleton
+
+data class SovereignBleHostRuntimeState(
+    val isHosting: Boolean = false,
+    val isAdvertising: Boolean = false,
+    val bleState: BleConnectionState = BleConnectionState.DISCONNECTED,
+    val connectedDeviceAddress: String? = null,
+    val negotiatedMtu: Int = BleChunkFraming.MIN_ATT_MTU,
+    val lastHostError: String? = null
+)
+
+/**
+ * Sovereign Vault BLE GATT Server & Encrypted Command Dispatcher.
+ *
+ * Allows a paired Primary phone to remotely control Sovereign Vault's Live capture, stream
+ * Priority-1 Ask Sunbo responses from UOAI Gemma 4, and sync/mutate the 2nd Mind vault — while
+ * keeping 100% of audio processing & AI inference strictly on this Sovereign Vault device.
+ */
+@OptIn(FlowPreview::class)
+@Singleton
+class SovereignBleHostManager @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val stateMachine: SovereignStateMachine,
+    private val pipelineCoordinator: SovereignPipelineCoordinator,
+    private val sovereignSettingsRepo: SovereignSettingsRepository,
+    private val primarySettingsRepo: PrimarySettingsRepository,
+    private val syncedContentDao: SyncedContentDao,
+    private val memoryDao: MemoryDao,
+    private val memoryCoordinator: MemoryCoordinator,
+    private val audioRetentionManager: AudioRetentionManager,
+    private val uoaiClient: UoaiClient,
+    private val syncExporter: SovereignVaultSyncExporter,
+    private val credentialsStore: SovereignBleCredentialsStore,
+    private val dedupeStore: SovereignRoomCommandDedupeStore,
+    private val l2capServer: SovereignL2capServer
+) {
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val secureRandom = SecureRandom()
+    private val msgIdGenerator = MessageIdGenerator()
+    private val reassembler = PacketReassembler()
+    private val replayGuard = CommandReplayGuard(dedupeStore)
+    private val notifyMutex = Mutex()
+    private val hostStartElapsedMs = SystemClock.elapsedRealtime()
+    private val lastAuthChallengeElapsedMs = AtomicLong(0L)
+
+    private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+    private val bluetoothAdapter: BluetoothAdapter? get() = bluetoothManager.adapter
+
+    private val _hostState = MutableStateFlow(SovereignBleHostRuntimeState())
+    val hostState: StateFlow<SovereignBleHostRuntimeState> = _hostState.asStateFlow()
+
+    val pairingState: StateFlow<SovereignBlePairingUiState> = credentialsStore.uiState
+
+    private var gattServer: BluetoothGattServer? = null
+    private var advertiser: BluetoothLeAdvertiser? = null
+    private var advertiseCallback: AdvertiseCallback? = null
+    private var receiverRegistered = false
+
+    private var connectedDevice: BluetoothDevice? = null
+    private var negotiatedMtu: Int = BleChunkFraming.MIN_ATT_MTU
+    private val cccdSubscriptions = mutableSetOf<UUID>()
+
+    private var currentChallengeNonce: ByteArray? = null
+    private var currentSessionKeys: SessionKeys? = null
+    private var currentSessionContext: ByteArray = ByteArray(0)
+
+    private lateinit var charCommand: BluetoothGattCharacteristic
+    private lateinit var charStatus: BluetoothGattCharacteristic
+    private lateinit var charConfig: BluetoothGattCharacteristic
+    private lateinit var charAck: BluetoothGattCharacteristic
+    private lateinit var charSync: BluetoothGattCharacteristic
+    private lateinit var charDeviceInfo: BluetoothGattCharacteristic
+
+    private data class OutgoingNotify(
+        val device: BluetoothDevice,
+        val characteristic: BluetoothGattCharacteristic,
+        val frame: ByteArray
+    )
+
+    private var notifyChannel = Channel<OutgoingNotify>(capacity = 256)
+    private var notifyWorkerJob: Job? = null
+    private var notifySentDeferred: CompletableDeferred<Int>? = null
+    private var statusPushJob: Job? = null
+    private var captionPushJob: Job? = null
+    private var revisionPushJob: Job? = null
+    private val activeAskJobs = ConcurrentHashMap<String, Job>()
+
+    private val btReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context, intent: Intent) {
+            if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
+                val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                when (state) {
+                    BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> {
+                        resetConnectionSession()
+                        _hostState.value = _hostState.value.copy(
+                            isAdvertising = false,
+                            bleState = BleConnectionState.DISCONNECTED,
+                            lastHostError = "Bluetooth turned off — waiting for radio"
+                        )
+                    }
+                    BluetoothAdapter.STATE_ON -> {
+                        if (_hostState.value.isHosting) {
+                            scope.launch {
+                                stopHostingInternal(keepHostingFlag = true)
+                                startHosting()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun hasBleHostPermissions(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_ADVERTISE) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun startHosting(): Result<Unit> {
+        if (_hostState.value.isHosting && gattServer != null) return Result.success(Unit)
+        val adapter = bluetoothAdapter ?: return Result.failure(IllegalStateException("Bluetooth hardware unavailable"))
+        if (!adapter.isEnabled) return Result.failure(IllegalStateException("Bluetooth is turned off"))
+        if (!hasBleHostPermissions()) {
+            return Result.failure(SecurityException("Grant Bluetooth Connect & Advertise permissions first"))
+        }
+
+        credentialsStore.getOrCreateIdentity()
+        registerBtReceiver()
+        startNotifyWorker()
+
+        val server = bluetoothManager.openGattServer(context, gattCallback)
+            ?: return Result.failure(IllegalStateException("Unable to open BluetoothGattServer"))
+        gattServer = server
+
+        if (!server.addService(buildGattService())) {
+            runCatching { server.close() }
+            gattServer = null
+            return Result.failure(IllegalStateException("Failed adding Sovereign BLE GATT service"))
+        }
+
+        startAdvertising(adapter)
+        startLiveObservers()
+
+        _hostState.value = _hostState.value.copy(
+            isHosting = true,
+            bleState = if (connectedDevice != null) _hostState.value.bleState else BleConnectionState.DISCONNECTED,
+            lastHostError = null
+        )
+        return Result.success(Unit)
+    }
+
+    @SuppressLint("MissingPermission")
+    fun stopHosting() {
+        stopHostingInternal(keepHostingFlag = false)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun stopHostingInternal(keepHostingFlag: Boolean) {
+        statusPushJob?.cancel()
+        statusPushJob = null
+        captionPushJob?.cancel()
+        captionPushJob = null
+        revisionPushJob?.cancel()
+        revisionPushJob = null
+        activeAskJobs.values.forEach { it.cancel() }
+        activeAskJobs.clear()
+        notifyWorkerJob?.cancel()
+        notifyWorkerJob = null
+
+        advertiseCallback?.let { cb -> runCatching { advertiser?.stopAdvertising(cb) } }
+        advertiseCallback = null
+        advertiser = null
+
+        runCatching { gattServer?.clearServices() }
+        runCatching { gattServer?.close() }
+        gattServer = null
+
+        resetConnectionSession()
+        if (!keepHostingFlag) {
+            unregisterBtReceiver()
+        }
+
+        _hostState.value = SovereignBleHostRuntimeState(
+            isHosting = keepHostingFlag,
+            isAdvertising = false,
+            bleState = BleConnectionState.DISCONNECTED
+        )
+    }
+
+    fun setPairingWindowOpen(open: Boolean) {
+        credentialsStore.setPairingWindowOpen(open)
+    }
+
+    fun approvePendingPairing() {
+        val addr = connectedDevice?.address
+        val approved = credentialsStore.approvePendingPairing(addr) ?: return
+        Log.i(TAG, "Approved Sovereign Vault pairing with Primary=${approved.pairedClientDeviceId}")
+        scope.launch {
+            if (connectedDevice != null && cccdSubscriptions.contains(BleProtocolConstants.CHAR_STATUS_UUID)) {
+                sendAuthChallenge(connectedDevice!!)
+            }
+        }
+    }
+
+    fun rejectPendingPairing() {
+        credentialsStore.rejectPendingPairing()
+    }
+
+    fun unpairClient() {
+        credentialsStore.unpair()
+        resetConnectionSession()
+    }
+
+    private fun buildGattService(): BluetoothGattService {
+        val service = BluetoothGattService(
+            BleProtocolConstants.SERVICE_UUID,
+            BluetoothGattService.SERVICE_TYPE_PRIMARY
+        )
+        charCommand = BluetoothGattCharacteristic(
+            BleProtocolConstants.CHAR_COMMAND_UUID,
+            BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
+            BluetoothGattCharacteristic.PERMISSION_WRITE
+        )
+        charStatus = BluetoothGattCharacteristic(
+            BleProtocolConstants.CHAR_STATUS_UUID,
+            BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            BluetoothGattCharacteristic.PERMISSION_READ
+        ).apply {
+            addDescriptor(
+                BluetoothGattDescriptor(
+                    BleProtocolConstants.CCCD_UUID,
+                    BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE
+                )
+            )
+        }
+        charConfig = BluetoothGattCharacteristic(
+            BleProtocolConstants.CHAR_CONFIG_UUID,
+            BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_WRITE,
+            BluetoothGattCharacteristic.PERMISSION_READ or BluetoothGattCharacteristic.PERMISSION_WRITE
+        )
+        charAck = BluetoothGattCharacteristic(
+            BleProtocolConstants.CHAR_ACKNOWLEDGEMENT_UUID,
+            BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            BluetoothGattCharacteristic.PERMISSION_READ
+        ).apply {
+            addDescriptor(
+                BluetoothGattDescriptor(
+                    BleProtocolConstants.CCCD_UUID,
+                    BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE
+                )
+            )
+        }
+        charSync = BluetoothGattCharacteristic(
+            BleProtocolConstants.CHAR_SYNC_UUID,
+            BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            BluetoothGattCharacteristic.PERMISSION_READ or BluetoothGattCharacteristic.PERMISSION_WRITE
+        ).apply {
+            addDescriptor(
+                BluetoothGattDescriptor(
+                    BleProtocolConstants.CCCD_UUID,
+                    BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE
+                )
+            )
+        }
+        charDeviceInfo = BluetoothGattCharacteristic(
+            BleProtocolConstants.CHAR_DEVICE_INFO_UUID,
+            BluetoothGattCharacteristic.PROPERTY_READ,
+            BluetoothGattCharacteristic.PERMISSION_READ
+        )
+
+        service.addCharacteristic(charCommand)
+        service.addCharacteristic(charStatus)
+        service.addCharacteristic(charConfig)
+        service.addCharacteristic(charAck)
+        service.addCharacteristic(charSync)
+        service.addCharacteristic(charDeviceInfo)
+        return service
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startAdvertising(adapter: BluetoothAdapter) {
+        val leAdv = adapter.bluetoothLeAdvertiser
+        if (leAdv == null) {
+            _hostState.value = _hostState.value.copy(isAdvertising = false, lastHostError = "BLE advertising unsupported")
+            return
+        }
+        advertiser = leAdv
+
+        val identity = credentialsStore.getOrCreateIdentity()
+        val tag8 = ProtocolCrypto.deviceTag8Bytes(identity.serverDeviceId)
+        val beaconBytes = BleProtocolConstants.encodeManufacturerBeacon(PeerRoleType.SOVEREIGN_VAULT, tag8)
+
+        val settings = AdvertiseSettings.Builder()
+            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+            .setConnectable(true)
+            .setTimeout(0)
+            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+            .build()
+
+        val advData = AdvertiseData.Builder()
+            .setIncludeDeviceName(false)
+            .addServiceUuid(ParcelUuid(BleProtocolConstants.SERVICE_UUID))
+            .build()
+
+        val adapterNameBytes = adapter.name?.toByteArray(Charsets.UTF_8)?.size ?: Int.MAX_VALUE
+        val includeNameInScanResp = adapterNameBytes in 1..BleProtocolConstants.MAX_SAFE_SOVEREIGN_ADV_NAME_UTF8_BYTES
+
+        fun buildScanResponse(includeName: Boolean): AdvertiseData = AdvertiseData.Builder()
+            .setIncludeDeviceName(includeName)
+            .addManufacturerData(BleProtocolConstants.BLE_MANUFACTURER_ID, beaconBytes)
+            .build()
+
+        var retriedWithoutName = false
+        val callback = object : AdvertiseCallback() {
+            override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
+                _hostState.value = _hostState.value.copy(isAdvertising = true, lastHostError = null)
+            }
+
+            override fun onStartFailure(errorCode: Int) {
+                if (errorCode == ADVERTISE_FAILED_DATA_TOO_LARGE && includeNameInScanResp && !retriedWithoutName) {
+                    retriedWithoutName = true
+                    leAdv.startAdvertising(settings, advData, buildScanResponse(false), this)
+                    return
+                }
+                _hostState.value = _hostState.value.copy(
+                    isAdvertising = false,
+                    lastHostError = "BLE advertise failed (errorCode=$errorCode)"
+                )
+            }
+        }
+        advertiseCallback = callback
+        leAdv.startAdvertising(settings, advData, buildScanResponse(includeNameInScanResp), callback)
+    }
+
+    private fun startNotifyWorker() {
+        notifyWorkerJob?.cancel()
+        notifyChannel = Channel(capacity = 256)
+        notifyWorkerJob = scope.launch {
+            for (item in notifyChannel) {
+                sendNotifyFrameBlocking(item)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun sendNotifyFrameBlocking(item: OutgoingNotify) = notifyMutex.withLock {
+        val server = gattServer ?: return@withLock
+        val deferred = CompletableDeferred<Int>()
+        notifySentDeferred = deferred
+        val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            server.notifyCharacteristicChanged(item.device, item.characteristic, false, item.frame) ==
+                BluetoothGatt.GATT_SUCCESS
+        } else {
+            @Suppress("DEPRECATION")
+            item.characteristic.value = item.frame
+            @Suppress("DEPRECATION")
+            server.notifyCharacteristicChanged(item.device, item.characteristic, false)
+        }
+        if (ok) {
+            withTimeoutOrNull(1_200L) { deferred.await() }
+        } else {
+            notifySentDeferred = null
+        }
+    }
+
+    private fun enqueueEnvelopeNotification(
+        device: BluetoothDevice,
+        characteristic: BluetoothGattCharacteristic,
+        envelope: ProtocolEnvelope,
+        encryptIfSessionReady: Boolean
+    ) {
+        val keys = currentSessionKeys
+        val finalEnv = if (keys != null) {
+            val payloadReady = if (encryptIfSessionReady) envelope.encryptPayload(keys.encryptionKey) else envelope
+            payloadReady.signedWith(keys.hmacKey, currentSessionContext)
+        } else {
+            envelope
+        }
+        val frames = BleChunkFraming.split(
+            messageBytes = finalEnv.encode(),
+            attMtu = negotiatedMtu,
+            msgId = msgIdGenerator.next()
+        )
+        for (frame in frames) {
+            notifyChannel.trySend(OutgoingNotify(device, characteristic, frame))
+        }
+    }
+
+    private fun startLiveObservers() {
+        statusPushJob?.cancel()
+        statusPushJob = scope.launch {
+            combine(
+                stateMachine.captureSnapshot,
+                pipelineCoordinator.pipelineSnapshot.map { it.copy(streamingTranscriptText = "") },
+                uoaiClient.connectionState,
+                sovereignSettingsRepo.settingsFlow,
+                primarySettingsRepo.settingsFlow
+            ) { cap, pipe, uoai, sv, pri ->
+                listOf(cap, pipe, uoai, sv, pri)
+            }
+                .distinctUntilChanged()
+                .debounce(280L)
+                .collect {
+                    val dev = connectedDevice ?: return@collect
+                    if (currentSessionKeys == null || !cccdSubscriptions.contains(BleProtocolConstants.CHAR_STATUS_UUID)) {
+                        return@collect
+                    }
+                    pushLiveStatus(dev)
+                }
+        }
+
+        captionPushJob?.cancel()
+        captionPushJob = scope.launch {
+            var lastSent = ""
+            var lastSentMs = 0L
+            pipelineCoordinator.pipelineSnapshot
+                .map { it.activeSegmentSequence to it.streamingTranscriptText }
+                .distinctUntilChanged()
+                .collect { (seq, text) ->
+                    val dev = connectedDevice ?: return@collect
+                    if (currentSessionKeys == null || !cccdSubscriptions.contains(BleProtocolConstants.CHAR_STATUS_UUID)) {
+                        return@collect
+                    }
+                    val now = SystemClock.elapsedRealtime()
+                    if (text == lastSent) return@collect
+                    if (text.isNotEmpty() && now - lastSentMs < 240L) return@collect
+                    lastSent = text
+                    lastSentMs = now
+                    val payload = SovereignLiveCaptionPayload(
+                        segmentSequence = seq,
+                        text = text,
+                        isFinal = text.isEmpty(),
+                        providerName = pipelineCoordinator.pipelineSnapshot.value.lastProviderUsed,
+                        timestampMs = System.currentTimeMillis()
+                    )
+                    val env = ProtocolEnvelope(
+                        flags = ProtocolEnvelope.FLAG_AUTHENTICATED,
+                        msgType = BleMessageType.STATUS_EVENT,
+                        opCode = StatusEventType.SV_LIVE_CAPTION_PUSH.opCode,
+                        commandId = UUID.randomUUID().toString(),
+                        sequenceNumber = 0L,
+                        timestampMs = System.currentTimeMillis(),
+                        ttlMs = 15_000,
+                        payload = json.encodeToString(payload).toByteArray(Charsets.UTF_8)
+                    )
+                    enqueueEnvelopeNotification(dev, charStatus, env, encryptIfSessionReady = true)
+                }
+        }
+
+        revisionPushJob?.cancel()
+        revisionPushJob = scope.launch {
+            syncExporter.vaultRevisionEvents.collect { revEvent ->
+                val dev = connectedDevice ?: return@collect
+                if (currentSessionKeys == null || !cccdSubscriptions.contains(BleProtocolConstants.CHAR_STATUS_UUID)) {
+                    return@collect
+                }
+                val env = ProtocolEnvelope(
+                    flags = ProtocolEnvelope.FLAG_AUTHENTICATED,
+                    msgType = BleMessageType.STATUS_EVENT,
+                    opCode = StatusEventType.SV_VAULT_REVISION_PUSH.opCode,
+                    commandId = UUID.randomUUID().toString(),
+                    sequenceNumber = 0L,
+                    timestampMs = System.currentTimeMillis(),
+                    ttlMs = 30_000,
+                    payload = json.encodeToString(revEvent).toByteArray(Charsets.UTF_8)
+                )
+                enqueueEnvelopeNotification(dev, charStatus, env, encryptIfSessionReady = true)
+            }
+        }
+    }
+
+    private suspend fun pushLiveStatus(device: BluetoothDevice) {
+        val payload = buildLiveStatusPayload()
+        val env = ProtocolEnvelope(
+            flags = ProtocolEnvelope.FLAG_AUTHENTICATED,
+            msgType = BleMessageType.STATUS_EVENT,
+            opCode = StatusEventType.SV_LIVE_STATUS_PUSH.opCode,
+            commandId = UUID.randomUUID().toString(),
+            sequenceNumber = 0L,
+            timestampMs = System.currentTimeMillis(),
+            ttlMs = 20_000,
+            payload = json.encodeToString(payload).toByteArray(Charsets.UTF_8)
+        )
+        enqueueEnvelopeNotification(device, charStatus, env, encryptIfSessionReady = true)
+    }
+
+    private suspend fun sendAuthChallenge(device: BluetoothDevice) {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val prev = lastAuthChallengeElapsedMs.get()
+        if (nowElapsed - prev < 1_200L && currentChallengeNonce != null && currentSessionKeys == null) {
+            return
+        }
+        lastAuthChallengeElapsedMs.set(nowElapsed)
+
+        val identity = credentialsStore.getOrCreateIdentity()
+        val nonce = ByteArray(16).also(secureRandom::nextBytes)
+        currentChallengeNonce = nonce
+        currentSessionKeys = null
+        currentSessionContext = ByteArray(0)
+        replayGuard.resetSessionSequence()
+        _hostState.value = _hostState.value.copy(bleState = BleConnectionState.AUTHENTICATING)
+
+        val payload = AuthChallengePayload(
+            serverNonceBase64 = Base64.encodeToString(nonce, Base64.NO_WRAP),
+            serverTimeMs = System.currentTimeMillis(),
+            deviceId = identity.serverDeviceId,
+            pairedDeviceId = identity.pairedClientDeviceId
+        )
+        val env = ProtocolEnvelope(
+            flags = 0,
+            msgType = BleMessageType.STATUS_EVENT,
+            opCode = StatusEventType.AUTH_CHALLENGE.opCode,
+            commandId = UUID.randomUUID().toString(),
+            sequenceNumber = 0L,
+            timestampMs = System.currentTimeMillis(),
+            ttlMs = 30_000,
+            payload = json.encodeToString(payload).toByteArray(Charsets.UTF_8)
+        )
+        enqueueEnvelopeNotification(device, charStatus, env, encryptIfSessionReady = false)
+    }
+
+    private fun resetConnectionSession() {
+        connectedDevice = null
+        negotiatedMtu = BleChunkFraming.MIN_ATT_MTU
+        cccdSubscriptions.clear()
+        currentChallengeNonce = null
+        currentSessionKeys = null
+        currentSessionContext = ByteArray(0)
+        lastAuthChallengeElapsedMs.set(0L)
+        reassembler.clear()
+        replayGuard.resetSessionSequence()
+        l2capServer.closeChannel()
+        activeAskJobs.values.forEach { it.cancel() }
+        activeAskJobs.clear()
+        _hostState.value = _hostState.value.copy(
+            bleState = BleConnectionState.DISCONNECTED,
+            connectedDeviceAddress = null,
+            negotiatedMtu = BleChunkFraming.MIN_ATT_MTU
+        )
+    }
+
+    private val gattCallback = object : BluetoothGattServerCallback() {
+        @SuppressLint("MissingPermission")
+        override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
+            when (newState) {
+                BluetoothProfile.STATE_CONNECTED -> {
+                    connectedDevice = device
+                    currentSessionKeys = null
+                    currentChallengeNonce = null
+                    cccdSubscriptions.clear()
+                    reassembler.clear()
+                    replayGuard.resetSessionSequence()
+                    _hostState.value = _hostState.value.copy(
+                        bleState = BleConnectionState.CONNECTING,
+                        connectedDeviceAddress = device.address,
+                        lastHostError = null
+                    )
+                }
+                BluetoothProfile.STATE_DISCONNECTED -> {
+                    if (connectedDevice?.address == device.address || connectedDevice == null) {
+                        resetConnectionSession()
+                        // Restart advertising cleanly in case OEM stack paused it while connected
+                        bluetoothAdapter?.takeIf { _hostState.value.isHosting && it.isEnabled }?.let {
+                            if (!_hostState.value.isAdvertising) startAdvertising(it)
+                        }
+                    }
+                }
+            }
+        }
+
+        override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
+            negotiatedMtu = mtu.coerceIn(BleChunkFraming.MIN_ATT_MTU, 517)
+            _hostState.value = _hostState.value.copy(negotiatedMtu = negotiatedMtu)
+        }
+
+        override fun onNotificationSent(device: BluetoothDevice, status: Int) {
+            notifySentDeferred?.complete(status)
+            notifySentDeferred = null
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onCharacteristicReadRequest(
+            device: BluetoothDevice,
+            requestId: Int,
+            offset: Int,
+            characteristic: BluetoothGattCharacteristic
+        ) {
+            scope.launch {
+                val payload = when (characteristic.uuid) {
+                    BleProtocolConstants.CHAR_DEVICE_INFO_UUID ->
+                        json.encodeToString(buildDeviceInfo()).toByteArray(Charsets.UTF_8)
+                    else -> ByteArray(0)
+                }
+                val slice = if (offset >= payload.size) ByteArray(0) else payload.copyOfRange(offset, payload.size)
+                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, slice)
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onDescriptorWriteRequest(
+            device: BluetoothDevice,
+            requestId: Int,
+            descriptor: BluetoothGattDescriptor,
+            preparedWrite: Boolean,
+            responseNeeded: Boolean,
+            offset: Int,
+            value: ByteArray?
+        ) {
+            if (descriptor.uuid == BleProtocolConstants.CCCD_UUID) {
+                val charUuid = descriptor.characteristic.uuid
+                val enabled = value != null && value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                if (enabled) cccdSubscriptions.add(charUuid) else cccdSubscriptions.remove(charUuid)
+                if (responseNeeded) {
+                    gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
+                }
+                if (enabled && charUuid == BleProtocolConstants.CHAR_STATUS_UUID) {
+                    // Handles both fresh connects and warm OS-bonded ACL reconnects.
+                    connectedDevice = device
+                    scope.launch { sendAuthChallenge(device) }
+                }
+            } else if (responseNeeded) {
+                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onCharacteristicWriteRequest(
+            device: BluetoothDevice,
+            requestId: Int,
+            characteristic: BluetoothGattCharacteristic,
+            preparedWrite: Boolean,
+            responseNeeded: Boolean,
+            offset: Int,
+            value: ByteArray?
+        ) {
+            if (responseNeeded) {
+                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
+            }
+            val frame = value ?: return
+            val assembled = reassembler.acceptFrame(frame) ?: return
+            scope.launch {
+                handleAssembledEnvelope(device, assembled)
+            }
+        }
+    }
+
+    private suspend fun handleAssembledEnvelope(device: BluetoothDevice, bytes: ByteArray) {
+        val decoded = ProtocolEnvelope.decode(bytes).getOrElse { err ->
+            Log.w(TAG, "Malformed incoming BLE envelope: ${err.message}")
+            return
+        }
+        val validation = replayGuard.validateIncoming(
+            envelope = decoded,
+            sessionHmacKey = currentSessionKeys?.hmacKey,
+            sessionContext = currentSessionContext,
+            allowPreAuthCommands = true
+        )
+        when (validation) {
+            is CommandValidationResult.Rejected -> {
+                val cmd = CommandType.fromOpCode(decoded.opCode) ?: CommandType.PING
+                sendAck(
+                    device = device,
+                    commandId = decoded.commandId,
+                    commandType = cmd,
+                    success = false,
+                    errorCode = validation.errorCode,
+                    message = validation.reason,
+                    encryptPayload = currentSessionKeys != null && cmd.isSovereignCommand
+                )
+            }
+            is CommandValidationResult.DuplicateCached -> {
+                val cmd = validation.cachedAck.commandType
+                sendAckPayload(
+                    device = device,
+                    ack = validation.cachedAck,
+                    encryptPayload = currentSessionKeys != null && cmd.isSovereignCommand
+                )
+            }
+            is CommandValidationResult.Execute -> {
+                val env = if (validation.envelope.isPayloadEncrypted) {
+                    val encKey = currentSessionKeys?.encryptionKey
+                    if (encKey == null) {
+                        sendAck(
+                            device,
+                            validation.envelope.commandId,
+                            validation.commandType,
+                            false,
+                            ProtocolErrorCode.AUTH_FAILED,
+                            "Encrypted command requires active session",
+                            encryptPayload = false
+                        )
+                        return
+                    }
+                    runCatching { validation.envelope.decryptPayload(encKey) }.getOrElse { err ->
+                        sendAck(
+                            device,
+                            validation.envelope.commandId,
+                            validation.commandType,
+                            false,
+                            ProtocolErrorCode.AUTH_FAILED,
+                            "Payload decryption failed: ${err.message}",
+                            encryptPayload = true
+                        )
+                        return
+                    }
+                } else {
+                    validation.envelope
+                }
+                executeValidatedCommand(device, env, validation.commandType)
+            }
+        }
+    }
+
+    private suspend fun executeValidatedCommand(
+        device: BluetoothDevice,
+        envelope: ProtocolEnvelope,
+        commandType: CommandType
+    ) {
+        val ack = when (commandType) {
+            CommandType.GET_DEVICE_INFO -> buildAck(
+                envelope.commandId,
+                commandType,
+                true,
+                dataJson = json.encodeToString(buildDeviceInfo())
+            )
+            CommandType.PAIR_EXCHANGE -> handlePairExchange(device, envelope)
+            CommandType.AUTH_VERIFY -> handleAuthVerify(device, envelope)
+            CommandType.PING -> handlePing(envelope)
+            CommandType.FETCH_SEGMENT_CHUNK -> handleFetchChunkFallback(envelope)
+            CommandType.SV_GET_LIVE_STATUS -> buildAck(
+                envelope.commandId,
+                commandType,
+                true,
+                dataJson = json.encodeToString(buildLiveStatusPayload())
+            )
+            CommandType.SV_CONTROL_CAPTURE -> handleCaptureControl(envelope)
+            CommandType.SV_UPDATE_CONFIG -> handleConfigUpdate(envelope)
+            CommandType.SV_TRIGGER_PIPELINE -> handlePipelineTrigger(envelope)
+            CommandType.SV_ASK_QUESTION -> handleRemoteAskStart(device, envelope)
+            CommandType.SV_ASK_CANCEL -> handleRemoteAskCancel(envelope)
+            CommandType.SV_MUTATE_VAULT -> handleRemoteMutation(envelope)
+            CommandType.SV_GENERATE_AI_REPORT -> handleGenerateReport(envelope)
+            CommandType.SV_SYNC_DELTA -> handleSyncDelta(envelope)
+            CommandType.SV_FETCH_AUDIO_CLIP -> handleFetchAudioClip(envelope)
+            else -> buildAck(
+                envelope.commandId,
+                commandType,
+                false,
+                ProtocolErrorCode.INVALID_ARGUMENT,
+                "Command ${commandType.name} not supported by Sovereign Vault host"
+            )
+        }
+
+        val shouldEncrypt = currentSessionKeys != null &&
+            (commandType.isSovereignCommand || commandType == CommandType.FETCH_SEGMENT_CHUNK)
+        if (commandType != CommandType.PAIR_EXCHANGE && commandType != CommandType.AUTH_VERIFY && commandType != CommandType.GET_DEVICE_INFO) {
+            replayGuard.recordOutcome(envelope, ack)
+        }
+        sendAckPayload(device, ack, encryptPayload = shouldEncrypt)
+
+        if (commandType == CommandType.AUTH_VERIFY && ack.success) {
+            scope.launch { pushLiveStatus(device) }
+        }
+    }
+
+    private fun handlePairExchange(device: BluetoothDevice, envelope: ProtocolEnvelope): AcknowledgementPayload {
+        if (!credentialsStore.isPairingWindowOpen()) {
+            return buildAck(
+                envelope.commandId,
+                CommandType.PAIR_EXCHANGE,
+                false,
+                ProtocolErrorCode.USER_INTERACTION_REQUIRED,
+                "Open Pairing Window in Sovereign Vault Settings first."
+            )
+        }
+        val req = runCatching {
+            json.decodeFromString<PairingExchangeRequestPayload>(envelope.payload.toString(Charsets.UTF_8))
+        }.getOrElse {
+            return buildAck(envelope.commandId, CommandType.PAIR_EXCHANGE, false, ProtocolErrorCode.INVALID_ARGUMENT, "Invalid pairing request")
+        }
+
+        val identity = credentialsStore.getOrCreateIdentity()
+        val serverKeyPair = ProtocolCrypto.generateEcKeyPair()
+        val clientPub = runCatching { ProtocolCrypto.decodePublicKeyBase64(req.clientPublicKeyBase64) }.getOrElse {
+            return buildAck(envelope.commandId, CommandType.PAIR_EXCHANGE, false, ProtocolErrorCode.INVALID_ARGUMENT, "Invalid client public key")
+        }
+        val sharedSecret = ProtocolCrypto.computeEcdhSharedSecret(serverKeyPair.private, clientPub)
+        val masterKey = ProtocolCrypto.deriveMasterKey(sharedSecret, req.clientDeviceId, identity.serverDeviceId)
+        val sasCode = ProtocolCrypto.computeSixDigitSas(
+            sharedSecret = sharedSecret,
+            clientPubEncoded = clientPub.encoded,
+            serverPubEncoded = serverKeyPair.public.encoded,
+            serverDeviceId = identity.serverDeviceId
+        )
+
+        credentialsStore.stagePendingPairing(
+            PendingSovereignPairing(
+                clientDeviceId = req.clientDeviceId,
+                clientDeviceName = req.clientDeviceName,
+                clientAddress = device.address,
+                sasCode = sasCode,
+                derivedMasterKey = masterKey
+            )
+        )
+
+        val resp = PairingExchangeResponsePayload(
+            serverDeviceId = identity.serverDeviceId,
+            serverDeviceName = identity.serverDeviceName,
+            serverPublicKeyBase64 = ProtocolCrypto.encodePublicKeyBase64(serverKeyPair.public),
+            sasCode = sasCode,
+            accepted = true,
+            peerRole = PeerRoleType.SOVEREIGN_VAULT
+        )
+        return buildAck(
+            envelope.commandId,
+            CommandType.PAIR_EXCHANGE,
+            true,
+            message = "Verify 6-digit SAS on Sovereign Vault",
+            dataJson = json.encodeToString(resp)
+        )
+    }
+
+    private fun handleAuthVerify(device: BluetoothDevice, envelope: ProtocolEnvelope): AcknowledgementPayload {
+        val req = runCatching {
+            json.decodeFromString<AuthVerifyPayload>(envelope.payload.toString(Charsets.UTF_8))
+        }.getOrElse {
+            return buildAck(envelope.commandId, CommandType.AUTH_VERIFY, false, ProtocolErrorCode.INVALID_ARGUMENT, "Invalid auth payload")
+        }
+        val serverNonce = currentChallengeNonce ?: return buildAck(
+            envelope.commandId,
+            CommandType.AUTH_VERIFY,
+            false,
+            ProtocolErrorCode.AUTH_FAILED,
+            "No active auth challenge"
+        )
+        val masterKey = credentialsStore.getMasterKey(req.clientDeviceId) ?: return buildAck(
+            envelope.commandId,
+            CommandType.AUTH_VERIFY,
+            false,
+            ProtocolErrorCode.AUTH_FAILED,
+            "Client not paired with this Sovereign Vault"
+        )
+        val clientNonce = runCatching { Base64.decode(req.clientNonceBase64, Base64.NO_WRAP) }.getOrNull()
+            ?: return buildAck(envelope.commandId, CommandType.AUTH_VERIFY, false, ProtocolErrorCode.INVALID_ARGUMENT, "Invalid client nonce")
+        val providedResp = runCatching { Base64.decode(req.challengeResponseBase64, Base64.NO_WRAP) }.getOrNull()
+            ?: return buildAck(envelope.commandId, CommandType.AUTH_VERIFY, false, ProtocolErrorCode.INVALID_ARGUMENT, "Invalid response")
+
+        val expectedResp = ProtocolCrypto.computeChallengeResponse(masterKey, serverNonce, clientNonce, req.clientDeviceId)
+        if (!ProtocolCrypto.constantTimeEquals(expectedResp, providedResp)) {
+            return buildAck(envelope.commandId, CommandType.AUTH_VERIFY, false, ProtocolErrorCode.AUTH_FAILED, "Challenge verification failed")
+        }
+
+        val keys = ProtocolCrypto.deriveSessionKeys(masterKey, serverNonce, clientNonce)
+        currentSessionKeys = keys
+        currentSessionContext = ByteArray(serverNonce.size + clientNonce.size).also {
+            System.arraycopy(serverNonce, 0, it, 0, serverNonce.size)
+            System.arraycopy(clientNonce, 0, it, serverNonce.size, clientNonce.size)
+        }
+        replayGuard.calibrateClockSkew(req.clientTimeMs, System.currentTimeMillis())
+        _hostState.value = _hostState.value.copy(
+            bleState = BleConnectionState.READY,
+            connectedDeviceAddress = device.address,
+            lastHostError = null
+        )
+        return buildAck(
+            envelope.commandId,
+            CommandType.AUTH_VERIFY,
+            true,
+            message = "Sovereign Vault session authenticated",
+            dataJson = json.encodeToString(buildDeviceInfo())
+        )
+    }
+
+    private fun handlePing(envelope: ProtocolEnvelope): AcknowledgementPayload {
+        val req = runCatching {
+            json.decodeFromString<PingPayload>(envelope.payload.toString(Charsets.UTF_8))
+        }.getOrDefault(PingPayload(System.currentTimeMillis()))
+        val resp = PingResponsePayload(
+            clientTimeMs = req.clientTimeMs,
+            serverTimeMs = System.currentTimeMillis(),
+            recorderState = mapCaptureStateToLegacyRecorderState(stateMachine.captureSnapshot.value.state.name),
+            uptimeMs = SystemClock.elapsedRealtime() - hostStartElapsedMs
+        )
+        return buildAck(envelope.commandId, CommandType.PING, true, dataJson = json.encodeToString(resp))
+    }
+
+    private suspend fun handleCaptureControl(envelope: ProtocolEnvelope): AcknowledgementPayload {
+        val req = runCatching {
+            json.decodeFromString<SovereignCaptureControlPayload>(envelope.payload.toString(Charsets.UTF_8))
+        }.getOrElse {
+            return buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, false, ProtocolErrorCode.INVALID_ARGUMENT, "Invalid control payload")
+        }
+
+        val settings = sovereignSettingsRepo.getSettings()
+        if (settings.privacyKillSwitch && req.action != SovereignCaptureAction.STOP) {
+            return buildAck(
+                envelope.commandId,
+                CommandType.SV_CONTROL_CAPTURE,
+                false,
+                ProtocolErrorCode.USER_INTERACTION_REQUIRED,
+                "Privacy Kill-Switch is ON on Sovereign Vault."
+            )
+        }
+
+        return when (req.action) {
+            SovereignCaptureAction.PAUSE_STANDBY -> {
+                if (!SovereignVaultService.isServiceRunning) {
+                    buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, true, message = "Sovereign Vault already stopped")
+                } else {
+                    SovereignVaultService.pauseStandby(context)
+                    buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, true, message = "Mic paused in standby (instant remote resume ready)")
+                }
+            }
+            SovereignCaptureAction.RESUME_STANDBY -> {
+                if (!SovereignVaultService.isServiceRunning) {
+                    postTapToArmNotification()
+                    buildAck(
+                        envelope.commandId,
+                        CommandType.SV_CONTROL_CAPTURE,
+                        false,
+                        ProtocolErrorCode.SERVICE_NOT_RUNNING,
+                        "Sovereign Vault mic service is stopped. Tap Arm on the Sovereign device (use Pause Mic instead of Stop for instant remote restart)."
+                    )
+                } else {
+                    SovereignVaultService.resumeStandby(context)
+                    buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, true, message = "Resumed live listening on Sovereign Vault")
+                }
+            }
+            SovereignCaptureAction.START -> {
+                val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                if (!hasMic) {
+                    return buildAck(
+                        envelope.commandId,
+                        CommandType.SV_CONTROL_CAPTURE,
+                        false,
+                        ProtocolErrorCode.PERMISSION_MISSING,
+                        "Grant Microphone permission on Sovereign Vault first."
+                    )
+                }
+                if (SovereignVaultService.isServiceRunning) {
+                    SovereignVaultService.resumeStandby(context)
+                    buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, true, message = "Resumed live listening")
+                } else {
+                    val startIntent = Intent(context, SovereignVaultService::class.java).apply {
+                        action = SovereignVaultService.ACTION_START
+                    }
+                    try {
+                        context.startForegroundService(startIntent)
+                        buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, true, message = "Started live listening on Sovereign Vault")
+                    } catch (e: Throwable) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
+                            postTapToArmNotification()
+                            buildAck(
+                                envelope.commandId,
+                                CommandType.SV_CONTROL_CAPTURE,
+                                false,
+                                ProtocolErrorCode.SERVICE_NOT_RUNNING,
+                                "Android requires tapping Arm on the Sovereign device once after full Stop. Use Pause Mic for instant remote resume."
+                            )
+                        } else {
+                            buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, false, ProtocolErrorCode.INTERNAL_ERROR, e.message ?: "Failed starting capture")
+                        }
+                    }
+                }
+            }
+            SovereignCaptureAction.STOP -> {
+                SovereignVaultService.stop(context)
+                buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, true, message = "Stopped listening on Sovereign Vault")
+            }
+        }
+    }
+
+    private suspend fun handleConfigUpdate(envelope: ProtocolEnvelope): AcknowledgementPayload {
+        val req = runCatching {
+            json.decodeFromString<SovereignConfigUpdatePayload>(envelope.payload.toString(Charsets.UTF_8))
+        }.getOrElse {
+            return buildAck(envelope.commandId, CommandType.SV_UPDATE_CONFIG, false, ProtocolErrorCode.INVALID_ARGUMENT, "Invalid config payload")
+        }
+
+        req.vadThreshold?.let { sovereignSettingsRepo.setVadThreshold(it) }
+        req.silenceTimeoutMs?.let { sovereignSettingsRepo.setSilenceTimeoutMs(it) }
+        req.maxSegmentDurationMs?.let { sovereignSettingsRepo.setMaxSegmentDurationMs(it) }
+        req.audioSourceName?.let { name ->
+            runCatching { AudioSourcePreset.valueOf(name) }.getOrNull()?.let { sovereignSettingsRepo.setAudioSource(it) }
+        }
+        req.useStreamingAsr?.let { sovereignSettingsRepo.setUseStreamingAsr(it) }
+        req.privacyKillSwitch?.let { disabled ->
+            sovereignSettingsRepo.setPrivacyKillSwitch(disabled)
+            stateMachine.dispatch(SovereignCaptureEvent.PrivacyDisabledChanged(disabled))
+            if (disabled) SovereignVaultService.stop(context)
+        }
+        req.asrLanguageName?.let { name ->
+            runCatching { AsrLanguageMode.valueOf(name) }.getOrNull()?.let { primarySettingsRepo.setAsrLanguage(it) }
+        }
+        req.uoaiAsrProviderId?.let { primarySettingsRepo.setUoaiAsrProviderId(it) }
+        req.uoaiAsrScriptName?.let { name ->
+            runCatching { UoaiAsrScript.valueOf(name) }.getOrNull()?.let { primarySettingsRepo.setUoaiAsrScript(it) }
+        }
+        req.llmProviderName?.let { name ->
+            runCatching { LlmProviderType.valueOf(name) }.getOrNull()?.let { primarySettingsRepo.setLlmProvider(it) }
+        }
+        req.autoTranscribe?.let { primarySettingsRepo.setAutoTranscribeSynced(it) }
+        req.autoExtractMemory?.let { primarySettingsRepo.setAutoExtractMemory(it) }
+        req.audioRetentionPolicyName?.let { name ->
+            runCatching { AudioRetentionPolicy.valueOf(name) }.getOrNull()?.let {
+                primarySettingsRepo.setAudioRetentionPolicy(it)
+                audioRetentionManager.enforceRetentionPolicy()
+            }
+        }
+        return buildAck(
+            envelope.commandId,
+            CommandType.SV_UPDATE_CONFIG,
+            true,
+            message = "Updated Sovereign Vault settings",
+            dataJson = json.encodeToString(buildLiveStatusPayload())
+        )
+    }
+
+    private suspend fun handlePipelineTrigger(envelope: ProtocolEnvelope): AcknowledgementPayload {
+        val req = runCatching {
+            json.decodeFromString<SovereignPipelineTriggerPayload>(envelope.payload.toString(Charsets.UTF_8))
+        }.getOrElse {
+            return buildAck(envelope.commandId, CommandType.SV_TRIGGER_PIPELINE, false, ProtocolErrorCode.INVALID_ARGUMENT, "Invalid trigger payload")
+        }
+
+        val message = when (req.action) {
+            SovereignPipelineAction.RUN_PENDING_ASR -> {
+                pipelineCoordinator.triggerDrainAsync()
+                "Triggered pending UOAI transcription"
+            }
+            SovereignPipelineAction.RETRY_SEGMENT_ASR -> {
+                val segId = req.segmentId ?: return buildAck(envelope.commandId, CommandType.SV_TRIGGER_PIPELINE, false, ProtocolErrorCode.INVALID_ARGUMENT, "segmentId required")
+                pipelineCoordinator.retrySegment(segId)
+                "Re-queued clip for UOAI transcription"
+            }
+            SovereignPipelineAction.RETRY_ALL_FAILED_ASR -> {
+                pipelineCoordinator.retryAllFailed()
+                "Retrying all failed clips"
+            }
+            SovereignPipelineAction.EXTRACT_MEMORIES -> {
+                scope.launch { pipelineCoordinator.runManualExtraction() }
+                "Running Gemma 4 memory extraction on Sovereign Vault"
+            }
+            SovereignPipelineAction.RETRY_FAILED_EXTRACTION -> {
+                memoryCoordinator.retryFailedExtractions()
+                "Retrying failed memory extractions"
+            }
+            SovereignPipelineAction.PURGE_EXPIRED_AUDIO -> {
+                val rep = audioRetentionManager.enforceRetentionPolicy()
+                if (rep.deletedChunks > 0) syncExporter.notifyVaultMutated("audio_purged")
+                "Cleaned ${rep.deletedChunks} verified clip(s)"
+            }
+            SovereignPipelineAction.DELETE_SEGMENT_AUDIO -> {
+                val segId = req.segmentId ?: return buildAck(envelope.commandId, CommandType.SV_TRIGGER_PIPELINE, false, ProtocolErrorCode.INVALID_ARGUMENT, "segmentId required")
+                val res = audioRetentionManager.deleteSpecificChunkAudio(segId)
+                if (res.isFailure) {
+                    return buildAck(envelope.commandId, CommandType.SV_TRIGGER_PIPELINE, false, ProtocolErrorCode.INTERNAL_ERROR, res.exceptionOrNull()?.message ?: "Delete failed")
+                }
+                syncExporter.notifyVaultMutated("audio_deleted")
+                "Deleted raw audio on Sovereign Vault (transcript preserved)"
+            }
+            SovereignPipelineAction.REFRESH_UOAI -> {
+                uoaiClient.checkConnection()
+                "Refreshed UOAI Provider status"
+            }
+        }
+        return buildAck(
+            envelope.commandId,
+            CommandType.SV_TRIGGER_PIPELINE,
+            true,
+            message = message,
+            dataJson = json.encodeToString(buildLiveStatusPayload())
+        )
+    }
+
+    private fun handleRemoteAskStart(device: BluetoothDevice, envelope: ProtocolEnvelope): AcknowledgementPayload {
+        val req = runCatching {
+            json.decodeFromString<SovereignAskRequestPayload>(envelope.payload.toString(Charsets.UTF_8))
+        }.getOrElse {
+            return buildAck(envelope.commandId, CommandType.SV_ASK_QUESTION, false, ProtocolErrorCode.INVALID_ARGUMENT, "Invalid Ask request")
+        }
+        if (req.question.isBlank()) {
+            return buildAck(envelope.commandId, CommandType.SV_ASK_QUESTION, false, ProtocolErrorCode.INVALID_ARGUMENT, "Question cannot be blank")
+        }
+
+        // Cancel any previous remote Ask job so Priority-1 stays crisp.
+        activeAskJobs.values.forEach { it.cancel() }
+        activeAskJobs.clear()
+
+        val seqCounter = AtomicInteger(1)
+        val job = scope.launch {
+            var sentLen = 0
+            var lastPushElapsedMs = 0L
+            try {
+                val answer = pipelineCoordinator.runInteractiveAsk(req.question) { fullSoFar ->
+                    val now = SystemClock.elapsedRealtime()
+                    if (fullSoFar.length > sentLen && (now - lastPushElapsedMs >= 100L || fullSoFar.length - sentLen >= 100)) {
+                        val delta = fullSoFar.substring(sentLen)
+                        sentLen = fullSoFar.length
+                        lastPushElapsedMs = now
+                        pushAskStreamEvent(
+                            device = connectedDevice ?: device,
+                            event = SovereignAskStreamEventPayload(
+                                queryId = req.queryId,
+                                chunkSeq = seqCounter.getAndIncrement(),
+                                deltaText = delta,
+                                isFinal = false
+                            )
+                        )
+                    }
+                }
+                val rev = syncExporter.currentRevision()
+                val citedDtos = answer.citedSources.mapIndexed { idx, src ->
+                    SovereignCitedSourceDto(
+                        sourceIndex = idx + 1,
+                        ownerType = src.category?.name ?: "TRANSCRIPT",
+                        transcriptId = src.transcriptId,
+                        memoryId = src.memoryId,
+                        title = src.citationTag,
+                        snippet = src.text.take(220),
+                        timestampMs = src.timestampMs,
+                        certainty = src.certaintyLevel?.name ?: "EXPLICIT"
+                    )
+                }
+                pushAskStreamEvent(
+                    device = connectedDevice ?: device,
+                    event = SovereignAskStreamEventPayload(
+                        queryId = req.queryId,
+                        chunkSeq = seqCounter.getAndIncrement(),
+                        deltaText = "",
+                        isFinal = true,
+                        fullAnswer = answer.answer,
+                        citedSources = citedDtos,
+                        providerUsed = answer.providerUsed,
+                        grounded = answer.grounded,
+                        vaultRevision = rev
+                    )
+                )
+            } catch (_: CancellationException) {
+                pushAskStreamEvent(
+                    device = connectedDevice ?: device,
+                    event = SovereignAskStreamEventPayload(
+                        queryId = req.queryId,
+                        chunkSeq = seqCounter.getAndIncrement(),
+                        isFinal = true,
+                        errorMessage = "Generation stopped."
+                    )
+                )
+            } catch (t: Throwable) {
+                pushAskStreamEvent(
+                    device = connectedDevice ?: device,
+                    event = SovereignAskStreamEventPayload(
+                        queryId = req.queryId,
+                        chunkSeq = seqCounter.getAndIncrement(),
+                        isFinal = true,
+                        errorMessage = t.message ?: "Ask Sunbo failed on Sovereign Vault"
+                    )
+                )
+            } finally {
+                activeAskJobs.remove(req.queryId)
+            }
+        }
+        activeAskJobs[req.queryId] = job
+
+        return buildAck(envelope.commandId, CommandType.SV_ASK_QUESTION, true, message = "Streaming answer from Sovereign Vault")
+    }
+
+    private fun handleRemoteAskCancel(envelope: ProtocolEnvelope): AcknowledgementPayload {
+        val req = runCatching {
+            json.decodeFromString<SovereignAskCancelPayload>(envelope.payload.toString(Charsets.UTF_8))
+        }.getOrNull()
+        if (req != null) {
+            activeAskJobs.remove(req.queryId)?.cancel()
+        } else {
+            activeAskJobs.values.forEach { it.cancel() }
+            activeAskJobs.clear()
+        }
+        return buildAck(envelope.commandId, CommandType.SV_ASK_CANCEL, true, message = "Cancelled Ask generation")
+    }
+
+    private suspend fun handleRemoteMutation(envelope: ProtocolEnvelope): AcknowledgementPayload {
+        val req = runCatching {
+            json.decodeFromString<SovereignVaultMutationPayload>(envelope.payload.toString(Charsets.UTF_8))
+        }.getOrElse {
+            return buildAck(envelope.commandId, CommandType.SV_MUTATE_VAULT, false, ProtocolErrorCode.INVALID_ARGUMENT, "Invalid mutation payload")
+        }
+        return syncExporter.applyRemoteMutation(req).fold(
+            onSuccess = { (rev, msg) ->
+                val data = SovereignMutationAckData(mutationId = req.mutationId, vaultRevision = rev, message = msg)
+                buildAck(envelope.commandId, CommandType.SV_MUTATE_VAULT, true, message = msg, dataJson = json.encodeToString(data))
+            },
+            onFailure = { err ->
+                buildAck(envelope.commandId, CommandType.SV_MUTATE_VAULT, false, ProtocolErrorCode.INTERNAL_ERROR, err.message ?: "Mutation failed")
+            }
+        )
+    }
+
+    private suspend fun handleGenerateReport(envelope: ProtocolEnvelope): AcknowledgementPayload {
+        val req = runCatching {
+            json.decodeFromString<SovereignReportRequestPayload>(envelope.payload.toString(Charsets.UTF_8))
+        }.getOrElse {
+            return buildAck(envelope.commandId, CommandType.SV_GENERATE_AI_REPORT, false, ProtocolErrorCode.INVALID_ARGUMENT, "Invalid report request")
+        }
+
+        return runCatching {
+            pipelineCoordinator.runPriorityReport {
+                when (req.reportType) {
+                    SovereignReportType.DAILY_DIGEST -> {
+                        val sum = memoryCoordinator.generateSummary(SummaryType.DAILY).getOrThrow()
+                        SovereignReportResponsePayload(
+                            reportType = req.reportType,
+                            summaryId = sum.summaryId,
+                            vaultRevision = syncExporter.currentRevision()
+                        )
+                    }
+                    SovereignReportType.WEEKLY_DIGEST -> {
+                        val sum = memoryCoordinator.generateSummary(SummaryType.WEEKLY).getOrThrow()
+                        SovereignReportResponsePayload(
+                            reportType = req.reportType,
+                            summaryId = sum.summaryId,
+                            vaultRevision = syncExporter.currentRevision()
+                        )
+                    }
+                    SovereignReportType.PRODUCTIVITY_BRIEF -> {
+                        val segs = syncedContentDao.observeSegmentsWithTranscripts(300).first()
+                        val mems = memoryDao.observeActiveMemories(300).first()
+                        val tasks = memoryDao.observeTasks().first()
+                        val ents = memoryDao.observeTopEntities(50).first()
+                        val insights = SecondMindInsightsEngine.compute(segs, mems, tasks, ents)
+                        val brief = memoryCoordinator.generateProductivityBrief(insights).getOrThrow()
+                        SovereignReportResponsePayload(
+                            reportType = req.reportType,
+                            briefText = brief,
+                            vaultRevision = syncExporter.currentRevision()
+                        )
+                    }
+                }
+            }
+        }.fold(
+            onSuccess = { resp ->
+                buildAck(envelope.commandId, CommandType.SV_GENERATE_AI_REPORT, true, message = "Generated on Sovereign Vault", dataJson = json.encodeToString(resp))
+            },
+            onFailure = { err ->
+                buildAck(envelope.commandId, CommandType.SV_GENERATE_AI_REPORT, false, ProtocolErrorCode.INTERNAL_ERROR, err.message ?: "Report generation failed")
+            }
+        )
+    }
+
+    private suspend fun handleSyncDelta(envelope: ProtocolEnvelope): AcknowledgementPayload {
+        val req = runCatching {
+            json.decodeFromString<SovereignSyncDeltaRequestPayload>(envelope.payload.toString(Charsets.UTF_8))
+        }.getOrDefault(SovereignSyncDeltaRequestPayload())
+
+        val bundle = syncExporter.exportDelta(req.sinceRevision, req.sinceTimestampMs)
+        val totalItems = bundle.segments.size + bundle.memories.size + bundle.tasks.size + bundle.summaries.size + bundle.askHistory.size
+        val plainBytes = json.encodeToString(bundle).toByteArray(Charsets.UTF_8)
+        val gzipBytes = SovereignL2capFraming.gzipCompress(plainBytes)
+
+        // Small incremental deltas (<= 3.5 KB GZIP) ride inline inside the encrypted ACK for <150ms latency!
+        if (gzipBytes.size <= 3_500) {
+            val resp = SovereignSyncDeltaResponsePayload(
+                latestRevision = bundle.latestRevision,
+                transportMode = SyncTransportMode.GATT_CHUNKED,
+                inlineGzipBase64 = Base64.encodeToString(gzipBytes, Base64.NO_WRAP),
+                totalItemCount = totalItems,
+                message = "Inline delta ready (${gzipBytes.size}B)"
+            )
+            return buildAck(envelope.commandId, CommandType.SV_SYNC_DELTA, true, dataJson = json.encodeToString(resp))
+        }
+
+        val cacheKey = "delta:${req.sinceRevision}"
+        l2capServer.cachePayloadForGattFallback(cacheKey, gzipBytes)
+        val adapter = bluetoothAdapter
+        val encKey = currentSessionKeys?.encryptionKey
+        val psm = if (req.preferL2cap && adapter != null && encKey != null) {
+            l2capServer.openChannelForSession(
+                adapter = adapter,
+                sessionEncryptionKey = encKey,
+                precomputedDeltaKey = cacheKey,
+                precomputedDeltaGzip = gzipBytes
+            )
+        } else null
+
+        val resp = SovereignSyncDeltaResponsePayload(
+            latestRevision = bundle.latestRevision,
+            transportMode = if (psm != null) SyncTransportMode.L2CAP_COC else SyncTransportMode.GATT_CHUNKED,
+            l2capPsm = psm,
+            totalItemCount = totalItems,
+            message = if (psm != null) "L2CAP delta ready (${gzipBytes.size}B)" else "GATT fallback delta ready (${gzipBytes.size}B)"
+        )
+        return buildAck(envelope.commandId, CommandType.SV_SYNC_DELTA, true, dataJson = json.encodeToString(resp))
+    }
+
+    private suspend fun handleFetchAudioClip(envelope: ProtocolEnvelope): AcknowledgementPayload {
+        val req = runCatching {
+            json.decodeFromString<SovereignFetchAudioRequestPayload>(envelope.payload.toString(Charsets.UTF_8))
+        }.getOrElse {
+            return buildAck(envelope.commandId, CommandType.SV_FETCH_AUDIO_CLIP, false, ProtocolErrorCode.INVALID_ARGUMENT, "Invalid audio fetch payload")
+        }
+        val segment = syncedContentDao.getSegment(req.segmentId) ?: return buildAck(
+            envelope.commandId,
+            CommandType.SV_FETCH_AUDIO_CLIP,
+            false,
+            ProtocolErrorCode.INVALID_ARGUMENT,
+            "Clip not found on Sovereign Vault"
+        )
+        val wavRes = l2capServer.loadAudioClipWav(req.segmentId)
+        if (wavRes.isFailure) {
+            return buildAck(
+                envelope.commandId,
+                CommandType.SV_FETCH_AUDIO_CLIP,
+                false,
+                ProtocolErrorCode.STORAGE_FULL,
+                wavRes.exceptionOrNull()?.message ?: "Audio unavailable"
+            )
+        }
+        val wavBytes = wavRes.getOrThrow()
+        val adapter = bluetoothAdapter
+        val encKey = currentSessionKeys?.encryptionKey
+        val psm = if (req.preferL2cap && adapter != null && encKey != null) {
+            l2capServer.openChannelForSession(adapter = adapter, sessionEncryptionKey = encKey)
+        } else null
+
+        val resp = SovereignFetchAudioResponsePayload(
+            segmentId = req.segmentId,
+            transportMode = if (psm != null) SyncTransportMode.L2CAP_COC else SyncTransportMode.GATT_CHUNKED,
+            l2capPsm = psm,
+            wavSizeBytes = wavBytes.size.toLong(),
+            sha256Checksum = segment.checksum,
+            message = if (psm != null) "L2CAP audio stream ready" else "GATT chunk fallback ready"
+        )
+        return buildAck(envelope.commandId, CommandType.SV_FETCH_AUDIO_CLIP, true, dataJson = json.encodeToString(resp))
+    }
+
+    private suspend fun handleFetchChunkFallback(envelope: ProtocolEnvelope): AcknowledgementPayload {
+        val req = runCatching {
+            json.decodeFromString<FetchSegmentChunkRequestPayload>(envelope.payload.toString(Charsets.UTF_8))
+        }.getOrElse {
+            return buildAck(envelope.commandId, CommandType.FETCH_SEGMENT_CHUNK, false, ProtocolErrorCode.INVALID_ARGUMENT, "Invalid chunk request")
+        }
+        val res = l2capServer.readChunkForGattFallback(req.segmentId, req.byteOffset, req.maxBytes)
+        if (res.isFailure) {
+            return buildAck(envelope.commandId, CommandType.FETCH_SEGMENT_CHUNK, false, ProtocolErrorCode.INTERNAL_ERROR, res.exceptionOrNull()?.message ?: "Chunk unavailable")
+        }
+        val (slice, total, eof) = res.getOrThrow()
+        val resp = FetchSegmentChunkResponsePayload(
+            segmentId = req.segmentId,
+            byteOffset = req.byteOffset,
+            totalBytes = total,
+            eof = eof,
+            dataBase64 = Base64.encodeToString(slice, Base64.NO_WRAP)
+        )
+        return buildAck(envelope.commandId, CommandType.FETCH_SEGMENT_CHUNK, true, dataJson = json.encodeToString(resp))
+    }
+
+    private fun pushAskStreamEvent(device: BluetoothDevice, event: SovereignAskStreamEventPayload) {
+        if (currentSessionKeys == null || !cccdSubscriptions.contains(BleProtocolConstants.CHAR_STATUS_UUID)) return
+        val env = ProtocolEnvelope(
+            flags = ProtocolEnvelope.FLAG_AUTHENTICATED,
+            msgType = BleMessageType.STATUS_EVENT,
+            opCode = StatusEventType.SV_ASK_STREAM_EVENT.opCode,
+            commandId = UUID.randomUUID().toString(),
+            sequenceNumber = 0L,
+            timestampMs = System.currentTimeMillis(),
+            ttlMs = 30_000,
+            payload = json.encodeToString(event).toByteArray(Charsets.UTF_8)
+        )
+        enqueueEnvelopeNotification(device, charStatus, env, encryptIfSessionReady = true)
+    }
+
+    private fun sendAck(
+        device: BluetoothDevice,
+        commandId: String,
+        commandType: CommandType,
+        success: Boolean,
+        errorCode: ProtocolErrorCode = ProtocolErrorCode.NONE,
+        message: String = "",
+        dataJson: String? = null,
+        encryptPayload: Boolean
+    ) {
+        sendAckPayload(device, buildAck(commandId, commandType, success, errorCode, message, dataJson), encryptPayload)
+    }
+
+    private fun sendAckPayload(device: BluetoothDevice, ack: AcknowledgementPayload, encryptPayload: Boolean) {
+        val env = ProtocolEnvelope(
+            flags = if (currentSessionKeys != null) ProtocolEnvelope.FLAG_AUTHENTICATED else 0,
+            msgType = BleMessageType.ACK,
+            opCode = ack.commandType.opCode,
+            commandId = ack.commandId,
+            sequenceNumber = 0L,
+            timestampMs = System.currentTimeMillis(),
+            ttlMs = 20_000,
+            payload = json.encodeToString(ack).toByteArray(Charsets.UTF_8)
+        )
+        enqueueEnvelopeNotification(device, charAck, env, encryptIfSessionReady = encryptPayload)
+    }
+
+    private fun buildAck(
+        commandId: String,
+        commandType: CommandType,
+        success: Boolean,
+        errorCode: ProtocolErrorCode = ProtocolErrorCode.NONE,
+        message: String = "",
+        dataJson: String? = null
+    ) = AcknowledgementPayload(
+        commandId = commandId,
+        commandType = commandType,
+        success = success,
+        errorCode = errorCode,
+        message = message,
+        serverTimeMs = System.currentTimeMillis(),
+        dataJson = dataJson
+    )
+
+    private fun buildDeviceInfo(): DeviceInfoPayload {
+        val identity = credentialsStore.getOrCreateIdentity()
+        val versionName = runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.1.0"
+        }.getOrDefault("1.1.0")
+        return DeviceInfoPayload(
+            deviceId = identity.serverDeviceId,
+            deviceName = identity.serverDeviceName,
+            firmwareVersion = versionName,
+            protocolVersion = BleProtocolConstants.PROTOCOL_VERSION,
+            pairedDeviceId = identity.pairedClientDeviceId,
+            l2capSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q,
+            maxMtuHint = BleChunkFraming.MAX_GATT_VALUE_BYTES,
+            manufacturer = Build.MANUFACTURER,
+            model = Build.MODEL,
+            androidSdk = Build.VERSION.SDK_INT,
+            peerRole = PeerRoleType.SOVEREIGN_VAULT
+        )
+    }
+
+    private suspend fun buildLiveStatusPayload(): SovereignLiveStatusPayload {
+        val cap = stateMachine.captureSnapshot.value
+        val pipe = pipelineCoordinator.pipelineSnapshot.value
+        val sv = sovereignSettingsRepo.getSettings()
+        val pri = primarySettingsRepo.getSettings()
+        val uoaiConn = uoaiClient.connectionState.value
+        val uoaiReady = uoaiConn is UoaiConnectionState.Connected
+        val uoaiModel = (uoaiConn as? UoaiConnectionState.Connected)?.activeModel?.name
+        val uoaiLabel = when (uoaiConn) {
+            is UoaiConnectionState.Connected -> uoaiModel?.takeIf { it.isNotBlank() } ?: "UOAI Gemma 4 Ready"
+            UoaiConnectionState.ProviderNotInstalled -> "UOAI Not Installed"
+            is UoaiConnectionState.NeedsRegistration -> "UOAI Needs Approval"
+            is UoaiConnectionState.ProviderNotRunning -> "UOAI Provider Stopped"
+            is UoaiConnectionState.ModelNotReady -> "UOAI Model Loading"
+            is UoaiConnectionState.Error -> uoaiConn.message.take(40)
+            null -> "Checking UOAI"
+        }
+
+        val (battPct, charging) = readBattery()
+        val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            (context.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.currentThermalStatus ?: 0
+        } else 0
+        val stat = runCatching { StatFs(context.filesDir.absolutePath) }.getOrNull()
+        val freeBytes = stat?.availableBytes ?: 0L
+        val totalBytes = stat?.totalBytes ?: 0L
+
+        val segs = syncedContentDao.observeSegmentsWithTranscripts(300).first()
+        val totalClips = syncedContentDao.observeTotalSyncedCount().first()
+        val pendingAsr = syncedContentDao.observePendingAsrCount().first()
+        val activeChunks = syncedContentDao.observeActiveAudioChunkCount().first()
+        val activeBytes = syncedContentDao.observeActiveAudioBytes().first()
+        val failedAsr = segs.count { it.segment.asrStatus == AsrProcessingStatus.FAILED }
+
+        return SovereignLiveStatusPayload(
+            captureStateName = cap.state.name,
+            sessionId = cap.sessionId,
+            sessionClipsCount = cap.sessionClipsCount,
+            inputDeviceName = cap.inputDeviceName,
+            vadBackendLabel = cap.vadBackendLabel,
+            interruptionReason = cap.interruptionReason,
+            captureError = cap.lastError,
+            isTranscribing = pipe.isTranscribing,
+            isExtracting = pipe.isExtracting,
+            activeSegmentSequence = pipe.activeSegmentSequence,
+            queuedCount = pipe.queuedCount,
+            lastProviderUsed = pipe.lastProviderUsed,
+            pipelineBackoffMessage = pipe.backoffMessage,
+            pipelineError = pipe.lastError,
+            uoaiStatusLabel = uoaiLabel,
+            uoaiReady = uoaiReady,
+            uoaiActiveModelName = uoaiModel,
+            uoaiAsrProviderId = pri.uoaiAsrProviderId,
+            uoaiAsrScriptName = pri.uoaiAsrScript.name,
+            asrLanguageName = pri.asrLanguageMode.name,
+            llmProviderName = pri.llmProviderType.name,
+            autoTranscribe = pri.autoTranscribeSynced,
+            autoExtractMemory = pri.autoExtractMemory,
+            audioRetentionPolicyName = pri.audioRetentionPolicy.name,
+            vadThreshold = sv.vadThreshold,
+            silenceTimeoutMs = sv.silenceTimeoutMs,
+            maxSegmentDurationMs = sv.maxSegmentDurationMs,
+            audioSourceName = sv.audioSource.name,
+            useStreamingAsr = sv.useStreamingAsr,
+            privacyKillSwitch = sv.privacyKillSwitch,
+            batteryPct = battPct,
+            isCharging = charging,
+            thermalStatus = thermal,
+            freeStorageBytes = freeBytes,
+            totalStorageBytes = totalBytes,
+            totalClipsCount = totalClips,
+            pendingAsrCount = pendingAsr,
+            failedAsrCount = failedAsr,
+            activeAudioChunkCount = activeChunks,
+            activeAudioBytes = activeBytes,
+            vaultRevision = syncExporter.currentRevision(),
+            timestampMs = System.currentTimeMillis()
+        )
+    }
+
+    private fun readBattery(): Pair<Int, Boolean> {
+        val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return -1 to false
+        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
+        val pct = if (level >= 0) (level * 100) / scale else -1
+        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+        return pct to charging
+    }
+
+    private fun postTapToArmNotification() {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val channel = NotificationChannel(
+            ARM_PROMPT_CHANNEL_ID,
+            "Sovereign Remote Arm Prompt",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Alerts when your Primary phone requests starting a stopped Sovereign Vault microphone"
+        }
+        nm.createNotificationChannel(channel)
+        val openIntent = PendingIntent.getActivity(
+            context,
+            3020,
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val notif = NotificationCompat.Builder(context, ARM_PROMPT_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentTitle("Primary requested Live Listening")
+            .setContentText("Tap to open Sovereign Vault and tap Start Listening (use Pause Mic for instant remote resume).")
+            .setAutoCancel(true)
+            .setContentIntent(openIntent)
+            .build()
+        nm.notify(3021, notif)
+    }
+
+    private fun mapCaptureStateToLegacyRecorderState(name: String): RecorderState = when (name) {
+        "LISTENING" -> RecorderState.ACTIVE_LISTENING
+        "SPEECH_DETECTED" -> RecorderState.SPEECH_DETECTED
+        "TRAILING_SILENCE" -> RecorderState.SILENCE
+        "PAUSED_STANDBY" -> RecorderState.ARMED
+        "AUDIO_SILENCED" -> RecorderState.AUDIO_SILENCED
+        "PRIVACY_DISABLED" -> RecorderState.DISABLED
+        "ERROR" -> RecorderState.ERROR
+        else -> RecorderState.IDLE
+    }
+
+    private fun registerBtReceiver() {
+        if (receiverRegistered) return
+        val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+        ContextCompat.registerReceiver(context, btReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
+        receiverRegistered = true
+    }
+
+    private fun unregisterBtReceiver() {
+        if (!receiverRegistered) return
+        runCatching { context.unregisterReceiver(btReceiver) }
+        receiverRegistered = false
+    }
+
+    companion object {
+        private const val TAG = "SovereignBleHost"
+        private const val ARM_PROMPT_CHANNEL_ID = "sovereign_arm_prompt"
+    }
+}

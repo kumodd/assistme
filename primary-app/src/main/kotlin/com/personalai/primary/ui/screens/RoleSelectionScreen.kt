@@ -20,6 +20,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -36,7 +37,8 @@ import com.personalai.primary.ui.theme.SecondMindColors
 @Composable
 fun RoleSelectionScreen(
     onSelectPrimary: () -> Unit,
-    onSelectSecondary: () -> Unit
+    onSelectSecondary: () -> Unit,
+    onSelectSovereignVault: () -> Unit = {}
 ) {
     Column(
         modifier = Modifier
@@ -60,7 +62,7 @@ fun RoleSelectionScreen(
                 title = "Sunbo",
                 subtitle = "Your 2nd Mind — 100% private on-device voice memory & offline AI",
                 accentColor = SecondMindColors.HeroCoral,
-                metaCaption = "2 device roles available"
+                metaCaption = "3 device roles available"
             )
 
             GallerySectionLabel("Choose how this device works")
@@ -99,6 +101,23 @@ fun RoleSelectionScreen(
                 onClick = onSelectSecondary
             )
 
+            RoleOptionCard(
+                recommendedLabel = "Single-phone • Simultaneous Listen & UOAI AI",
+                title = "Sovereign Vault — All-in-One Live AI",
+                description = "Listens on-device with Silero VAD and transcribes & extracts memories simultaneously via your running on-device UOAI Provider — no second phone or Bluetooth needed.",
+                highlights = listOf(
+                    "Simultaneous on-device Silero VAD capture + live UOAI Gemma 4 ASR",
+                    "Real-time streaming captions & automatic memory/task extraction",
+                    "AES-256-GCM encrypted vault shared seamlessly with Sunbo 2nd Mind",
+                    "100% single-device offline — zero Bluetooth & zero cloud APIs"
+                ),
+                icon = Icons.Default.Shield,
+                accentColor = SecondMindColors.EmeraldPrivacy,
+                ctaLabel = "Continue as Sovereign Vault",
+                isPrimaryCta = false,
+                onClick = onSelectSovereignVault
+            )
+
             MindSurfaceCard(containerColor = SecondMindColors.CardSurface) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -112,7 +131,7 @@ fun RoleSelectionScreen(
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
-                        text = "Zero cloud AI APIs. You can switch between Primary and Secondary modes anytime in Settings without losing stored data.",
+                        text = "Zero cloud AI APIs. You can switch between Primary, Secondary, and Sovereign Vault anytime in Settings without losing stored data.",
                         style = MaterialTheme.typography.bodySmall,
                         color = SecondMindColors.SecondaryInk
                     )

@@ -29,7 +29,9 @@ import com.personalai.primary.data.db.PairedRecorderDao
 import com.personalai.primary.data.prefs.AppDeviceRole
 import com.personalai.primary.data.prefs.PrimarySettingsRepository
 import com.personalai.primary.memory.MemoryCoordinator
+import com.personalai.primary.remote.RemoteSovereignController
 import com.personalai.protocol.BleConnectionState
+import com.personalai.protocol.PeerRoleType
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.AndroidEntryPoint
@@ -56,10 +58,12 @@ class PrimarySyncService : LifecycleService() {
     @Inject lateinit var audioRetentionManager: AudioRetentionManager
     @Inject lateinit var pairedDao: PairedRecorderDao
     @Inject lateinit var settingsRepo: PrimarySettingsRepository
+    @Inject lateinit var remoteSovereignController: RemoteSovereignController
 
     private var observerJob: Job? = null
     private var heartbeatJob: Job? = null
     private var lastNotificationUpdateMs: Long = 0L
+    private var consecutiveWatchdogMisses: Int = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -77,7 +81,14 @@ class PrimarySyncService : LifecycleService() {
                 return START_NOT_STICKY
             }
             ACTION_SYNC_NOW -> {
-                syncManager.triggerSyncNow()
+                lifecycleScope.launch {
+                    val paired = pairedDao.getPairedDevice()
+                    if (paired?.peerRole == PeerRoleType.SOVEREIGN_VAULT) {
+                        remoteSovereignController.syncDeltaNow(forceFull = false)
+                    } else {
+                        syncManager.triggerSyncNow()
+                    }
+                }
                 return START_STICKY
             }
         }
@@ -116,7 +127,7 @@ class PrimarySyncService : LifecycleService() {
                 return@launch
             }
             bleClient.ensureConnectedToPaired()
-            if (settings.autoTranscribeSynced) {
+            if (paired.peerRole != PeerRoleType.SOVEREIGN_VAULT && settings.autoTranscribeSynced) {
                 transcriptionCoordinator.enqueuePendingProcessing()
             }
             startNotificationObserver()
@@ -133,12 +144,14 @@ class PrimarySyncService : LifecycleService() {
                 bleClient.bleState,
                 pairedDao.observePairedDevice(),
                 syncManager.progress,
-                transcriptionCoordinator.progress
-            ) { ble, paired, sync, asr ->
+                transcriptionCoordinator.progress,
+                remoteSovereignController.syncStatus
+            ) { ble, paired, sync, asr, remoteSync ->
                 NotifSnapshot(
                     ble = ble,
                     peerName = paired?.deviceName,
-                    isSyncing = sync.isSyncing,
+                    isSovereignPeer = paired?.peerRole == PeerRoleType.SOVEREIGN_VAULT,
+                    isSyncing = sync.isSyncing || remoteSync.isSyncing,
                     syncSeq = sync.activeSegmentSeq,
                     isTranscribing = asr.isTranscribing,
                     asrSeq = asr.activeSegmentSequence
@@ -158,8 +171,10 @@ class PrimarySyncService : LifecycleService() {
                         buildNotification(
                             bleState = snap.ble,
                             peerName = snap.peerName,
+                            isSovereignPeer = snap.isSovereignPeer,
                             sync = syncManager.progress.value,
-                            asr = transcriptionCoordinator.progress.value
+                            asr = transcriptionCoordinator.progress.value,
+                            isRemoteVaultSyncing = remoteSovereignController.syncStatus.value.isSyncing
                         )
                     )
                 }
@@ -170,7 +185,9 @@ class PrimarySyncService : LifecycleService() {
         heartbeatJob?.cancel()
         heartbeatJob = lifecycleScope.launch {
             while (isActive) {
-                delay(60_000L)
+                val pairedNow = pairedDao.getPairedDevice()
+                val intervalMs = if (pairedNow?.peerRole == PeerRoleType.SOVEREIGN_VAULT) 35_000L else 60_000L
+                delay(intervalMs)
                 val role = settingsRepo.getDeviceRole()
                 val settings = settingsRepo.getSettings()
                 val paired = pairedDao.getPairedDevice()
@@ -179,18 +196,40 @@ class PrimarySyncService : LifecycleService() {
                     stopSelf()
                     break
                 }
-                if (bleClient.bleState.value == BleConnectionState.DISCONNECTED) {
-                    bleClient.ensureConnectedToPaired()
-                } else if (bleClient.bleState.value == BleConnectionState.READY && settings.autoSyncOnReconnect) {
-                    // Safety poll: catches newly recorded segments even if a BLE status notify was dropped.
-                    val remote = bleClient.remoteStatus.value
-                    if (remote == null || (!remote.localOnlyPauseSync && remote.pendingSyncSegments > 0)) {
-                        syncManager.triggerSyncNow()
-                    } else {
-                        bleClient.pingQuietly()
+                if (paired.peerRole == PeerRoleType.SOVEREIGN_VAULT) {
+                    if (bleClient.bleState.value == BleConnectionState.DISCONNECTED) {
+                        consecutiveWatchdogMisses = 0
+                        bleClient.ensureConnectedToPaired()
+                    } else if (bleClient.bleState.value == BleConnectionState.READY) {
+                        // Active 35s watchdog detects silent half-open BLE links cleanly.
+                        val alive = bleClient.watchdogPing()
+                        if (alive) {
+                            consecutiveWatchdogMisses = 0
+                            remoteSovereignController.flushOutboxQueue()
+                        } else {
+                            consecutiveWatchdogMisses++
+                            if (consecutiveWatchdogMisses >= 2) {
+                                Log.w(TAG, "Watchdog missed 2 pings on Sovereign Vault link — forcing clean reconnect")
+                                consecutiveWatchdogMisses = 0
+                                bleClient.disconnect(userInitiated = false)
+                                bleClient.ensureConnectedToPaired()
+                            }
+                        }
                     }
+                } else {
+                    if (bleClient.bleState.value == BleConnectionState.DISCONNECTED) {
+                        bleClient.ensureConnectedToPaired()
+                    } else if (bleClient.bleState.value == BleConnectionState.READY && settings.autoSyncOnReconnect) {
+                        // Safety poll: catches newly recorded segments even if a BLE status notify was dropped.
+                        val remote = bleClient.remoteStatus.value
+                        if (remote == null || (!remote.localOnlyPauseSync && remote.pendingSyncSegments > 0)) {
+                            syncManager.triggerSyncNow()
+                        } else {
+                            bleClient.pingQuietly()
+                        }
+                    }
+                    runCatching { audioRetentionManager.enforceRetentionPolicy() }
                 }
-                runCatching { audioRetentionManager.enforceRetentionPolicy() }
             }
         }
     }
@@ -211,8 +250,10 @@ class PrimarySyncService : LifecycleService() {
     private fun buildNotification(
         bleState: BleConnectionState,
         peerName: String?,
+        isSovereignPeer: Boolean = false,
         sync: SyncProgressSnapshot,
-        asr: AsrProgressSnapshot
+        asr: AsrProgressSnapshot,
+        isRemoteVaultSyncing: Boolean = false
     ): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
@@ -235,20 +276,38 @@ class PrimarySyncService : LifecycleService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val title = when {
-            sync.isSyncing -> "Sunbo • Syncing Audio"
-            asr.isTranscribing -> "Sunbo • Transcribing Offline"
-            bleState == BleConnectionState.READY -> "Sunbo Link Active"
-            bleState == BleConnectionState.CONNECTING || bleState == BleConnectionState.AUTHENTICATING ->
-                "Sunbo • Reconnecting..."
-            else -> "Sunbo • Waiting for Recorder"
+        val title = if (isSovereignPeer) {
+            when {
+                isRemoteVaultSyncing -> "Sunbo • Syncing Sovereign Vault"
+                bleState == BleConnectionState.READY -> "Sunbo • Sovereign Vault Linked"
+                bleState == BleConnectionState.CONNECTING || bleState == BleConnectionState.AUTHENTICATING ->
+                    "Sunbo • Reconnecting Vault..."
+                else -> "Sunbo • Waiting for Sovereign Vault"
+            }
+        } else {
+            when {
+                sync.isSyncing -> "Sunbo • Syncing Audio"
+                asr.isTranscribing -> "Sunbo • Transcribing Offline"
+                bleState == BleConnectionState.READY -> "Sunbo Link Active"
+                bleState == BleConnectionState.CONNECTING || bleState == BleConnectionState.AUTHENTICATING ->
+                    "Sunbo • Reconnecting..."
+                else -> "Sunbo • Waiting for Recorder"
+            }
         }
 
-        val detail = when {
-            sync.isSyncing -> "Receiving segment #${sync.activeSegmentSeq ?: "-"} via ${sync.transportLabel ?: "BLE"}"
-            asr.isTranscribing -> "Offline speech recognition on segment #${asr.activeSegmentSequence ?: "-"}"
-            bleState == BleConnectionState.READY -> "Connected to ${peerName ?: "Secondary Recorder"} • Auto-sync ready"
-            else -> "Auto-reconnecting to ${peerName ?: "Secondary Recorder"} when nearby"
+        val detail = if (isSovereignPeer) {
+            when {
+                isRemoteVaultSyncing -> "Updating 2nd Mind memories & transcripts from ${peerName ?: "Sovereign Vault"}"
+                bleState == BleConnectionState.READY -> "Connected to ${peerName ?: "Sovereign Vault"} • Live, Ask & 2nd Mind ready"
+                else -> "Auto-reconnecting to ${peerName ?: "Sovereign Vault"} when nearby"
+            }
+        } else {
+            when {
+                sync.isSyncing -> "Receiving segment #${sync.activeSegmentSeq ?: "-"} via ${sync.transportLabel ?: "BLE"}"
+                asr.isTranscribing -> "Offline speech recognition on segment #${asr.activeSegmentSequence ?: "-"}"
+                bleState == BleConnectionState.READY -> "Connected to ${peerName ?: "Secondary Recorder"} • Auto-sync ready"
+                else -> "Auto-reconnecting to ${peerName ?: "Secondary Recorder"} when nearby"
+            }
         }
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
@@ -260,8 +319,12 @@ class PrimarySyncService : LifecycleService() {
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(openIntent)
 
-        if (bleState == BleConnectionState.READY && !sync.isSyncing) {
-            builder.addAction(android.R.drawable.ic_popup_sync, "Sync Now", syncIntent)
+        if (bleState == BleConnectionState.READY && !sync.isSyncing && !isRemoteVaultSyncing) {
+            builder.addAction(
+                android.R.drawable.ic_popup_sync,
+                if (isSovereignPeer) "Sync Vault" else "Sync Now",
+                syncIntent
+            )
         }
         builder.addAction(android.R.drawable.ic_media_pause, "Pause Link", stopIntent)
         return builder.build()
@@ -277,6 +340,7 @@ class PrimarySyncService : LifecycleService() {
     private data class NotifSnapshot(
         val ble: BleConnectionState,
         val peerName: String?,
+        val isSovereignPeer: Boolean,
         val isSyncing: Boolean,
         val syncSeq: Long?,
         val isTranscribing: Boolean,

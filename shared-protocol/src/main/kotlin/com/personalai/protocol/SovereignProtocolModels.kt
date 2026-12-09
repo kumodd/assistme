@@ -1,0 +1,386 @@
+package com.personalai.protocol
+
+import kotlinx.serialization.Serializable
+
+@Serializable
+enum class SovereignCaptureAction {
+    START,
+    PAUSE_STANDBY,
+    RESUME_STANDBY,
+    STOP
+}
+
+@Serializable
+data class SovereignCaptureControlPayload(
+    val action: SovereignCaptureAction
+)
+
+@Serializable
+enum class SovereignPipelineAction {
+    RUN_PENDING_ASR,
+    RETRY_SEGMENT_ASR,
+    RETRY_ALL_FAILED_ASR,
+    EXTRACT_MEMORIES,
+    RETRY_FAILED_EXTRACTION,
+    PURGE_EXPIRED_AUDIO,
+    DELETE_SEGMENT_AUDIO,
+    REFRESH_UOAI
+}
+
+@Serializable
+data class SovereignPipelineTriggerPayload(
+    val action: SovereignPipelineAction,
+    val segmentId: String? = null
+)
+
+@Serializable
+data class SovereignLiveStatusPayload(
+    val captureStateName: String,
+    val sessionId: String? = null,
+    val sessionClipsCount: Int = 0,
+    val inputDeviceName: String = "Built-in Mic",
+    val vadBackendLabel: String = "Silero ONNX",
+    val interruptionReason: String? = null,
+    val captureError: String? = null,
+    val isTranscribing: Boolean = false,
+    val isExtracting: Boolean = false,
+    val activeSegmentSequence: Long? = null,
+    val queuedCount: Int = 0,
+    val lastProviderUsed: String? = null,
+    val pipelineBackoffMessage: String? = null,
+    val pipelineError: String? = null,
+    val uoaiStatusLabel: String = "Checking UOAI",
+    val uoaiReady: Boolean = false,
+    val uoaiActiveModelName: String? = null,
+    val uoaiAsrProviderId: String = "gemma4",
+    val uoaiAsrScriptName: String = "CANONICAL",
+    val asrLanguageName: String = "HINGLISH",
+    val llmProviderName: String = "UOAI_OFFLINE",
+    val autoTranscribe: Boolean = true,
+    val autoExtractMemory: Boolean = true,
+    val audioRetentionPolicyName: String = "DAYS_3",
+    val vadThreshold: Float = 0.50f,
+    val silenceTimeoutMs: Int = 1_600,
+    val maxSegmentDurationMs: Int = 45_000,
+    val audioSourceName: String = "VOICE_RECOGNITION",
+    val useStreamingAsr: Boolean = true,
+    val privacyKillSwitch: Boolean = false,
+    val batteryPct: Int = -1,
+    val isCharging: Boolean = false,
+    val thermalStatus: Int = 0,
+    val freeStorageBytes: Long = 0L,
+    val totalStorageBytes: Long = 0L,
+    val totalClipsCount: Int = 0,
+    val pendingAsrCount: Int = 0,
+    val failedAsrCount: Int = 0,
+    val activeAudioChunkCount: Int = 0,
+    val activeAudioBytes: Long = 0L,
+    val vaultRevision: Long = 0L,
+    val timestampMs: Long = 0L
+)
+
+@Serializable
+data class SovereignLiveCaptionPayload(
+    val segmentSequence: Long? = null,
+    val text: String,
+    val isFinal: Boolean = false,
+    val providerName: String? = null,
+    val timestampMs: Long = 0L
+)
+
+@Serializable
+data class SovereignConfigUpdatePayload(
+    val vadThreshold: Float? = null,
+    val silenceTimeoutMs: Int? = null,
+    val maxSegmentDurationMs: Int? = null,
+    val audioSourceName: String? = null,
+    val useStreamingAsr: Boolean? = null,
+    val privacyKillSwitch: Boolean? = null,
+    val asrLanguageName: String? = null,
+    val uoaiAsrProviderId: String? = null,
+    val uoaiAsrScriptName: String? = null,
+    val llmProviderName: String? = null,
+    val autoTranscribe: Boolean? = null,
+    val autoExtractMemory: Boolean? = null,
+    val audioRetentionPolicyName: String? = null
+)
+
+@Serializable
+data class SovereignAskRequestPayload(
+    val queryId: String,
+    val question: String
+)
+
+@Serializable
+data class SovereignAskCancelPayload(
+    val queryId: String
+)
+
+@Serializable
+data class SovereignCitedSourceDto(
+    val sourceIndex: Int,
+    val ownerType: String,
+    val transcriptId: String,
+    val memoryId: String? = null,
+    val title: String,
+    val snippet: String,
+    val timestampMs: Long,
+    val certainty: String = "EXPLICIT"
+)
+
+@Serializable
+data class SovereignAskStreamEventPayload(
+    val queryId: String,
+    val chunkSeq: Int = 0,
+    val deltaText: String = "",
+    val isFinal: Boolean = false,
+    val fullAnswer: String? = null,
+    val citedSources: List<SovereignCitedSourceDto> = emptyList(),
+    val providerUsed: String? = null,
+    val grounded: Boolean = true,
+    val errorMessage: String? = null,
+    val vaultRevision: Long = 0L
+)
+
+@Serializable
+data class SovereignVaultRevisionPayload(
+    val latestRevision: Long,
+    val reason: String = "update",
+    val timestampMs: Long = 0L
+)
+
+@Serializable
+enum class SovereignMutationType {
+    CAPTURE_MANUAL_MEMORY,
+    TOGGLE_PIN_MEMORY,
+    EDIT_MEMORY,
+    ARCHIVE_MEMORY,
+    RESTORE_MEMORY,
+    DELETE_MEMORY_PERMANENTLY,
+    PROMOTE_MEMORY_TO_TASK,
+    CREATE_MANUAL_TASK,
+    EDIT_TASK,
+    UPDATE_TASK_STATUS,
+    UPDATE_TASK_PRIORITY
+}
+
+@Serializable
+data class SovereignVaultMutationPayload(
+    val mutationId: String,
+    val type: SovereignMutationType,
+    val memoryId: String? = null,
+    val taskId: String? = null,
+    val title: String? = null,
+    val content: String? = null,
+    val categoryName: String? = null,
+    val pinned: Boolean? = null,
+    val createTask: Boolean? = null,
+    val notes: String? = null,
+    val dueLabel: String? = null,
+    val priority: Int? = null,
+    val taskStatusName: String? = null,
+    val clientTimestampMs: Long = 0L
+)
+
+@Serializable
+data class SovereignMutationAckData(
+    val mutationId: String,
+    val vaultRevision: Long,
+    val message: String = "OK"
+)
+
+@Serializable
+enum class SovereignReportType {
+    DAILY_DIGEST,
+    WEEKLY_DIGEST,
+    PRODUCTIVITY_BRIEF
+}
+
+@Serializable
+data class SovereignReportRequestPayload(
+    val reportType: SovereignReportType
+)
+
+@Serializable
+data class SovereignReportResponsePayload(
+    val reportType: SovereignReportType,
+    val briefText: String? = null,
+    val summaryId: String? = null,
+    val vaultRevision: Long = 0L
+)
+
+@Serializable
+data class SovereignSyncDeltaRequestPayload(
+    val sinceRevision: Long = 0L,
+    val sinceTimestampMs: Long = 0L,
+    val preferL2cap: Boolean = true
+)
+
+@Serializable
+data class SovereignSyncDeltaResponsePayload(
+    val latestRevision: Long,
+    val transportMode: SyncTransportMode = SyncTransportMode.L2CAP_COC,
+    val l2capPsm: Int? = null,
+    val inlineGzipBase64: String? = null,
+    val totalItemCount: Int = 0,
+    val message: String = "OK"
+)
+
+@Serializable
+data class SovereignFetchAudioRequestPayload(
+    val segmentId: String,
+    val preferL2cap: Boolean = true
+)
+
+@Serializable
+data class SovereignFetchAudioResponsePayload(
+    val segmentId: String,
+    val transportMode: SyncTransportMode = SyncTransportMode.L2CAP_COC,
+    val l2capPsm: Int? = null,
+    val wavSizeBytes: Long = 0L,
+    val sha256Checksum: String = "",
+    val message: String = "OK"
+)
+
+@Serializable
+data class RemoteSessionDto(
+    val sessionId: String,
+    val deviceId: String,
+    val firstSegmentAtMs: Long,
+    val lastSegmentAtMs: Long,
+    val segmentCount: Int
+)
+
+@Serializable
+data class RemoteSegmentDto(
+    val segmentId: String,
+    val sessionId: String,
+    val sequenceNumber: Long,
+    val startTimestampMs: Long,
+    val endTimestampMs: Long,
+    val durationMs: Long,
+    val wavSizeBytes: Long,
+    val checksum: String,
+    val syncedAtMs: Long,
+    val asrStatusName: String,
+    val asrError: String? = null,
+    val audioDeleted: Boolean = false,
+    val audioDeletedAtMs: Long? = null
+)
+
+@Serializable
+data class RemoteTranscriptDto(
+    val transcriptId: String,
+    val segmentId: String,
+    val sessionId: String,
+    val text: String,
+    val language: String,
+    val startTimeMs: Long,
+    val endTimeMs: Long,
+    val confidence: Float,
+    val speakerLabel: String? = null,
+    val asrProvider: String,
+    val createdAtMs: Long,
+    val memoryExtractionStatusName: String
+)
+
+@Serializable
+data class RemoteMemoryDto(
+    val memoryId: String,
+    val categoryName: String,
+    val title: String,
+    val content: String,
+    val sourceTranscriptId: String,
+    val sourceSegmentId: String,
+    val sessionId: String,
+    val sourceTimestampMs: Long,
+    val confidence: Float,
+    val certaintyLevelName: String,
+    val entitiesCsv: String = "",
+    val extractedAtMs: Long,
+    val isArchived: Boolean = false,
+    val isPinned: Boolean = false,
+    val updatedAtMs: Long = 0L
+)
+
+@Serializable
+data class RemoteEntityDto(
+    val entityId: String,
+    val name: String,
+    val normalizedName: String,
+    val entityTypeName: String,
+    val mentionCount: Int = 1,
+    val lastMentionedMs: Long
+)
+
+@Serializable
+data class RemoteCrossRefDto(
+    val memoryId: String,
+    val entityId: String
+)
+
+@Serializable
+data class RemoteTaskDto(
+    val taskId: String,
+    val memoryId: String? = null,
+    val sourceTranscriptId: String,
+    val title: String,
+    val notes: String,
+    val dueAtMs: Long? = null,
+    val dueLabel: String? = null,
+    val statusName: String,
+    val createdAtMs: Long,
+    val priority: Int = 1
+)
+
+@Serializable
+data class RemoteSummaryDto(
+    val summaryId: String,
+    val summaryTypeName: String,
+    val title: String,
+    val periodStartMs: Long,
+    val periodEndMs: Long,
+    val sessionId: String? = null,
+    val markdownBody: String,
+    val keyDecisionsJson: String = "[]",
+    val pendingTasksJson: String = "[]",
+    val followUpsJson: String = "[]",
+    val sourceTranscriptIdsJson: String = "[]",
+    val createdAtMs: Long
+)
+
+@Serializable
+data class RemoteAskAuditDto(
+    val queryId: String,
+    val question: String,
+    val answer: String,
+    val citedTranscriptIdsJson: String,
+    val citedMemoryIdsJson: String,
+    val providerUsed: String,
+    val createdAtMs: Long
+)
+
+@Serializable
+data class RemoteTombstoneDto(
+    val entityType: String,
+    val entityId: String,
+    val revision: Long,
+    val deletedAtMs: Long
+)
+
+@Serializable
+data class SovereignSyncDeltaBundle(
+    val latestRevision: Long,
+    val fullSnapshot: Boolean = false,
+    val serverTimeMs: Long = 0L,
+    val sessions: List<RemoteSessionDto> = emptyList(),
+    val segments: List<RemoteSegmentDto> = emptyList(),
+    val transcripts: List<RemoteTranscriptDto> = emptyList(),
+    val memories: List<RemoteMemoryDto> = emptyList(),
+    val entities: List<RemoteEntityDto> = emptyList(),
+    val crossRefs: List<RemoteCrossRefDto> = emptyList(),
+    val tasks: List<RemoteTaskDto> = emptyList(),
+    val summaries: List<RemoteSummaryDto> = emptyList(),
+    val askHistory: List<RemoteAskAuditDto> = emptyList(),
+    val tombstones: List<RemoteTombstoneDto> = emptyList()
+)

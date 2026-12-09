@@ -28,9 +28,15 @@ class PrimaryAiApplication : Application() {
         audioRetentionManager.schedulePeriodicCleanup()
         appScope.launch {
             runCatching {
-                if (settingsRepo.getDeviceRole() == AppDeviceRole.PRIMARY) {
-                    audioRetentionManager.enforceRetentionPolicy()
-                    PrimarySyncService.enqueueOfflineProcessingFallback(this@PrimaryAiApplication)
+                when (settingsRepo.getDeviceRole()) {
+                    AppDeviceRole.PRIMARY -> {
+                        audioRetentionManager.enforceRetentionPolicy()
+                        PrimarySyncService.enqueueOfflineProcessingFallback(this@PrimaryAiApplication)
+                    }
+                    AppDeviceRole.SOVEREIGN_VAULT -> {
+                        audioRetentionManager.enforceRetentionPolicy()
+                    }
+                    else -> Unit
                 }
             }
         }

@@ -114,6 +114,7 @@ import com.personalai.primary.ui.MemoryVaultFilter
 import com.personalai.primary.ui.PrimaryUiState
 import com.personalai.primary.ui.theme.SecondMindColors
 import com.personalai.protocol.BleConnectionState
+import com.personalai.protocol.PeerRoleType
 import com.personalai.protocol.RecorderConfigPayload
 import com.personalai.protocol.RecorderState
 import com.personalai.protocol.StopMode
@@ -201,7 +202,8 @@ fun PrimaryAppShell(
     onSetAutoSync: (Boolean) -> Unit,
     onSetAutoTranscribe: (Boolean) -> Unit,
     onWipeAllLocalData: () -> Unit,
-    onSwitchToSecondary: () -> Unit
+    onSwitchToSecondary: () -> Unit,
+    onOpenRolePicker: (() -> Unit)? = null
 ) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var deviceSubTab by rememberSaveable { mutableIntStateOf(2) } // 0=Recorder, 1=Pairing, 2=AI & Storage
@@ -568,7 +570,8 @@ fun PrimaryAppShell(
                     onSetAutoSync = onSetAutoSync,
                     onSetAutoTranscribe = onSetAutoTranscribe,
                     onWipeAllLocalData = onWipeAllLocalData,
-                    onSwitchToSecondary = onSwitchToSecondary
+                    onSwitchToSecondary = onSwitchToSecondary,
+                    onOpenRolePicker = onOpenRolePicker
                 )
             }
         }
@@ -1681,7 +1684,8 @@ private fun DeviceAndSettingsHubTab(
     onSetAutoSync: (Boolean) -> Unit,
     onSetAutoTranscribe: (Boolean) -> Unit,
     onWipeAllLocalData: () -> Unit,
-    onSwitchToSecondary: () -> Unit
+    onSwitchToSecondary: () -> Unit,
+    onOpenRolePicker: (() -> Unit)? = null
 ) {
     val subTabChipColors = galleryFilterChipColors(onWhiteCard = false, useCoralSelection = true)
 
@@ -1764,7 +1768,8 @@ private fun DeviceAndSettingsHubTab(
                 onSetAutoSync = onSetAutoSync,
                 onSetAutoTranscribe = onSetAutoTranscribe,
                 onWipeAllLocalData = onWipeAllLocalData,
-                onSwitchToSecondary = onSwitchToSecondary
+                onSwitchToSecondary = onSwitchToSecondary,
+                onOpenRolePicker = onOpenRolePicker
             )
         }
     }
@@ -1866,7 +1871,7 @@ private fun PairingTab(
                         color = SecondMindColors.PrimaryInk
                     )
                     Text(
-                        "Recorder: ${sas.serverDeviceName} (${sas.serverDeviceId.take(8)}…)",
+                        "${if (sas.peerRole == PeerRoleType.SOVEREIGN_VAULT) "Sovereign Vault" else "Recorder"}: ${sas.serverDeviceName} (${sas.serverDeviceId.take(8)}…)",
                         style = MaterialTheme.typography.bodySmall,
                         color = SecondMindColors.SecondaryInk
                     )
@@ -1877,7 +1882,11 @@ private fun PairingTab(
                         color = SecondMindColors.CyanAccent
                     )
                     Text(
-                        "Approve on your Secondary Recorder as well, then tap Confirm.",
+                        if (sas.peerRole == PeerRoleType.SOVEREIGN_VAULT) {
+                            "Approve on your Sovereign Vault device as well, then tap Confirm to link Live, Ask & 2nd Mind."
+                        } else {
+                            "Approve on your Secondary Recorder as well, then tap Confirm."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = SecondMindColors.SecondaryInk
                     )
@@ -1904,7 +1913,7 @@ private fun PairingTab(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (!uiState.isScanning) {
                     SoftPillButton(
-                        text = "Scan for Secondary Recorder",
+                        text = "Scan for Recorder or Sovereign Vault",
                         icon = Icons.Default.Bluetooth,
                         enabled = uiState.permissions.canUseBle,
                         containerColor = SecondMindColors.PrimaryInk,
@@ -1941,8 +1950,25 @@ private fun PairingTab(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Text(dev.name, fontWeight = FontWeight.SemiBold, color = SecondMindColors.PrimaryInk)
+                        StatusPill(
+                            label = if (dev.peerRole == PeerRoleType.SOVEREIGN_VAULT) {
+                                "Sovereign Vault • All-in-One AI"
+                            } else {
+                                "Secondary Recorder"
+                            },
+                            dotColor = if (dev.peerRole == PeerRoleType.SOVEREIGN_VAULT) {
+                                SecondMindColors.EmeraldPrivacy
+                            } else {
+                                SecondMindColors.CyanAccent
+                            },
+                            containerColor = if (dev.peerRole == PeerRoleType.SOVEREIGN_VAULT) {
+                                SecondMindColors.EmeraldContainer
+                            } else {
+                                SecondMindColors.BlueSoftContainer
+                            }
+                        )
                         Text(
                             "Addr: ${dev.address} • RSSI: ${dev.rssi} dBm",
                             style = MaterialTheme.typography.bodySmall,
@@ -2185,7 +2211,8 @@ private fun SettingsAndHealthTab(
     onSetAutoSync: (Boolean) -> Unit,
     onSetAutoTranscribe: (Boolean) -> Unit,
     onWipeAllLocalData: () -> Unit,
-    onSwitchToSecondary: () -> Unit
+    onSwitchToSecondary: () -> Unit,
+    onOpenRolePicker: (() -> Unit)? = null
 ) {
     val settings = uiState.appSettings
     val cardChipColors = galleryFilterChipColors(onWhiteCard = true)
@@ -2720,7 +2747,15 @@ private fun SettingsAndHealthTab(
                 }) { Text("Switch to Secondary", color = SecondMindColors.CyanAccent) }
             },
             dismissButton = {
-                TextButton(onClick = { confirmSwitchRole = false }) { Text("Cancel") }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (onOpenRolePicker != null) {
+                        TextButton(onClick = {
+                            confirmSwitchRole = false
+                            onOpenRolePicker()
+                        }) { Text("All Roles", color = SecondMindColors.EmeraldPrivacy) }
+                    }
+                    TextButton(onClick = { confirmSwitchRole = false }) { Text("Cancel") }
+                }
             }
         )
     }

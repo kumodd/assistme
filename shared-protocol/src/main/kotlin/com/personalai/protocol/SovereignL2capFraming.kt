@@ -1,0 +1,195 @@
+package com.personalai.protocol
+
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.security.GeneralSecurityException
+import java.security.SecureRandom
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+/**
+ * Authenticated, GZIP-compressed, AES-256-GCM encrypted L2CAP CoC bulk transfer framing for
+ * Sovereign Vault delta sync bundles and on-demand single-clip audio playback fetches.
+ */
+object SovereignL2capFraming {
+    const val REQ_END: Byte = 0
+    const val REQ_VAULT_DELTA: Byte = 1
+    const val REQ_AUDIO_CLIP: Byte = 2
+
+    const val STATUS_OK: Byte = 0
+    const val STATUS_NOT_FOUND: Byte = 1
+    const val STATUS_ERROR: Byte = 2
+
+    private const val CHUNK_SIZE = 16_384
+    private const val IV_SIZE = 12
+    private const val GCM_TAG_BITS = 128
+    private const val ALGORITHM = "AES/GCM/NoPadding"
+    private const val MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024 // 16 MiB zip-bomb safety ceiling
+    private val secureRandom = SecureRandom()
+
+    sealed interface Request {
+        data class VaultDelta(val sinceRevision: Long, val sinceTimestampMs: Long) : Request
+        data class AudioClip(val segmentId: String, val resumeOffsetBytes: Long) : Request
+    }
+
+    fun writeVaultDeltaRequest(out: OutputStream, sinceRevision: Long, sinceTimestampMs: Long) {
+        val dos = DataOutputStream(out)
+        dos.writeByte(REQ_VAULT_DELTA.toInt())
+        dos.writeLong(sinceRevision.coerceAtLeast(0L))
+        dos.writeLong(sinceTimestampMs.coerceAtLeast(0L))
+        dos.flush()
+    }
+
+    fun writeAudioClipRequest(out: OutputStream, segmentId: String, resumeOffsetBytes: Long = 0L) {
+        val dos = DataOutputStream(out)
+        val idBytes = segmentId.toByteArray(Charsets.UTF_8)
+        dos.writeByte(REQ_AUDIO_CLIP.toInt())
+        dos.writeShort(idBytes.size)
+        dos.write(idBytes)
+        dos.writeLong(resumeOffsetBytes.coerceAtLeast(0L))
+        dos.flush()
+    }
+
+    fun writeEndOfSession(out: OutputStream) {
+        val dos = DataOutputStream(out)
+        dos.writeByte(REQ_END.toInt())
+        dos.flush()
+    }
+
+    fun readRequest(input: InputStream): Request? {
+        val dis = DataInputStream(input)
+        return when (dis.readByte()) {
+            REQ_END -> null
+            REQ_VAULT_DELTA -> {
+                val sinceRev = dis.readLong().coerceAtLeast(0L)
+                val sinceTs = dis.readLong().coerceAtLeast(0L)
+                Request.VaultDelta(sinceRev, sinceTs)
+            }
+            REQ_AUDIO_CLIP -> {
+                val len = dis.readUnsignedShort()
+                require(len in 1..256) { "Invalid segmentId length: $len" }
+                val idBytes = ByteArray(len)
+                dis.readFully(idBytes)
+                val offset = dis.readLong().coerceAtLeast(0L)
+                Request.AudioClip(String(idBytes, Charsets.UTF_8), offset)
+            }
+            else -> throw IllegalArgumentException("Unknown Sovereign L2CAP request opcode")
+        }
+    }
+
+    fun writeErrorStatus(out: OutputStream, status: Byte) {
+        val dos = DataOutputStream(out)
+        dos.writeByte(status.toInt())
+        dos.writeLong(0L)
+        dos.flush()
+    }
+
+    fun streamEncryptedPayload(
+        out: OutputStream,
+        aadContext: String,
+        payloadBytes: ByteArray,
+        resumeOffsetBytes: Long = 0L,
+        sessionEncryptionKey: ByteArray
+    ) {
+        val dos = DataOutputStream(out)
+        val keySpec = SecretKeySpec(sessionEncryptionKey, "AES")
+        val totalLen = payloadBytes.size.toLong()
+        dos.writeByte(STATUS_OK.toInt())
+        dos.writeLong(totalLen)
+
+        var offset = resumeOffsetBytes.toInt().coerceIn(0, payloadBytes.size)
+        while (offset < payloadBytes.size) {
+            val plainLen = minOf(CHUNK_SIZE, payloadBytes.size - offset)
+            val iv = ByteArray(IV_SIZE).also(secureRandom::nextBytes)
+            val cipher = Cipher.getInstance(ALGORITHM).apply {
+                init(Cipher.ENCRYPT_MODE, keySpec, GCMParameterSpec(GCM_TAG_BITS, iv))
+                updateAAD("$aadContext|$offset".toByteArray(Charsets.UTF_8))
+            }
+            val encrypted = cipher.doFinal(payloadBytes, offset, plainLen)
+            dos.writeInt(plainLen)
+            dos.write(iv)
+            dos.writeInt(encrypted.size)
+            dos.write(encrypted)
+            offset += plainLen
+        }
+        dos.writeInt(0) // EOF marker
+        dos.flush()
+    }
+
+    fun receiveEncryptedPayload(
+        input: InputStream,
+        aadContext: String,
+        resumeOffsetBytes: Long = 0L,
+        sessionEncryptionKey: ByteArray,
+        onProgress: ((receivedBytes: Long, totalBytes: Long) -> Unit)? = null
+    ): ByteArray {
+        val dis = DataInputStream(input)
+        val status = dis.readByte()
+        val totalLen = dis.readLong()
+        if (status != STATUS_OK) {
+            throw IllegalStateException("Sovereign peer returned L2CAP error status=$status")
+        }
+        if (totalLen < 0 || totalLen > MAX_DECOMPRESSED_BYTES) {
+            throw GeneralSecurityException("Invalid Sovereign L2CAP payload length=$totalLen")
+        }
+        val keySpec = SecretKeySpec(sessionEncryptionKey, "AES")
+        val out = ByteArrayOutputStream(totalLen.toInt().coerceAtMost(262_144))
+        var currentOffset = resumeOffsetBytes
+        while (true) {
+            val plainLen = dis.readInt()
+            if (plainLen == 0) break
+            if (plainLen < 0 || plainLen > CHUNK_SIZE * 2) {
+                throw GeneralSecurityException("Invalid Sovereign L2CAP chunk plainLen=$plainLen")
+            }
+            val iv = ByteArray(IV_SIZE)
+            dis.readFully(iv)
+            val cipherLen = dis.readInt()
+            if (cipherLen <= 0 || cipherLen > plainLen + 64) {
+                throw GeneralSecurityException("Invalid Sovereign L2CAP chunk cipherLen=$cipherLen")
+            }
+            val encrypted = ByteArray(cipherLen)
+            dis.readFully(encrypted)
+
+            val cipher = Cipher.getInstance(ALGORITHM).apply {
+                init(Cipher.DECRYPT_MODE, keySpec, GCMParameterSpec(GCM_TAG_BITS, iv))
+                updateAAD("$aadContext|$currentOffset".toByteArray(Charsets.UTF_8))
+            }
+            val plain = cipher.doFinal(encrypted)
+            out.write(plain)
+            currentOffset += plain.size
+            onProgress?.invoke(currentOffset, totalLen)
+        }
+        return out.toByteArray()
+    }
+
+    fun gzipCompress(plain: ByteArray): ByteArray {
+        val baos = ByteArrayOutputStream()
+        GZIPOutputStream(baos).use { it.write(plain) }
+        return baos.toByteArray()
+    }
+
+    fun gzipDecompress(compressed: ByteArray, maxBytes: Int = MAX_DECOMPRESSED_BYTES): ByteArray {
+        val out = ByteArrayOutputStream()
+        GZIPInputStream(ByteArrayInputStream(compressed)).use { gis ->
+            val buf = ByteArray(8_192)
+            var total = 0
+            while (true) {
+                val read = gis.read(buf)
+                if (read <= 0) break
+                total += read
+                if (total > maxBytes) {
+                    throw GeneralSecurityException("Decompressed payload exceeds safety ceiling ($maxBytes bytes)")
+                }
+                out.write(buf, 0, read)
+            }
+        }
+        return out.toByteArray()
+    }
+}

@@ -19,6 +19,7 @@ import androidx.room.TypeConverters
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.personalai.protocol.CommandType
+import com.personalai.protocol.PeerRoleType
 import com.personalai.protocol.ProtocolErrorCode
 import com.personalai.protocol.RecorderState
 import kotlinx.coroutines.flow.Flow
@@ -97,7 +98,11 @@ data class PairedRecorderEntity(
     val lastBatteryPct: Int = -1,
     val lastFreeStorageBytes: Long = 0L,
     val lastTotalStorageBytes: Long = 0L,
-    val lastPendingSyncCount: Int = 0
+    val lastPendingSyncCount: Int = 0,
+    @ColumnInfo(defaultValue = "'SECONDARY_RECORDER'")
+    val peerRole: PeerRoleType = PeerRoleType.SECONDARY_RECORDER,
+    @ColumnInfo(defaultValue = "0")
+    val lastVaultRevision: Long = 0L
 )
 
 @Entity(tableName = "command_audit")
@@ -366,6 +371,29 @@ data class AskAiAuditEntity(
     val createdAtMs: Long
 )
 
+@Entity(
+    tableName = "vault_tombstones",
+    indices = [Index(value = ["revision"])]
+)
+data class VaultTombstoneEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val entityType: String,
+    val entityId: String,
+    val revision: Long,
+    val deletedAtMs: Long
+)
+
+@Entity(
+    tableName = "sovereign_command_dedupe",
+    indices = [Index(value = ["expiresAtMs"])]
+)
+data class SovereignCommandDedupeEntity(
+    @PrimaryKey val commandId: String,
+    val sequenceNumber: Long,
+    val expiresAtMs: Long,
+    val ackJson: String
+)
+
 data class SegmentWithTranscript(
     @Embedded val segment: SyncedSegmentEntity,
     @Relation(
@@ -408,6 +436,9 @@ class PrimaryTypeConverters {
 
     @TypeConverter fun fromEmbeddingOwner(value: EmbeddingOwnerType): String = value.name
     @TypeConverter fun toEmbeddingOwner(value: String): EmbeddingOwnerType = EmbeddingOwnerType.valueOf(value)
+
+    @TypeConverter fun fromPeerRole(value: PeerRoleType): String = value.name
+    @TypeConverter fun toPeerRole(value: String): PeerRoleType = PeerRoleType.parseOrDefault(value)
 }
 
 @Dao
@@ -735,6 +766,75 @@ interface MemoryDao {
     suspend fun deleteAllAskAiHistory()
 }
 
+@Dao
+interface SovereignSyncDao {
+    @Query("SELECT * FROM synced_sessions ORDER BY lastSegmentAtMs DESC LIMIT :limit")
+    suspend fun getRecentSessions(limit: Int = 300): List<SyncedSessionEntity>
+
+    @Query("SELECT * FROM synced_sessions WHERE lastSegmentAtMs >= :sinceMs ORDER BY lastSegmentAtMs DESC LIMIT :limit")
+    suspend fun getSessionsSince(sinceMs: Long, limit: Int = 200): List<SyncedSessionEntity>
+
+    @Query("SELECT * FROM synced_segments ORDER BY startTimestampMs DESC LIMIT :limit")
+    suspend fun getRecentSegments(limit: Int = 400): List<SyncedSegmentEntity>
+
+    @Query("SELECT * FROM synced_segments WHERE syncedAtMs >= :sinceMs OR startTimestampMs >= :sinceMs OR COALESCE(audioDeletedAtMs, 0) >= :sinceMs ORDER BY startTimestampMs DESC LIMIT :limit")
+    suspend fun getSegmentsSince(sinceMs: Long, limit: Int = 200): List<SyncedSegmentEntity>
+
+    @Query("SELECT * FROM transcripts ORDER BY startTimeMs DESC LIMIT :limit")
+    suspend fun getRecentTranscripts(limit: Int = 400): List<TranscriptEntity>
+
+    @Query("SELECT * FROM transcripts WHERE createdAtMs >= :sinceMs OR startTimeMs >= :sinceMs ORDER BY startTimeMs DESC LIMIT :limit")
+    suspend fun getTranscriptsSince(sinceMs: Long, limit: Int = 200): List<TranscriptEntity>
+
+    @Query("SELECT * FROM memory_items ORDER BY sourceTimestampMs DESC LIMIT :limit")
+    suspend fun getAllMemories(limit: Int = 600): List<MemoryItemEntity>
+
+    @Query("SELECT * FROM memory_items WHERE extractedAtMs >= :sinceMs OR updatedAtMs >= :sinceMs ORDER BY sourceTimestampMs DESC LIMIT :limit")
+    suspend fun getMemoriesSince(sinceMs: Long, limit: Int = 300): List<MemoryItemEntity>
+
+    @Query("SELECT * FROM entity_nodes ORDER BY mentionCount DESC, lastMentionedMs DESC LIMIT :limit")
+    suspend fun getTopEntities(limit: Int = 120): List<EntityNodeEntity>
+
+    @Query("SELECT * FROM memory_entity_cross_ref WHERE memoryId IN (:memoryIds)")
+    suspend fun getCrossRefsForMemories(memoryIds: List<String>): List<MemoryEntityCrossRef>
+
+    @Query("SELECT * FROM task_reminders ORDER BY createdAtMs DESC LIMIT :limit")
+    suspend fun getAllTasks(limit: Int = 400): List<TaskReminderEntity>
+
+    @Query("SELECT * FROM task_reminders WHERE taskId = :taskId LIMIT 1")
+    suspend fun getTaskById(taskId: String): TaskReminderEntity?
+
+    @Query("SELECT * FROM summaries ORDER BY periodEndMs DESC, createdAtMs DESC LIMIT :limit")
+    suspend fun getAllSummaries(limit: Int = 80): List<SummaryEntity>
+
+    @Query("SELECT * FROM summaries WHERE createdAtMs >= :sinceMs ORDER BY createdAtMs DESC LIMIT :limit")
+    suspend fun getSummariesSince(sinceMs: Long, limit: Int = 60): List<SummaryEntity>
+
+    @Query("SELECT * FROM ask_ai_audit ORDER BY createdAtMs DESC LIMIT :limit")
+    suspend fun getAskHistory(limit: Int = 60): List<AskAiAuditEntity>
+
+    @Query("SELECT * FROM ask_ai_audit WHERE createdAtMs >= :sinceMs ORDER BY createdAtMs DESC LIMIT :limit")
+    suspend fun getAskHistorySince(sinceMs: Long, limit: Int = 40): List<AskAiAuditEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertTombstone(tombstone: VaultTombstoneEntity)
+
+    @Query("SELECT * FROM vault_tombstones WHERE revision > :sinceRevision ORDER BY revision ASC")
+    suspend fun getTombstonesSince(sinceRevision: Long): List<VaultTombstoneEntity>
+
+    @Query("DELETE FROM vault_tombstones WHERE deletedAtMs < :beforeMs")
+    suspend fun pruneOldTombstones(beforeMs: Long)
+
+    @Query("SELECT * FROM sovereign_command_dedupe WHERE commandId = :commandId LIMIT 1")
+    suspend fun findCommandDedupe(commandId: String): SovereignCommandDedupeEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCommandDedupe(entity: SovereignCommandDedupeEntity)
+
+    @Query("DELETE FROM sovereign_command_dedupe WHERE expiresAtMs < :nowMs")
+    suspend fun pruneCommandDedupe(nowMs: Long)
+}
+
 @Database(
     entities = [
         PairedRecorderEntity::class,
@@ -749,9 +849,11 @@ interface MemoryDao {
         TaskReminderEntity::class,
         SummaryEntity::class,
         EmbeddingVectorEntity::class,
-        AskAiAuditEntity::class
+        AskAiAuditEntity::class,
+        VaultTombstoneEntity::class,
+        SovereignCommandDedupeEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = true
 )
 @TypeConverters(PrimaryTypeConverters::class)
@@ -761,6 +863,7 @@ abstract class PrimaryDatabase : RoomDatabase() {
     abstract fun syncedContentDao(): SyncedContentDao
     abstract fun transcriptDao(): TranscriptDao
     abstract fun memoryDao(): MemoryDao
+    abstract fun sovereignSyncDao(): SovereignSyncDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -1000,6 +1103,37 @@ abstract class PrimaryDatabase : RoomDatabase() {
                 // resetting a Secondary recorder never silently drops segments whose sequence restarts at #1.
                 db.execSQL("DROP INDEX IF EXISTS `index_synced_segments_sequenceNumber`")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_synced_segments_sequenceNumber` ON `synced_segments` (`sequenceNumber`)")
+            }
+        }
+
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `paired_recorders` ADD COLUMN `peerRole` TEXT NOT NULL DEFAULT 'SECONDARY_RECORDER'")
+                db.execSQL("ALTER TABLE `paired_recorders` ADD COLUMN `lastVaultRevision` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `vault_tombstones` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `entityType` TEXT NOT NULL,
+                        `entityId` TEXT NOT NULL,
+                        `revision` INTEGER NOT NULL,
+                        `deletedAtMs` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_vault_tombstones_revision` ON `vault_tombstones` (`revision`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `sovereign_command_dedupe` (
+                        `commandId` TEXT NOT NULL,
+                        `sequenceNumber` INTEGER NOT NULL,
+                        `expiresAtMs` INTEGER NOT NULL,
+                        `ackJson` TEXT NOT NULL,
+                        PRIMARY KEY(`commandId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_sovereign_command_dedupe_expiresAtMs` ON `sovereign_command_dedupe` (`expiresAtMs`)")
             }
         }
     }

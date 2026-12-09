@@ -2,7 +2,12 @@ package com.personalai.protocol
 
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.GeneralSecurityException
+import java.security.SecureRandom
 import java.util.UUID
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 data class ProtocolEnvelope(
     val protocolVersion: Int = BleProtocolConstants.PROTOCOL_VERSION,
@@ -16,6 +21,55 @@ data class ProtocolEnvelope(
     val payload: ByteArray,
     val hmacTag: ByteArray = ByteArray(HMAC_SIZE)
 ) {
+    val isPayloadEncrypted: Boolean
+        get() = (flags and FLAG_ENCRYPTED_PAYLOAD) != 0
+
+    /**
+     * Encrypts [payload] with AES-256-GCM using the ephemeral ECDH session encryption key,
+     * binding envelope metadata as AAD. Always call [signedWith] AFTER encrypting (Encrypt-then-MAC).
+     */
+    fun encryptPayload(sessionEncryptionKey: ByteArray): ProtocolEnvelope {
+        if (isPayloadEncrypted) return this
+        val iv = ByteArray(GCM_IV_SIZE).also(secureRandom::nextBytes)
+        val cipher = Cipher.getInstance(GCM_ALGORITHM).apply {
+            init(Cipher.ENCRYPT_MODE, SecretKeySpec(sessionEncryptionKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
+            updateAAD(encryptionAad())
+        }
+        val ciphertext = cipher.doFinal(payload)
+        val combined = ByteArray(GCM_IV_SIZE + ciphertext.size)
+        System.arraycopy(iv, 0, combined, 0, GCM_IV_SIZE)
+        System.arraycopy(ciphertext, 0, combined, GCM_IV_SIZE, ciphertext.size)
+        return copy(
+            flags = flags or FLAG_ENCRYPTED_PAYLOAD,
+            payload = combined
+        )
+    }
+
+    /**
+     * Decrypts [payload] if [FLAG_ENCRYPTED_PAYLOAD] is set; returns `this` unchanged otherwise.
+     * Throws [GeneralSecurityException] on tampered or invalid ciphertext.
+     */
+    fun decryptPayload(sessionEncryptionKey: ByteArray): ProtocolEnvelope {
+        if (!isPayloadEncrypted) return this
+        if (payload.size < GCM_IV_SIZE + (GCM_TAG_BITS / 8)) {
+            throw GeneralSecurityException("Encrypted envelope payload too short: ${payload.size}")
+        }
+        val iv = payload.copyOfRange(0, GCM_IV_SIZE)
+        val ciphertext = payload.copyOfRange(GCM_IV_SIZE, payload.size)
+        val cipher = Cipher.getInstance(GCM_ALGORITHM).apply {
+            init(Cipher.DECRYPT_MODE, SecretKeySpec(sessionEncryptionKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
+            updateAAD(encryptionAad())
+        }
+        val plaintext = cipher.doFinal(ciphertext)
+        return copy(
+            flags = flags and FLAG_ENCRYPTED_PAYLOAD.inv(),
+            payload = plaintext
+        )
+    }
+
+    private fun encryptionAad(): ByteArray =
+        "$commandId|$sequenceNumber|${msgType.code}|$opCode".toByteArray(Charsets.UTF_8)
+
     fun encode(): ByteArray {
         val uuid = UUID.fromString(commandId)
         val total = HEADER_SIZE + payload.size + HMAC_SIZE
@@ -92,6 +146,12 @@ data class ProtocolEnvelope(
         const val HMAC_SIZE = 32
         const val FLAG_REQUIRES_ACK = 0x01
         const val FLAG_AUTHENTICATED = 0x02
+        const val FLAG_ENCRYPTED_PAYLOAD = 0x04
+
+        private const val GCM_IV_SIZE = 12
+        private const val GCM_TAG_BITS = 128
+        private const val GCM_ALGORITHM = "AES/GCM/NoPadding"
+        private val secureRandom = SecureRandom()
 
         fun decode(bytes: ByteArray): Result<ProtocolEnvelope> = runCatching {
             require(bytes.size >= HEADER_SIZE + HMAC_SIZE) {

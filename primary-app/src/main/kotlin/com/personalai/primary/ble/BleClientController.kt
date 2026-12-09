@@ -40,6 +40,7 @@ import com.personalai.protocol.MessageIdGenerator
 import com.personalai.protocol.PacketReassembler
 import com.personalai.protocol.PairingExchangeRequestPayload
 import com.personalai.protocol.PairingExchangeResponsePayload
+import com.personalai.protocol.PeerRoleType
 import com.personalai.protocol.PingPayload
 import com.personalai.protocol.PingResponsePayload
 import com.personalai.protocol.ProtocolCrypto
@@ -48,6 +49,10 @@ import com.personalai.protocol.ProtocolErrorCode
 import com.personalai.protocol.RecorderConfigPayload
 import com.personalai.protocol.RecorderStatusPayload
 import com.personalai.protocol.SessionKeys
+import com.personalai.protocol.SovereignAskStreamEventPayload
+import com.personalai.protocol.SovereignLiveCaptionPayload
+import com.personalai.protocol.SovereignLiveStatusPayload
+import com.personalai.protocol.SovereignVaultRevisionPayload
 import com.personalai.protocol.StartRecordingPayload
 import com.personalai.protocol.StatusEventType
 import com.personalai.protocol.StopMode
@@ -90,7 +95,8 @@ data class PendingSasConfirmation(
     val serverDeviceName: String,
     val sasCode: String,
     val derivedMasterKey: ByteArray,
-    val firmwareVersion: String
+    val firmwareVersion: String,
+    val peerRole: PeerRoleType = PeerRoleType.SECONDARY_RECORDER
 )
 
 data class CommandFeedback(
@@ -152,6 +158,19 @@ class BleClientController @Inject constructor(
 
     private val _commandFeedback = MutableSharedFlow<CommandFeedback>(extraBufferCapacity = 32)
     val commandFeedback: SharedFlow<CommandFeedback> = _commandFeedback.asSharedFlow()
+
+    // --- Sovereign Vault Remote Control live push streams ---
+    private val _sovereignLiveStatus = MutableStateFlow<SovereignLiveStatusPayload?>(null)
+    val sovereignLiveStatus: StateFlow<SovereignLiveStatusPayload?> = _sovereignLiveStatus.asStateFlow()
+
+    private val _sovereignLiveCaption = MutableStateFlow<SovereignLiveCaptionPayload?>(null)
+    val sovereignLiveCaption: StateFlow<SovereignLiveCaptionPayload?> = _sovereignLiveCaption.asStateFlow()
+
+    private val _sovereignAskEvents = MutableSharedFlow<SovereignAskStreamEventPayload>(extraBufferCapacity = 128)
+    val sovereignAskEvents: SharedFlow<SovereignAskStreamEventPayload> = _sovereignAskEvents.asSharedFlow()
+
+    private val _sovereignVaultRevisionEvents = MutableSharedFlow<SovereignVaultRevisionPayload>(extraBufferCapacity = 32)
+    val sovereignVaultRevisionEvents: SharedFlow<SovereignVaultRevisionPayload> = _sovereignVaultRevisionEvents.asSharedFlow()
 
     private var activeGatt: BluetoothGatt? = null
     private var targetAddress: String? = null
@@ -311,13 +330,19 @@ class BleClientController @Inject constructor(
             }
 
             val info = readDeviceInfoSnapshot()
+            val resolvedRole = if (resp.peerRole == PeerRoleType.SOVEREIGN_VAULT || info?.peerRole == PeerRoleType.SOVEREIGN_VAULT) {
+                PeerRoleType.SOVEREIGN_VAULT
+            } else {
+                PeerRoleType.SECONDARY_RECORDER
+            }
             _pendingSas.value = PendingSasConfirmation(
                 bleAddress = address,
                 serverDeviceId = resp.serverDeviceId,
                 serverDeviceName = resp.serverDeviceName,
                 sasCode = sasCode,
                 derivedMasterKey = derivedMasterKey,
-                firmwareVersion = info?.firmwareVersion ?: "0.2.0"
+                firmwareVersion = info?.firmwareVersion ?: "1.1.0",
+                peerRole = resolvedRole
             )
         }
     }
@@ -334,7 +359,8 @@ class BleClientController @Inject constructor(
                     bleAddress = pending.bleAddress,
                     firmwareVersion = pending.firmwareVersion,
                     pairedAtMs = System.currentTimeMillis(),
-                    lastConnectedAtMs = System.currentTimeMillis()
+                    lastConnectedAtMs = System.currentTimeMillis(),
+                    peerRole = pending.peerRole
                 )
             )
             _pendingSas.value = null
@@ -372,6 +398,106 @@ class BleClientController @Inject constructor(
                 allowDuringSync = false
             )
         }
+    }
+
+    /**
+     * Active link watchdog ping returning true if the peer responded cleanly.
+     */
+    suspend fun watchdogPing(): Boolean {
+        if (_bleState.value != BleConnectionState.READY) return false
+        val ack = sendEnvelopeAndAwaitAck(
+            commandType = CommandType.PING,
+            payloadBytes = json.encodeToString(PingPayload(System.currentTimeMillis())).toByteArray(Charsets.UTF_8),
+            authenticated = true,
+            explicitSequence = sequenceGenerator.getAndIncrement(),
+            timeoutMs = 5_000L
+        )
+        return ack != null && ack.success
+    }
+
+    /**
+     * Adjusts BLE connection interval dynamically: HIGH (~15ms) during Ask Sunbo streaming or
+     * L2CAP delta syncs, BALANCED (~40ms) when idle to preserve battery.
+     */
+    @SuppressLint("MissingPermission")
+    suspend fun setConnectionPriorityHigh(high: Boolean) {
+        val gatt = activeGatt ?: return
+        if (!permissionManager.hasBlePermissions()) return
+        gattOpMutex.withLock {
+            runCatching {
+                gatt.requestConnectionPriority(
+                    if (high) BluetoothGatt.CONNECTION_PRIORITY_HIGH else BluetoothGatt.CONNECTION_PRIORITY_BALANCED
+                )
+            }
+        }
+    }
+
+    /**
+     * Sends an AES-256-GCM encrypted + HMAC-SHA256 authenticated Sovereign Vault command and
+     * returns the decrypted [AcknowledgementPayload].
+     */
+    suspend fun sendSovereignCommand(
+        type: CommandType,
+        payloadJson: String = "{}",
+        timeoutMs: Long = 10_000L,
+        allowDuringSync: Boolean = true,
+        retries: Int = 2
+    ): AcknowledgementPayload? {
+        val state = _bleState.value
+        val validState = state == BleConnectionState.READY ||
+            (allowDuringSync && state == BleConnectionState.SYNCHRONIZING)
+        if (!validState) {
+            return AcknowledgementPayload(
+                commandId = UUID.randomUUID().toString(),
+                commandType = type,
+                success = false,
+                errorCode = ProtocolErrorCode.AUTH_FAILED,
+                message = "Sovereign Vault not connected ($state)",
+                serverTimeMs = System.currentTimeMillis()
+            )
+        }
+        val cmdId = UUID.randomUUID().toString()
+        val seq = sequenceGenerator.getAndIncrement()
+        val payloadBytes = payloadJson.toByteArray(Charsets.UTF_8)
+        repeat(retries.coerceAtLeast(1)) { attempt ->
+            val ack = sendEnvelopeAndAwaitAck(
+                commandType = type,
+                payloadBytes = payloadBytes,
+                authenticated = true,
+                encryptPayload = true,
+                explicitCommandId = cmdId,
+                explicitSequence = seq,
+                timeoutMs = timeoutMs
+            )
+            if (ack != null) return ack
+            if (attempt == 0 && retries > 1 && _bleState.value == BleConnectionState.READY) {
+                delay(250L)
+            }
+        }
+        return null
+    }
+
+    suspend fun requestSovereignLiveStatus(): SovereignLiveStatusPayload? {
+        val ack = sendSovereignCommand(CommandType.SV_GET_LIVE_STATUS, "{}", timeoutMs = 8_000L)
+            ?: return null
+        if (!ack.success || ack.dataJson.isNullOrBlank()) return null
+        val parsed = runCatching {
+            json.decodeFromString<SovereignLiveStatusPayload>(ack.dataJson!!)
+        }.getOrNull() ?: return null
+        _sovereignLiveStatus.value = parsed
+        return parsed
+    }
+
+    suspend fun updatePairedVaultRevision(revision: Long) {
+        val paired = pairedDao.getPairedDevice() ?: return
+        if (revision > paired.lastVaultRevision) {
+            pairedDao.upsert(paired.copy(lastVaultRevision = revision, lastSyncTimestampMs = System.currentTimeMillis()))
+        }
+    }
+
+    fun clearSovereignLiveTelemetry() {
+        _sovereignLiveStatus.value = null
+        _sovereignLiveCaption.value = null
     }
 
     fun cancelPendingPairing() {
@@ -434,6 +560,8 @@ class BleClientController @Inject constructor(
             _remoteStorage.value = null
             _remoteDeviceInfo.value = null
             _remoteConfig.value = null
+            _sovereignLiveStatus.value = null
+            _sovereignLiveCaption.value = null
         }
     }
 
@@ -978,8 +1106,60 @@ class BleClientController @Inject constructor(
                 _remoteStatus.value = status
                 persistTelemetrySnapshot(status)
             }
+            StatusEventType.SV_LIVE_STATUS_PUSH -> {
+                val decrypted = verifyAndDecryptStatusEnvelope(env) ?: return
+                val status = runCatching {
+                    json.decodeFromString<SovereignLiveStatusPayload>(decrypted.payload.toString(Charsets.UTF_8))
+                }.getOrNull() ?: return
+                _sovereignLiveStatus.value = status
+                persistSovereignTelemetry(status)
+            }
+            StatusEventType.SV_LIVE_CAPTION_PUSH -> {
+                val decrypted = verifyAndDecryptStatusEnvelope(env) ?: return
+                val caption = runCatching {
+                    json.decodeFromString<SovereignLiveCaptionPayload>(decrypted.payload.toString(Charsets.UTF_8))
+                }.getOrNull() ?: return
+                _sovereignLiveCaption.value = caption
+            }
+            StatusEventType.SV_ASK_STREAM_EVENT -> {
+                val decrypted = verifyAndDecryptStatusEnvelope(env) ?: return
+                val ev = runCatching {
+                    json.decodeFromString<SovereignAskStreamEventPayload>(decrypted.payload.toString(Charsets.UTF_8))
+                }.getOrNull() ?: return
+                _sovereignAskEvents.emit(ev)
+            }
+            StatusEventType.SV_VAULT_REVISION_PUSH -> {
+                val decrypted = verifyAndDecryptStatusEnvelope(env) ?: return
+                val rev = runCatching {
+                    json.decodeFromString<SovereignVaultRevisionPayload>(decrypted.payload.toString(Charsets.UTF_8))
+                }.getOrNull() ?: return
+                _sovereignVaultRevisionEvents.emit(rev)
+            }
             else -> Unit
         }
+    }
+
+    private fun verifyAndDecryptStatusEnvelope(env: ProtocolEnvelope): ProtocolEnvelope? {
+        val keys = sessionKeys ?: return null
+        if (!env.verifyHmac(keys.hmacKey, sessionContext)) return null
+        return if (env.isPayloadEncrypted) {
+            runCatching { env.decryptPayload(keys.encryptionKey) }.getOrNull()
+        } else {
+            env
+        }
+    }
+
+    private suspend fun persistSovereignTelemetry(status: SovereignLiveStatusPayload) {
+        val paired = pairedDao.getPairedDevice() ?: return
+        pairedDao.upsert(
+            paired.copy(
+                lastConnectedAtMs = System.currentTimeMillis(),
+                lastBatteryPct = status.batteryPct,
+                lastFreeStorageBytes = status.freeStorageBytes,
+                lastTotalStorageBytes = status.totalStorageBytes,
+                lastPendingSyncCount = status.pendingAsrCount
+            )
+        )
     }
 
     private suspend fun processAckNotification(rawBytes: ByteArray) {
@@ -994,8 +1174,17 @@ class BleClientController @Inject constructor(
                 return
             }
         }
+        val plainEnv = if (env.isPayloadEncrypted) {
+            val encKey = keys?.encryptionKey ?: return
+            runCatching { env.decryptPayload(encKey) }.getOrElse { err ->
+                android.util.Log.w("BleClientController", "ACK AES-GCM decrypt failed: ${err.message}")
+                return
+            }
+        } else {
+            env
+        }
         val ack = runCatching {
-            json.decodeFromString<AcknowledgementPayload>(env.payload.toString(Charsets.UTF_8))
+            json.decodeFromString<AcknowledgementPayload>(plainEnv.payload.toString(Charsets.UTF_8))
         }.getOrElse { err ->
             android.util.Log.w("BleClientController", "Failed parsing ACK JSON: ${err.message}")
             return
@@ -1040,16 +1229,33 @@ class BleClientController @Inject constructor(
             sequenceGenerator.set(1L)
             _bleState.value = BleConnectionState.READY
             _lastError.value = null
-            ack.dataJson?.let { raw ->
-                runCatching { json.decodeFromString<RecorderStatusPayload>(raw) }.getOrNull()?.let { st ->
-                    _remoteStatus.value = st
-                    persistTelemetrySnapshot(st)
-                }
+            val paired = pairedDao.getPairedDevice()
+            val ackDeviceInfo = ack.dataJson?.let { raw ->
+                runCatching { json.decodeFromString<DeviceInfoPayload>(raw) }.getOrNull()
             }
-            readInitialConfigSnapshot()
-            refreshBattery()
-            refreshStorage()
-            refreshDeviceInfo()
+            val isSovereignPeer = paired?.peerRole == PeerRoleType.SOVEREIGN_VAULT ||
+                ackDeviceInfo?.peerRole == PeerRoleType.SOVEREIGN_VAULT
+
+            if (isSovereignPeer) {
+                ackDeviceInfo?.let { info ->
+                    _remoteDeviceInfo.value = info
+                    if (paired != null && paired.peerRole != PeerRoleType.SOVEREIGN_VAULT) {
+                        pairedDao.upsert(paired.copy(peerRole = PeerRoleType.SOVEREIGN_VAULT))
+                    }
+                }
+                scope.launch { requestSovereignLiveStatus() }
+            } else {
+                ack.dataJson?.let { raw ->
+                    runCatching { json.decodeFromString<RecorderStatusPayload>(raw) }.getOrNull()?.let { st ->
+                        _remoteStatus.value = st
+                        persistTelemetrySnapshot(st)
+                    }
+                }
+                readInitialConfigSnapshot()
+                refreshBattery()
+                refreshStorage()
+                refreshDeviceInfo()
+            }
         } else {
             _lastError.value = ack?.message ?: "Authentication handshake failed"
             _bleState.value = BleConnectionState.DISCONNECTED
@@ -1060,8 +1266,10 @@ class BleClientController @Inject constructor(
         commandType: CommandType,
         payloadBytes: ByteArray,
         authenticated: Boolean,
+        encryptPayload: Boolean = false,
         explicitCommandId: String = UUID.randomUUID().toString(),
-        explicitSequence: Long = 0L
+        explicitSequence: Long = 0L,
+        timeoutMs: Long = 8_000L
     ): AcknowledgementPayload? = commandMutex.withLock {
         val gatt = activeGatt ?: return null
         val cmdChar = charCommand ?: return null
@@ -1077,12 +1285,13 @@ class BleClientController @Inject constructor(
             commandId = explicitCommandId,
             sequenceNumber = explicitSequence,
             timestampMs = System.currentTimeMillis(),
-            ttlMs = 30_000,
+            ttlMs = maxOf(30_000, timeoutMs.toInt()),
             payload = payloadBytes
         )
         val envelope = if (authenticated) {
             val keys = sessionKeys ?: return null
-            base.signedWith(keys.hmacKey, sessionContext)
+            val maybeEncrypted = if (encryptPayload) base.encryptPayload(keys.encryptionKey) else base
+            maybeEncrypted.signedWith(keys.hmacKey, sessionContext)
         } else {
             base
         }
@@ -1099,7 +1308,7 @@ class BleClientController @Inject constructor(
             }
         }
 
-        val result = withTimeoutOrNull(8_000L) { ackDeferred.await() }
+        val result = withTimeoutOrNull(timeoutMs) { ackDeferred.await() }
         pendingAcks.remove(explicitCommandId)
         return result
     }

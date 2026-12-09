@@ -14,6 +14,7 @@ import com.personalai.primary.data.prefs.PrimarySettingsRepository
 import com.personalai.primary.security.PrimaryEncryptedAudioStorage
 import com.personalai.protocol.BleConnectionState
 import com.personalai.protocol.L2capSyncFraming
+import com.personalai.protocol.PeerRoleType
 import com.personalai.protocol.SyncSegmentDescriptor
 import com.personalai.protocol.SyncTransportMode
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -123,6 +124,9 @@ class SyncManager @Inject constructor(
         val paired = pairedDao.getPairedDevice()
         if (paired == null) {
             _progress.value = _progress.value.copy(lastError = "No paired Secondary recorder found.")
+            return@withLock
+        }
+        if (paired.peerRole == PeerRoleType.SOVEREIGN_VAULT) {
             return@withLock
         }
 

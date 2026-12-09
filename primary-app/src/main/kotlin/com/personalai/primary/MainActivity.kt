@@ -38,12 +38,17 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.personalai.primary.data.prefs.AppDeviceRole
+import com.personalai.primary.remote.RemoteSovereignShell
+import com.personalai.primary.remote.RemoteSovereignViewModel
+import com.personalai.primary.sovereign.SovereignVaultShell
+import com.personalai.primary.sovereign.SovereignVaultViewModel
 import com.personalai.primary.ui.AppRoleViewModel
 import com.personalai.primary.ui.PrimaryViewModel
 import com.personalai.primary.ui.screens.PrimaryAppShell
 import com.personalai.primary.ui.screens.RoleSelectionScreen
 import com.personalai.primary.ui.theme.PrimaryTheme
 import com.personalai.primary.ui.theme.SecondMindColors
+import com.personalai.protocol.PeerRoleType
 import com.personalai.recorder.ui.RecorderViewModel
 import com.personalai.recorder.ui.screens.OnboardingFlowScreen
 import com.personalai.recorder.ui.screens.RecorderOperationalShell
@@ -108,12 +113,16 @@ class MainActivity : ComponentActivity() {
                         }
                         AppDeviceRole.UNSELECTED -> RoleSelectionScreen(
                             onSelectPrimary = { roleViewModel.selectRole(AppDeviceRole.PRIMARY) },
-                            onSelectSecondary = { roleViewModel.selectRole(AppDeviceRole.SECONDARY) }
+                            onSelectSecondary = { roleViewModel.selectRole(AppDeviceRole.SECONDARY) },
+                            onSelectSovereignVault = { roleViewModel.selectRole(AppDeviceRole.SOVEREIGN_VAULT) }
                         )
                         AppDeviceRole.PRIMARY -> PrimaryModeHost(
                             onStartActivity = { intent -> runCatching { startActivity(intent) } },
                             onSwitchToSecondary = {
                                 roleViewModel.selectRole(AppDeviceRole.SECONDARY)
+                            },
+                            onOpenRolePicker = {
+                                roleViewModel.selectRole(AppDeviceRole.UNSELECTED)
                             }
                         )
                         AppDeviceRole.SECONDARY -> SecondaryModeHost(
@@ -121,6 +130,12 @@ class MainActivity : ComponentActivity() {
                             onSwitchToPrimary = {
                                 roleViewModel.selectRole(AppDeviceRole.PRIMARY)
                             },
+                            onOpenRolePicker = {
+                                roleViewModel.selectRole(AppDeviceRole.UNSELECTED)
+                            }
+                        )
+                        AppDeviceRole.SOVEREIGN_VAULT -> SovereignVaultHost(
+                            onStartActivity = { intent -> runCatching { startActivity(intent) } },
                             onOpenRolePicker = {
                                 roleViewModel.selectRole(AppDeviceRole.UNSELECTED)
                             }
@@ -136,9 +151,18 @@ class MainActivity : ComponentActivity() {
 private fun PrimaryModeHost(
     onStartActivity: (Intent) -> Unit,
     onSwitchToSecondary: () -> Unit,
+    onOpenRolePicker: () -> Unit,
     viewModel: PrimaryViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    if (uiState.pairedDevice?.peerRole == PeerRoleType.SOVEREIGN_VAULT) {
+        RemoteSovereignHost(
+            onStartActivity = onStartActivity,
+            onSwitchToSecondary = onSwitchToSecondary,
+            onOpenRolePicker = onOpenRolePicker
+        )
+        return
+    }
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) {
@@ -255,6 +279,10 @@ private fun PrimaryModeHost(
         onSwitchToSecondary = {
             viewModel.prepareForRoleSwitch()
             onSwitchToSecondary()
+        },
+        onOpenRolePicker = {
+            viewModel.prepareForRoleSwitch()
+            onOpenRolePicker()
         }
     )
 }
@@ -357,7 +385,241 @@ private fun SecondaryModeHost(
             onSwitchToPrimary = {
                 viewModel.prepareForRoleSwitch()
                 onSwitchToPrimary()
+            },
+            onOpenRolePicker = {
+                viewModel.prepareForRoleSwitch()
+                onOpenRolePicker()
             }
         )
     }
+}
+
+@Composable
+private fun SovereignVaultHost(
+    onStartActivity: (Intent) -> Unit,
+    onOpenRolePicker: () -> Unit,
+    viewModel: SovereignVaultViewModel = hiltViewModel()
+) {
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        viewModel.refreshPermissions()
+    }
+    val uoaiRegistrationLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        viewModel.onUoaiRegistrationResult(result.resultCode, result.data)
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshPermissions()
+                viewModel.refreshUoaiAndResumeQueue()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    SovereignVaultShell(
+        uiState = uiState,
+        liveMeterFlow = viewModel.liveMeterFlow,
+        playbackProgressFlow = viewModel.playbackProgressFlow,
+        onRequestPermissions = {
+            permissionLauncher.launch(viewModel.requiredPermissions())
+        },
+        onOpenBatterySettings = {
+            runCatching { onStartActivity(viewModel.createBatteryOptimizationIntent()) }
+                .onFailure { onStartActivity(viewModel.createAppDetailsIntent()) }
+        },
+        onOpenAppSettings = {
+            onStartActivity(viewModel.createAppDetailsIntent())
+        },
+        onStartListening = viewModel::startListening,
+        onPauseStandby = viewModel::pauseStandby,
+        onResumeStandby = viewModel::resumeStandby,
+        onStopListening = viewModel::stopListening,
+        onClearCaptureError = viewModel::clearCaptureError,
+        onLaunchUoaiRegistration = { regIntent ->
+            uoaiRegistrationLauncher.launch(regIntent)
+        },
+        onOpenUoaiProvider = { launchIntent ->
+            launchIntent?.let(onStartActivity)
+        },
+        onRefreshUoai = viewModel::refreshUoaiAndResumeQueue,
+        onClearUoaiCredentials = viewModel::clearUoaiCredentials,
+        onLoadUoaiAudioModel = viewModel::loadUoaiAudioModel,
+        onUnloadUoaiAudioModels = viewModel::unloadUoaiAudioModels,
+        onRunPendingAsrNow = viewModel::runPendingAsrNow,
+        onRetrySegmentAsr = viewModel::retrySegmentAsr,
+        onRetryAllFailedAsr = viewModel::retryAllFailedAsr,
+        onSearchQueryChange = viewModel::setSearchQuery,
+        onLanguageFilterChange = viewModel::setLanguageFilter,
+        onToggleAudioPlayback = viewModel::toggleAudioPlayback,
+        onDownloadSpecificChunk = viewModel::downloadSpecificChunk,
+        onShareExportedAudio = { exported ->
+            onStartActivity(viewModel.buildShareExportedIntent(exported))
+        },
+        onDeleteSpecificChunkAudio = viewModel::deleteSpecificChunkAudio,
+        onSetAudioRetentionPolicy = viewModel::setAudioRetentionPolicy,
+        onPurgeExpiredAudioNow = viewModel::purgeExpiredAudioNow,
+        onClearStorageNotice = viewModel::clearStorageNotice,
+        onClearExportFeedback = viewModel::clearExportFeedback,
+        onHighlightTranscript = viewModel::highlightTranscript,
+        onAskQuestion = viewModel::askAi,
+        onStopAskAi = viewModel::stopAskAi,
+        onMemorySearchChange = viewModel::setMemorySearchQuery,
+        onMemoryCategoryChange = viewModel::setMemoryCategoryFilter,
+        onMemoryVaultFilterChange = viewModel::setMemoryVaultFilter,
+        onEntityFilterChange = viewModel::setEntityFilter,
+        onExtractPendingMemories = viewModel::extractPendingMemories,
+        onRetryFailedMemoryExtraction = viewModel::retryFailedMemoryExtraction,
+        onTogglePinMemory = viewModel::togglePinMemory,
+        onEditMemory = viewModel::editMemory,
+        onArchiveMemory = viewModel::archiveMemory,
+        onRestoreMemory = viewModel::restoreArchivedMemory,
+        onDeleteMemoryPermanently = viewModel::deleteMemoryPermanently,
+        onPromoteMemoryToTask = viewModel::promoteMemoryToTask,
+        onCaptureManualMemory = viewModel::captureManualMemory,
+        onGenerateSummary = viewModel::generateSummary,
+        onGenerateProductivityBrief = viewModel::generateProductivityBrief,
+        onUpdateTaskStatus = viewModel::updateTaskStatus,
+        onUpdateTaskPriority = viewModel::updateTaskPriority,
+        onCreateManualTask = viewModel::createManualTask,
+        onEditTask = viewModel::editTask,
+        onSetVadThreshold = viewModel::setVadThreshold,
+        onSetSilenceTimeoutMs = viewModel::setSilenceTimeoutMs,
+        onSetMaxSegmentDurationMs = viewModel::setMaxSegmentDurationMs,
+        onSetAudioSource = viewModel::setAudioSource,
+        onSetUseStreamingAsr = viewModel::setUseStreamingAsr,
+        onSetPrivacyKillSwitch = viewModel::setPrivacyKillSwitch,
+        onSetAsrLanguage = viewModel::setAsrLanguage,
+        onSetUoaiAsrProviderId = viewModel::setUoaiAsrProviderId,
+        onSetUoaiAsrScript = viewModel::setUoaiAsrScript,
+        onSetLlmProvider = viewModel::setLlmProvider,
+        onSetAutoTranscribe = viewModel::setAutoTranscribe,
+        onSetAutoExtractMemory = viewModel::setAutoExtractMemory,
+        onWipeAllLocalData = viewModel::wipeAllLocalData,
+        onOpenRolePicker = {
+            viewModel.prepareForRoleSwitch()
+            onOpenRolePicker()
+        },
+        onRequestBleHostPermissions = {
+            permissionLauncher.launch(viewModel.requiredBleHostPermissions())
+        },
+        onStartRemoteBleHost = viewModel::startRemoteBleHost,
+        onStopRemoteBleHost = viewModel::stopRemoteBleHost,
+        onSetBlePairingWindow = viewModel::setBlePairingWindowOpen,
+        onApproveBlePairing = viewModel::approvePendingBlePairing,
+        onRejectBlePairing = viewModel::rejectPendingBlePairing,
+        onUnpairRemotePrimary = viewModel::unpairRemotePrimary
+    )
+}
+
+@Composable
+private fun RemoteSovereignHost(
+    onStartActivity: (Intent) -> Unit,
+    onSwitchToSecondary: () -> Unit,
+    onOpenRolePicker: () -> Unit,
+    viewModel: RemoteSovereignViewModel = hiltViewModel()
+) {
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        viewModel.refreshPermissions()
+        viewModel.ensureConnectedAndLinkAlive()
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.ensureConnectedAndLinkAlive()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    RemoteSovereignShell(
+        uiState = uiState,
+        playbackProgressFlow = viewModel.playbackProgressFlow,
+        onRequestPermissions = {
+            permissionLauncher.launch(viewModel.requiredPermissions())
+        },
+        onOpenAppSettings = {
+            onStartActivity(viewModel.appDetailsIntent())
+        },
+        onConnectNow = viewModel::connectNow,
+        onDisconnect = viewModel::disconnect,
+        onPingVault = viewModel::pingVault,
+        onSyncDeltaNow = viewModel::syncDeltaNow,
+        onClearBleError = viewModel::clearBleError,
+        onClearNotice = viewModel::clearNotice,
+        onStartListening = viewModel::startListening,
+        onPauseMicStandby = viewModel::pauseMicStandby,
+        onResumeMicStandby = viewModel::resumeMicStandby,
+        onStopListening = viewModel::stopListening,
+        onRunPendingAsr = viewModel::runPendingAsr,
+        onRetrySegmentAsr = viewModel::retrySegmentAsr,
+        onRetryAllFailedAsr = viewModel::retryAllFailedAsr,
+        onExtractPendingMemories = viewModel::extractPendingMemories,
+        onRetryFailedExtraction = viewModel::retryFailedExtraction,
+        onPurgeExpiredAudio = viewModel::purgeExpiredAudio,
+        onDeleteRemoteSegmentAudio = viewModel::deleteRemoteSegmentAudio,
+        onRefreshRemoteUoai = viewModel::refreshRemoteUoai,
+        onToggleRemoteAudioPlayback = viewModel::toggleRemoteAudioPlayback,
+        onSearchQueryChange = viewModel::setSearchQuery,
+        onLanguageFilterChange = viewModel::setLanguageFilter,
+        onHighlightTranscript = viewModel::highlightTranscript,
+        onAskQuestion = viewModel::askQuestion,
+        onStopAskAi = viewModel::stopAskAi,
+        onMemorySearchChange = viewModel::setMemorySearchQuery,
+        onMemoryCategoryChange = viewModel::setMemoryCategoryFilter,
+        onMemoryVaultFilterChange = viewModel::setMemoryVaultFilter,
+        onEntityFilterChange = viewModel::setEntityFilter,
+        onTogglePinMemory = viewModel::togglePinMemory,
+        onEditMemory = viewModel::editMemory,
+        onArchiveMemory = viewModel::archiveMemory,
+        onRestoreMemory = viewModel::restoreArchivedMemory,
+        onDeleteMemoryPermanently = viewModel::deleteMemoryPermanently,
+        onPromoteMemoryToTask = viewModel::promoteMemoryToTask,
+        onCaptureManualMemory = viewModel::captureManualMemory,
+        onGenerateSummary = viewModel::generateSummary,
+        onGenerateProductivityBrief = viewModel::generateProductivityBrief,
+        onUpdateTaskStatus = viewModel::updateTaskStatus,
+        onUpdateTaskPriority = viewModel::updateTaskPriority,
+        onCreateManualTask = viewModel::createManualTask,
+        onEditTask = viewModel::editTask,
+        onSetKeepBackgroundLinkAlive = viewModel::setKeepBackgroundLinkAlive,
+        onSetRemoteVadThreshold = viewModel::setRemoteVadThreshold,
+        onSetRemoteSilenceTimeoutMs = viewModel::setRemoteSilenceTimeoutMs,
+        onSetRemoteMaxSegmentMs = viewModel::setRemoteMaxSegmentMs,
+        onSetRemoteAudioSource = viewModel::setRemoteAudioSource,
+        onSetRemoteUseStreamingAsr = viewModel::setRemoteUseStreamingAsr,
+        onSetRemotePrivacyKillSwitch = viewModel::setRemotePrivacyKillSwitch,
+        onSetRemoteAsrLanguage = viewModel::setRemoteAsrLanguage,
+        onSetRemoteUoaiAsrProviderId = viewModel::setRemoteUoaiAsrProviderId,
+        onSetRemoteUoaiAsrScript = viewModel::setRemoteUoaiAsrScript,
+        onSetRemoteAutoTranscribe = viewModel::setRemoteAutoTranscribe,
+        onSetRemoteAutoExtractMemory = viewModel::setRemoteAutoExtractMemory,
+        onSetRemoteRetentionPolicy = viewModel::setRemoteRetentionPolicy,
+        onUnpairSovereignVault = viewModel::unpairSovereignVault,
+        onSwitchToSecondary = {
+            viewModel.prepareForRoleSwitch()
+            onSwitchToSecondary()
+        },
+        onOpenRolePicker = {
+            viewModel.prepareForRoleSwitch()
+            onOpenRolePicker()
+        }
+    )
 }

@@ -24,9 +24,10 @@ import javax.inject.Singleton
 private val Context.primaryDataStore: DataStore<Preferences> by preferencesDataStore(name = "primary_prefs")
 
 enum class AppDeviceRole(val title: String, val subtitle: String) {
-    UNSELECTED("Not Selected", "Choose Primary or Secondary mode"),
+    UNSELECTED("Not Selected", "Choose Primary, Secondary, or Sovereign Vault mode"),
     PRIMARY("Primary (Sunbo — Your 2nd Mind)", "Offline transcription, AI memory vault, insights & Ask Sunbo"),
-    SECONDARY("Secondary (Recorder Companion)", "Dedicated encrypted Silero VAD voice recorder & BLE sync");
+    SECONDARY("Secondary (Recorder Companion)", "Dedicated encrypted Silero VAD voice recorder & BLE sync"),
+    SOVEREIGN_VAULT("Sovereign Vault", "Single-phone live listening & simultaneous on-device UOAI AI");
 
     companion object {
         fun parseOrDefault(raw: String?): AppDeviceRole {

@@ -1,0 +1,956 @@
+package com.personalai.primary.sovereign
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.personalai.primary.asr.AsrLanguageMode
+import com.personalai.primary.asr.UoaiAsrScript
+import com.personalai.primary.audio.AudioExportManager
+import com.personalai.primary.audio.AudioPlaybackHelper
+import com.personalai.primary.audio.AudioRetentionManager
+import com.personalai.primary.audio.AudioRetentionPolicy
+import com.personalai.primary.audio.ExportedAudioResult
+import com.personalai.primary.data.db.AsrProcessingStatus
+import com.personalai.primary.data.db.AskAiAuditEntity
+import com.personalai.primary.data.db.EntityNodeEntity
+import com.personalai.primary.data.db.MemoryCategory
+import com.personalai.primary.data.db.MemoryDao
+import com.personalai.primary.data.db.MemoryItemEntity
+import com.personalai.primary.data.db.SegmentWithTranscript
+import com.personalai.primary.data.db.SummaryEntity
+import com.personalai.primary.data.db.SummaryType
+import com.personalai.primary.data.db.SyncedContentDao
+import com.personalai.primary.data.db.SyncedSegmentEntity
+import com.personalai.primary.data.db.TaskReminderEntity
+import com.personalai.primary.data.db.TaskReminderStatus
+import com.personalai.primary.data.db.TranscriptDao
+import com.personalai.primary.data.prefs.PrimaryAppSettings
+import com.personalai.primary.data.prefs.PrimarySettingsRepository
+import com.personalai.primary.memory.AskAiAnswer
+import com.personalai.primary.memory.LlmProviderType
+import com.personalai.primary.memory.MemoryCoordinator
+import com.personalai.primary.memory.MemoryEngineStatusSnapshot
+import com.personalai.primary.memory.SearchFilter
+import com.personalai.primary.memory.SecondMindInsightsEngine
+import com.personalai.primary.memory.SecondMindInsightsSnapshot
+import com.personalai.primary.memory.uoai.UoaiAudioModelInfo
+import com.personalai.primary.memory.uoai.UoaiAudioProviderInfo
+import com.personalai.primary.memory.uoai.UoaiAudioStatusResponse
+import com.personalai.primary.memory.uoai.UoaiClient
+import com.personalai.primary.memory.uoai.UoaiConnectionState
+import com.personalai.primary.memory.uoai.UoaiRegistrationResult
+import com.personalai.primary.permissions.PrimaryPermissionsSnapshot
+import com.personalai.primary.security.PrimaryEncryptedAudioStorage
+import com.personalai.primary.sovereign.ble.SovereignBleHostManager
+import com.personalai.primary.sovereign.ble.SovereignBleHostRuntimeState
+import com.personalai.primary.sovereign.ble.SovereignBleHostService
+import com.personalai.primary.sovereign.ble.SovereignBlePairingUiState
+import com.personalai.primary.ui.MemoryVaultFilter
+import com.personalai.primary.ui.PrimaryUiState
+import com.personalai.protocol.AudioSourcePreset
+import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import javax.inject.Inject
+
+data class SovereignPermissionsState(
+    val hasMicPermission: Boolean = false,
+    val hasNotificationPermission: Boolean = true,
+    val isBatteryOptimizationIgnored: Boolean = false,
+    val hasBleHostPermissions: Boolean = false
+)
+
+data class SovereignVaultUiState(
+    val permissions: SovereignPermissionsState = SovereignPermissionsState(),
+    val capture: SovereignCaptureSnapshot = SovereignCaptureSnapshot(),
+    val pipeline: SovereignPipelineSnapshot = SovereignPipelineSnapshot(),
+    val sovereignSettings: SovereignVaultSettings = SovereignVaultSettings(),
+    val primarySettings: PrimaryAppSettings = PrimaryAppSettings(),
+    val bleHostState: SovereignBleHostRuntimeState = SovereignBleHostRuntimeState(),
+    val blePairingState: SovereignBlePairingUiState = SovereignBlePairingUiState(),
+    val segmentsWithTranscripts: List<SegmentWithTranscript> = emptyList(),
+    val spokenTranscriptIds: Set<String> = emptySet(),
+    val totalSyncedCount: Int = 0,
+    val pendingAsrCount: Int = 0,
+    val failedAsrCount: Int = 0,
+    val activeAudioChunkCount: Int = 0,
+    val activeAudioBytes: Long = 0L,
+    val searchQuery: String = "",
+    val languageFilter: String = "ALL",
+    val playingSegmentId: String? = null,
+    val exportingSegmentId: String? = null,
+    val lastExportedAudio: ExportedAudioResult? = null,
+    val storageNotice: String? = null,
+    val highlightedTranscriptId: String? = null,
+    val uoaiConnection: UoaiConnectionState? = null,
+    val uoaiAudioStatus: UoaiAudioStatusResponse? = null,
+    val uoaiAudioProviders: List<UoaiAudioProviderInfo> = emptyList(),
+    val uoaiAudioModels: List<UoaiAudioModelInfo> = emptyList(),
+    val isManagingUoaiAudioModel: Boolean = false,
+    val uoaiNotice: String? = null,
+    val insights: SecondMindInsightsSnapshot = SecondMindInsightsSnapshot(),
+    val tasks: List<TaskReminderEntity> = emptyList(),
+    val memories: List<MemoryItemEntity> = emptyList(),
+    // Clean read-only adapter so Sovereign Vault reuses AskAiTab & MemoryHubTab with zero duplicated UI!
+    val sharedMemoryUiState: PrimaryUiState = PrimaryUiState(
+        permissions = PrimaryPermissionsSnapshot(canUseBle = true, items = emptyList())
+    )
+)
+
+@OptIn(FlowPreview::class)
+@HiltViewModel
+class SovereignVaultViewModel @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val stateMachine: SovereignStateMachine,
+    private val pipelineCoordinator: SovereignPipelineCoordinator,
+    private val sovereignSettingsRepo: SovereignSettingsRepository,
+    private val primarySettingsRepo: PrimarySettingsRepository,
+    private val syncedContentDao: SyncedContentDao,
+    private val transcriptDao: TranscriptDao,
+    private val memoryDao: MemoryDao,
+    private val audioStorage: PrimaryEncryptedAudioStorage,
+    private val audioPlaybackHelper: AudioPlaybackHelper,
+    private val audioRetentionManager: AudioRetentionManager,
+    private val audioExportManager: AudioExportManager,
+    private val memoryCoordinator: MemoryCoordinator,
+    private val uoaiClient: UoaiClient,
+    private val bleHostManager: SovereignBleHostManager,
+    private val syncExporter: SovereignVaultSyncExporter
+) : ViewModel() {
+
+    val liveMeterFlow: StateFlow<SovereignLiveMeter> = stateMachine.liveMeter
+    val playbackProgressFlow: StateFlow<Float> = audioPlaybackHelper.playbackProgress
+
+    private val _permissions = MutableStateFlow(readPermissions())
+    private val _searchQuery = MutableStateFlow("")
+    private val _languageFilter = MutableStateFlow("ALL")
+    private val _memoryVaultFilter = MutableStateFlow(MemoryVaultFilter.ACTIVE)
+    private val _memorySearchQuery = MutableStateFlow("")
+    private val _selectedMemoryCategory = MutableStateFlow<MemoryCategory?>(null)
+    private val _selectedEntityFilter = MutableStateFlow<String?>(null)
+    private val _searchResultOverride = MutableStateFlow<List<MemoryItemEntity>?>(null)
+    private val _latestAskAnswer = MutableStateFlow<AskAiAnswer?>(null)
+    private val _streamingAskText = MutableStateFlow("")
+    private val _highlightedTranscriptId = MutableStateFlow<String?>(null)
+    private val _uoaiNotice = MutableStateFlow<String?>(null)
+    private val _isManagingUoaiAudioModel = MutableStateFlow(false)
+    private val _aiBrief = MutableStateFlow<String?>(null)
+    private val _isGeneratingBrief = MutableStateFlow(false)
+    private val _exportingSegmentId = MutableStateFlow<String?>(null)
+    private val _lastExportedAudio = MutableStateFlow<ExportedAudioResult?>(null)
+    private val _storageNotice = MutableStateFlow<String?>(null)
+
+    private var memorySearchJob: Job? = null
+    private var activeAskJob: Job? = null
+
+    private val insightsFlow: StateFlow<SecondMindInsightsSnapshot> = combine(
+        syncedContentDao.observeSegmentsWithTranscripts(300),
+        memoryDao.observeActiveMemories(300),
+        memoryDao.observeTasks(),
+        memoryDao.observeTopEntities(50)
+    ) { segs, mems, tasks, ents ->
+        SecondMindInsightsEngine.compute(segs, mems, tasks, ents)
+    }
+        .flowOn(Dispatchers.Default)
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), SecondMindInsightsSnapshot())
+
+    private val filteredSegmentsFlow = combine(
+        syncedContentDao.observeSegmentsWithTranscripts(300),
+        _searchQuery.debounce(110L),
+        _languageFilter
+    ) { list, q, lang ->
+        val query = q.trim()
+        list.filter { item ->
+            val seg = item.segment
+            val tr = item.transcript
+            val langOk = when (lang) {
+                "EN" -> tr?.language?.startsWith("en", ignoreCase = true) == true
+                "HI" -> tr?.language?.startsWith("hi", ignoreCase = true) == true
+                "AUDIO_ONLY" -> !seg.audioDeleted
+                "FAILED" -> seg.asrStatus == AsrProcessingStatus.FAILED
+                "PENDING" -> seg.asrStatus == AsrProcessingStatus.PENDING || seg.asrStatus == AsrProcessingStatus.PROCESSING
+                else -> true
+            }
+            val queryOk = query.isEmpty() ||
+                tr?.text?.contains(query, ignoreCase = true) == true ||
+                "#${seg.sequenceNumber}".contains(query, ignoreCase = true)
+            langOk && queryOk
+        }
+    }
+        .flowOn(Dispatchers.Default)
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+
+    private val rawSegmentsMetaFlow = syncedContentDao.observeSegmentsWithTranscripts(300)
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+
+    private val filteredMemoriesFlow = combine(
+        memoryDao.observeActiveMemories(300),
+        memoryDao.observeArchivedMemories(200),
+        _memoryVaultFilter,
+        _selectedMemoryCategory,
+        _selectedEntityFilter,
+        _searchResultOverride
+    ) { vals ->
+        @Suppress("UNCHECKED_CAST")
+        val active = vals[0] as List<MemoryItemEntity>
+        @Suppress("UNCHECKED_CAST")
+        val archived = vals[1] as List<MemoryItemEntity>
+        val vaultFilter = vals[2] as MemoryVaultFilter
+        val cat = vals[3] as MemoryCategory?
+        val entity = vals[4] as String?
+        @Suppress("UNCHECKED_CAST")
+        val override = vals[5] as List<MemoryItemEntity>?
+
+        val base = when {
+            override != null -> override
+            vaultFilter == MemoryVaultFilter.ARCHIVED -> archived
+            vaultFilter == MemoryVaultFilter.PINNED -> active.filter { it.isPinned }
+            else -> active
+        }
+        base.filter { mem ->
+            val catOk = cat == null || mem.category == cat
+            val entOk = entity.isNullOrBlank() ||
+                mem.entitiesCsv.contains(entity, ignoreCase = true) ||
+                mem.content.contains(entity, ignoreCase = true) ||
+                mem.title.contains(entity, ignoreCase = true)
+            catOk && entOk
+        }
+    }
+        .flowOn(Dispatchers.Default)
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+
+    private val captureBundleFlow = combine(
+        _permissions,
+        stateMachine.captureSnapshot,
+        pipelineCoordinator.pipelineSnapshot,
+        sovereignSettingsRepo.settingsFlow,
+        primarySettingsRepo.settingsFlow,
+        bleHostManager.hostState,
+        bleHostManager.pairingState
+    ) { v ->
+        CaptureBundle(
+            permissions = v[0] as SovereignPermissionsState,
+            capture = v[1] as SovereignCaptureSnapshot,
+            pipeline = v[2] as SovereignPipelineSnapshot,
+            sovereignSettings = v[3] as SovereignVaultSettings,
+            primarySettings = v[4] as PrimaryAppSettings,
+            bleHostState = v[5] as SovereignBleHostRuntimeState,
+            blePairingState = v[6] as SovereignBlePairingUiState
+        )
+    }
+
+    private val audioBundleFlow = combine(
+        filteredSegmentsFlow,
+        rawSegmentsMetaFlow,
+        syncedContentDao.observeTotalSyncedCount(),
+        syncedContentDao.observePendingAsrCount(),
+        syncedContentDao.observeActiveAudioChunkCount(),
+        syncedContentDao.observeActiveAudioBytes(),
+        _searchQuery,
+        _languageFilter,
+        audioPlaybackHelper.playingSegmentId,
+        _exportingSegmentId,
+        _lastExportedAudio,
+        _storageNotice,
+        _highlightedTranscriptId
+    ) { v ->
+        @Suppress("UNCHECKED_CAST")
+        val filtered = v[0] as List<SegmentWithTranscript>
+        @Suppress("UNCHECKED_CAST")
+        val rawAll = v[1] as List<SegmentWithTranscript>
+        AudioBundle(
+            filtered = filtered,
+            spokenIds = rawAll.mapNotNull { it.transcript?.transcriptId }.toSet(),
+            failedCount = rawAll.count { it.segment.asrStatus == AsrProcessingStatus.FAILED },
+            totalSynced = v[2] as Int,
+            pendingAsr = v[3] as Int,
+            activeAudioCount = v[4] as Int,
+            activeAudioBytes = v[5] as Long,
+            searchQuery = v[6] as String,
+            languageFilter = v[7] as String,
+            playingSegId = v[8] as String?,
+            exportingSegId = v[9] as String?,
+            lastExported = v[10] as ExportedAudioResult?,
+            storageNotice = v[11] as String?,
+            highlightedTrId = v[12] as String?
+        )
+    }
+
+    private val memoryBundleFlow = combine(
+        memoryCoordinator.status,
+        memoryDao.observeActiveMemories(300),
+        memoryDao.observeArchivedMemories(200),
+        filteredMemoriesFlow,
+        _memoryVaultFilter,
+        _memorySearchQuery,
+        _selectedMemoryCategory,
+        _selectedEntityFilter,
+        memoryDao.observeTopEntities(50),
+        memoryDao.observeTasks(),
+        memoryDao.observeSummaries(60),
+        insightsFlow,
+        _aiBrief,
+        _isGeneratingBrief,
+        _latestAskAnswer,
+        memoryDao.observeAskAiHistory(40),
+        _streamingAskText
+    ) { v ->
+        @Suppress("UNCHECKED_CAST")
+        MemoryBundle(
+            status = v[0] as MemoryEngineStatusSnapshot,
+            memories = v[1] as List<MemoryItemEntity>,
+            archived = v[2] as List<MemoryItemEntity>,
+            filtered = v[3] as List<MemoryItemEntity>,
+            vaultFilter = v[4] as MemoryVaultFilter,
+            searchQuery = v[5] as String,
+            selectedCategory = v[6] as MemoryCategory?,
+            selectedEntity = v[7] as String?,
+            topEntities = v[8] as List<EntityNodeEntity>,
+            tasks = v[9] as List<TaskReminderEntity>,
+            summaries = v[10] as List<SummaryEntity>,
+            insights = v[11] as SecondMindInsightsSnapshot,
+            aiBrief = v[12] as String?,
+            isGeneratingBrief = v[13] as Boolean,
+            latestAsk = v[14] as AskAiAnswer?,
+            askHistory = v[15] as List<AskAiAuditEntity>,
+            streamingAsk = v[16] as String
+        )
+    }
+
+    private val uoaiBundleFlow = combine(
+        uoaiClient.connectionState,
+        uoaiClient.audioStatus,
+        uoaiClient.audioProviders,
+        uoaiClient.audioModels,
+        _isManagingUoaiAudioModel,
+        _uoaiNotice
+    ) { v ->
+        @Suppress("UNCHECKED_CAST")
+        UoaiBundle(
+            connection = v[0] as UoaiConnectionState?,
+            audioStatus = v[1] as UoaiAudioStatusResponse?,
+            audioProviders = v[2] as List<UoaiAudioProviderInfo>,
+            audioModels = v[3] as List<UoaiAudioModelInfo>,
+            isManagingModel = v[4] as Boolean,
+            notice = v[5] as String?
+        )
+    }
+
+    val uiState: StateFlow<SovereignVaultUiState> = combine(
+        captureBundleFlow,
+        audioBundleFlow,
+        memoryBundleFlow,
+        uoaiBundleFlow
+    ) { capB, audB, memB, uoaiB ->
+        val sharedPrimaryAdapter = PrimaryUiState(
+            permissions = PrimaryPermissionsSnapshot(canUseBle = true, items = emptyList()),
+            appSettings = capB.primarySettings,
+            segmentsWithTranscripts = audB.filtered,
+            spokenTranscriptIds = audB.spokenIds,
+            totalSyncedCount = audB.totalSynced,
+            pendingAsrCount = audB.pendingAsr,
+            failedAsrCount = audB.failedCount,
+            activeAudioChunkCount = audB.activeAudioCount,
+            activeAudioBytes = audB.activeAudioBytes,
+            memoryStatus = memB.status,
+            memories = memB.memories,
+            archivedMemories = memB.archived,
+            filteredMemories = memB.filtered,
+            memoryVaultFilter = memB.vaultFilter,
+            memorySearchQuery = memB.searchQuery,
+            selectedMemoryCategory = memB.selectedCategory,
+            selectedEntityFilter = memB.selectedEntity,
+            topEntities = memB.topEntities,
+            tasks = memB.tasks,
+            summaries = memB.summaries,
+            insights = memB.insights,
+            aiProductivityBrief = memB.aiBrief,
+            isGeneratingBrief = memB.isGeneratingBrief,
+            latestAskAiAnswer = memB.latestAsk,
+            askAiHistory = memB.askHistory,
+            highlightedTranscriptId = audB.highlightedTrId,
+            uoaiConnection = uoaiB.connection,
+            uoaiAudioStatus = uoaiB.audioStatus,
+            uoaiAudioProviders = uoaiB.audioProviders,
+            uoaiAudioModels = uoaiB.audioModels,
+            isManagingUoaiAudioModel = uoaiB.isManagingModel,
+            uoaiNotice = uoaiB.notice,
+            streamingAskText = memB.streamingAsk
+        )
+
+        SovereignVaultUiState(
+            permissions = capB.permissions,
+            capture = capB.capture,
+            pipeline = capB.pipeline,
+            sovereignSettings = capB.sovereignSettings,
+            primarySettings = capB.primarySettings,
+            bleHostState = capB.bleHostState,
+            blePairingState = capB.blePairingState,
+            segmentsWithTranscripts = audB.filtered,
+            spokenTranscriptIds = audB.spokenIds,
+            totalSyncedCount = audB.totalSynced,
+            pendingAsrCount = audB.pendingAsr,
+            failedAsrCount = audB.failedCount,
+            activeAudioChunkCount = audB.activeAudioCount,
+            activeAudioBytes = audB.activeAudioBytes,
+            searchQuery = audB.searchQuery,
+            languageFilter = audB.languageFilter,
+            playingSegmentId = audB.playingSegId,
+            exportingSegmentId = audB.exportingSegId,
+            lastExportedAudio = audB.lastExported,
+            storageNotice = audB.storageNotice,
+            highlightedTranscriptId = audB.highlightedTrId,
+            uoaiConnection = uoaiB.connection,
+            uoaiAudioStatus = uoaiB.audioStatus,
+            uoaiAudioProviders = uoaiB.audioProviders,
+            uoaiAudioModels = uoaiB.audioModels,
+            isManagingUoaiAudioModel = uoaiB.isManagingModel,
+            uoaiNotice = uoaiB.notice,
+            insights = memB.insights,
+            tasks = memB.tasks,
+            memories = memB.memories,
+            sharedMemoryUiState = sharedPrimaryAdapter
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000L),
+        initialValue = SovereignVaultUiState(permissions = readPermissions())
+    )
+
+    init {
+        refreshPermissions()
+        refreshUoaiAndResumeQueue()
+        viewModelScope.launch {
+            val sv = sovereignSettingsRepo.getSettings()
+            if (sv.privacyKillSwitch) {
+                stateMachine.dispatch(SovereignCaptureEvent.PrivacyDisabledChanged(true))
+            }
+            if (sv.remoteBleHostEnabled && bleHostManager.hasBleHostPermissions() && !SovereignBleHostService.isHostRunning) {
+                SovereignBleHostService.start(context)
+            }
+        }
+    }
+
+    fun requiredPermissions(): Array<String> {
+        val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        return perms.toTypedArray()
+    }
+
+    fun requiredBleHostPermissions(): Array<String> {
+        val perms = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            perms.add(Manifest.permission.BLUETOOTH_CONNECT)
+            perms.add(Manifest.permission.BLUETOOTH_ADVERTISE)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        return perms.toTypedArray()
+    }
+
+    fun startRemoteBleHost() {
+        refreshPermissions()
+        if (!bleHostManager.hasBleHostPermissions()) {
+            _storageNotice.value = "Grant Bluetooth permissions to enable Primary phone control."
+            return
+        }
+        SovereignBleHostService.start(context)
+    }
+
+    fun stopRemoteBleHost() {
+        SovereignBleHostService.stop(context)
+    }
+
+    fun setBlePairingWindowOpen(open: Boolean) {
+        if (open && !SovereignBleHostService.isHostRunning && bleHostManager.hasBleHostPermissions()) {
+            SovereignBleHostService.start(context)
+        }
+        bleHostManager.setPairingWindowOpen(open)
+    }
+
+    fun approvePendingBlePairing() {
+        bleHostManager.approvePendingPairing()
+        _storageNotice.value = "Paired Primary phone for encrypted Sovereign Vault remote control."
+    }
+
+    fun rejectPendingBlePairing() {
+        bleHostManager.rejectPendingPairing()
+    }
+
+    fun unpairRemotePrimary() {
+        bleHostManager.unpairClient()
+        _storageNotice.value = "Unpaired Primary phone."
+    }
+
+    fun refreshPermissions() {
+        _permissions.value = readPermissions()
+    }
+
+    private fun readPermissions(): SovereignPermissionsState {
+        val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        val hasNotif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+        } else true
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val batteryIgnored = pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+        return SovereignPermissionsState(
+            hasMicPermission = hasMic,
+            hasNotificationPermission = hasNotif,
+            isBatteryOptimizationIgnored = batteryIgnored,
+            hasBleHostPermissions = bleHostManager.hasBleHostPermissions()
+        )
+    }
+
+    fun createBatteryOptimizationIntent(): Intent = Intent(
+        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+        Uri.parse("package:${context.packageName}")
+    )
+
+    fun createAppDetailsIntent(): Intent = Intent(
+        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        Uri.parse("package:${context.packageName}")
+    )
+
+    // --- Sovereign Live Capture Controls ---
+    fun startListening() {
+        refreshPermissions()
+        if (!_permissions.value.hasMicPermission) {
+            stateMachine.dispatch(SovereignCaptureEvent.ErrorOccurred("Grant Microphone permission first."))
+            return
+        }
+        stateMachine.clearError()
+        SovereignVaultService.start(context)
+    }
+
+    fun pauseStandby() = SovereignVaultService.pauseStandby(context)
+    fun resumeStandby() = SovereignVaultService.resumeStandby(context)
+    fun stopListening() = SovereignVaultService.stop(context)
+    fun clearCaptureError() = stateMachine.clearError()
+
+    // --- UOAI Provider & Simultaneous Processing Controls ---
+    fun refreshUoaiAndResumeQueue() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val state = uoaiClient.checkConnection()
+            if (state is UoaiConnectionState.Connected) {
+                pipelineCoordinator.recoverInterruptedAndDrain()
+            }
+        }
+    }
+
+    fun onUoaiRegistrationResult(resultCode: Int, data: Intent?) {
+        when (val res = uoaiClient.handleRegistrationResult(resultCode, data)) {
+            is UoaiRegistrationResult.Approved -> {
+                _uoaiNotice.value = null
+                refreshUoaiAndResumeQueue()
+            }
+            is UoaiRegistrationResult.Denied -> {
+                _uoaiNotice.value = "UOAI access denied (${res.errorCode}): ${res.message}"
+                refreshUoaiAndResumeQueue()
+            }
+        }
+    }
+
+    fun clearUoaiCredentials() {
+        viewModelScope.launch(Dispatchers.IO) {
+            uoaiClient.clearCredentials()
+            _uoaiNotice.value = "UOAI credentials cleared."
+            uoaiClient.checkConnection()
+        }
+    }
+
+    fun loadUoaiAudioModel(model: String) {
+        if (_isManagingUoaiAudioModel.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _isManagingUoaiAudioModel.value = true
+            uoaiClient.loadAudioModel(model)
+                .onSuccess { msg -> _storageNotice.value = msg }
+                .onFailure { err -> _uoaiNotice.value = err.message ?: "Failed loading UOAI model." }
+            _isManagingUoaiAudioModel.value = false
+        }
+    }
+
+    fun unloadUoaiAudioModels() {
+        if (_isManagingUoaiAudioModel.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _isManagingUoaiAudioModel.value = true
+            uoaiClient.unloadAudioModel()
+                .onSuccess { msg -> _storageNotice.value = msg }
+                .onFailure { err -> _uoaiNotice.value = err.message ?: "Failed unloading UOAI models." }
+            _isManagingUoaiAudioModel.value = false
+        }
+    }
+
+    fun runPendingAsrNow() = pipelineCoordinator.triggerDrainAsync()
+    fun retrySegmentAsr(segmentId: String) = pipelineCoordinator.retrySegment(segmentId)
+    fun retryAllFailedAsr() = pipelineCoordinator.retryAllFailed()
+
+    // --- Sovereign Settings ---
+    fun setVadThreshold(value: Float) { viewModelScope.launch { sovereignSettingsRepo.setVadThreshold(value) } }
+    fun setSilenceTimeoutMs(ms: Int) { viewModelScope.launch { sovereignSettingsRepo.setSilenceTimeoutMs(ms) } }
+    fun setMaxSegmentDurationMs(ms: Int) { viewModelScope.launch { sovereignSettingsRepo.setMaxSegmentDurationMs(ms) } }
+    fun setAudioSource(preset: AudioSourcePreset) { viewModelScope.launch { sovereignSettingsRepo.setAudioSource(preset) } }
+    fun setUseStreamingAsr(enabled: Boolean) { viewModelScope.launch { sovereignSettingsRepo.setUseStreamingAsr(enabled) } }
+    fun setPrivacyKillSwitch(enabled: Boolean) {
+        viewModelScope.launch {
+            sovereignSettingsRepo.setPrivacyKillSwitch(enabled)
+            stateMachine.dispatch(SovereignCaptureEvent.PrivacyDisabledChanged(enabled))
+            if (enabled) SovereignVaultService.stop(context)
+        }
+    }
+
+    // --- Shared AI & Retention Settings ---
+    fun setAsrLanguage(mode: AsrLanguageMode) { viewModelScope.launch { primarySettingsRepo.setAsrLanguage(mode) } }
+    fun setUoaiAsrProviderId(id: String) { viewModelScope.launch { primarySettingsRepo.setUoaiAsrProviderId(id) } }
+    fun setUoaiAsrScript(script: UoaiAsrScript) { viewModelScope.launch { primarySettingsRepo.setUoaiAsrScript(script) } }
+    fun setLlmProvider(type: LlmProviderType) { viewModelScope.launch { primarySettingsRepo.setLlmProvider(type) } }
+    fun setAutoTranscribe(enabled: Boolean) { viewModelScope.launch { primarySettingsRepo.setAutoTranscribeSynced(enabled) } }
+    fun setAutoExtractMemory(enabled: Boolean) { viewModelScope.launch { primarySettingsRepo.setAutoExtractMemory(enabled) } }
+
+    // --- Audio Playback, Export, Retention & Filters ---
+    fun setSearchQuery(q: String) { _searchQuery.value = q }
+    fun setLanguageFilter(f: String) { _languageFilter.value = f }
+    fun highlightTranscript(id: String?) { _highlightedTranscriptId.value = id }
+    fun toggleAudioPlayback(segment: SyncedSegmentEntity) = audioPlaybackHelper.togglePlayback(segment)
+
+    fun downloadSpecificChunk(segment: SyncedSegmentEntity) {
+        if (_exportingSegmentId.value != null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _exportingSegmentId.value = segment.segmentId
+            audioExportManager.downloadChunkToDevice(segment)
+                .onSuccess { exported ->
+                    _lastExportedAudio.value = exported
+                    _storageNotice.value = "Saved ${exported.fileName} to ${exported.relativeFolder}/"
+                }
+                .onFailure { err ->
+                    _storageNotice.value = "Export failed: ${err.message}"
+                }
+            _exportingSegmentId.value = null
+        }
+    }
+
+    fun buildShareExportedIntent(exported: ExportedAudioResult): Intent =
+        audioExportManager.buildShareAudioIntent(exported)
+
+    fun deleteSpecificChunkAudio(segment: SyncedSegmentEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (audioPlaybackHelper.playingSegmentId.value == segment.segmentId) {
+                audioPlaybackHelper.stop()
+            }
+            audioRetentionManager.deleteSpecificChunkAudio(segment.segmentId)
+                .onSuccess { freed ->
+                    val kb = (freed / 1024L).coerceAtLeast(1L)
+                    _storageNotice.value = "Deleted clip #${segment.sequenceNumber} audio (${kb} KB freed). Transcript kept."
+                }
+                .onFailure { err ->
+                    _storageNotice.value = err.message ?: "Failed deleting audio chunk."
+                }
+        }
+    }
+
+    fun setAudioRetentionPolicy(policy: AudioRetentionPolicy) {
+        viewModelScope.launch(Dispatchers.IO) {
+            primarySettingsRepo.setAudioRetentionPolicy(policy)
+            val report = audioRetentionManager.enforceRetentionPolicy()
+            _storageNotice.value = if (report.deletedChunks > 0) {
+                "Policy: ${policy.shortLabel} • Cleaned ${report.deletedChunks} verified clip(s)."
+            } else {
+                "Audio retention set to ${policy.shortLabel}."
+            }
+        }
+    }
+
+    fun purgeExpiredAudioNow() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val report = audioRetentionManager.enforceRetentionPolicy()
+            _storageNotice.value = if (report.deletedChunks > 0) {
+                "Cleaned ${report.deletedChunks} verified audio clip(s) (${(report.freedBytes / 1024L).coerceAtLeast(1L)} KB freed)."
+            } else {
+                "No expired verified audio chunks to clean."
+            }
+        }
+    }
+
+    fun clearStorageNotice() { _storageNotice.value = null }
+    fun clearExportFeedback() { _lastExportedAudio.value = null }
+
+    // --- Memory Hub, Tasks & Priority-1 Ask Sunbo ---
+    fun extractPendingMemories() {
+        viewModelScope.launch(Dispatchers.IO) { pipelineCoordinator.runManualExtraction() }
+    }
+
+    fun retryFailedMemoryExtraction() = memoryCoordinator.retryFailedExtractions()
+    fun setMemoryVaultFilter(filter: MemoryVaultFilter) { _memoryVaultFilter.value = filter }
+    fun setEntityFilter(entityName: String?) {
+        _selectedEntityFilter.value = if (_selectedEntityFilter.value == entityName) null else entityName
+    }
+
+    fun setMemorySearchQuery(query: String) {
+        _memorySearchQuery.value = query
+        runHybridMemorySearch(query, _selectedMemoryCategory.value)
+    }
+
+    fun setMemoryCategoryFilter(category: MemoryCategory?) {
+        _selectedMemoryCategory.value = category
+        runHybridMemorySearch(_memorySearchQuery.value, category)
+    }
+
+    private fun runHybridMemorySearch(query: String, category: MemoryCategory?) {
+        memorySearchJob?.cancel()
+        if (query.isBlank()) {
+            _searchResultOverride.value = null
+            return
+        }
+        memorySearchJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(140L)
+            val hits = memoryCoordinator.searchMemories(query, SearchFilter(category = category))
+            _searchResultOverride.value = hits.map { it.memory }
+        }
+    }
+
+    fun togglePinMemory(memoryId: String, currentlyPinned: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            memoryCoordinator.togglePinMemory(memoryId, !currentlyPinned)
+            syncExporter.notifyVaultMutated("local_pin")
+        }
+    }
+
+    fun editMemory(memoryId: String, title: String, content: String, category: MemoryCategory) {
+        viewModelScope.launch(Dispatchers.IO) {
+            memoryCoordinator.editMemory(memoryId, title, content, category)
+            syncExporter.notifyVaultMutated("local_edit")
+        }
+    }
+
+    fun archiveMemory(memoryId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            memoryCoordinator.archiveMemory(memoryId)
+            syncExporter.notifyVaultMutated("local_archive")
+        }
+    }
+
+    fun restoreArchivedMemory(memoryId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            memoryCoordinator.restoreArchivedMemory(memoryId)
+            syncExporter.notifyVaultMutated("local_restore")
+        }
+    }
+
+    fun deleteMemoryPermanently(memoryId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            memoryCoordinator.deleteMemoryPermanently(memoryId)
+            syncExporter.recordDeletionTombstone("MEMORY", memoryId)
+        }
+    }
+
+    fun promoteMemoryToTask(memory: MemoryItemEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            memoryCoordinator.promoteMemoryToTask(memory)
+            syncExporter.notifyVaultMutated("local_promote_task")
+            _storageNotice.value = "Added \"${memory.title.take(36)}\" to Open Tasks."
+        }
+    }
+
+    fun captureManualMemory(
+        title: String,
+        content: String,
+        category: MemoryCategory,
+        pin: Boolean,
+        createTask: Boolean
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            memoryCoordinator.captureManualMemory(title, content, category, pin, createTask)
+                .onSuccess {
+                    syncExporter.notifyVaultMutated("local_capture")
+                    _storageNotice.value = "Saved thought to your Sunbo 2nd Mind Vault."
+                }
+                .onFailure { err -> _storageNotice.value = "Could not save note: ${err.message}" }
+        }
+    }
+
+    fun generateSummary(type: SummaryType) {
+        viewModelScope.launch(Dispatchers.IO) {
+            memoryCoordinator.generateSummary(type)
+            syncExporter.notifyVaultMutated("local_summary")
+        }
+    }
+
+    fun generateProductivityBrief() {
+        if (_isGeneratingBrief.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _isGeneratingBrief.value = true
+            memoryCoordinator.generateProductivityBrief(insightsFlow.value)
+                .onSuccess { _aiBrief.value = it }
+                .onFailure { _aiBrief.value = "Unable to build brief: ${it.message}" }
+            _isGeneratingBrief.value = false
+        }
+    }
+
+    fun askAi(question: String) {
+        if (question.isBlank()) return
+        activeAskJob?.cancel()
+        _streamingAskText.value = ""
+        activeAskJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val ans = pipelineCoordinator.runInteractiveAsk(question) { partial ->
+                    _streamingAskText.value = partial
+                }
+                _latestAskAnswer.value = ans
+                _streamingAskText.value = ""
+            } catch (_: CancellationException) {
+                val partial = _streamingAskText.value
+                _streamingAskText.value = ""
+                if (partial.isNotBlank()) _uoaiNotice.value = "Generation stopped."
+            }
+        }
+    }
+
+    fun stopAskAi() {
+        activeAskJob?.cancel()
+        activeAskJob = null
+    }
+
+    fun updateTaskStatus(taskId: String, status: TaskReminderStatus) {
+        viewModelScope.launch(Dispatchers.IO) {
+            memoryCoordinator.updateTaskStatus(taskId, status)
+            syncExporter.notifyVaultMutated("local_task_status")
+        }
+    }
+
+    fun updateTaskPriority(taskId: String, priority: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            memoryCoordinator.updateTaskPriority(taskId, priority)
+            syncExporter.notifyVaultMutated("local_task_priority")
+        }
+    }
+
+    fun createManualTask(title: String, notes: String, dueLabel: String?, priority: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            memoryCoordinator.createManualTask(title, notes, dueLabel, priority)
+            syncExporter.notifyVaultMutated("local_task_create")
+        }
+    }
+
+    fun editTask(task: TaskReminderEntity, title: String, notes: String, dueLabel: String?, priority: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            memoryCoordinator.editTask(task, title, notes, dueLabel, priority)
+            syncExporter.notifyVaultMutated("local_task_edit")
+        }
+    }
+
+    fun wipeAllLocalData() {
+        viewModelScope.launch(Dispatchers.IO) {
+            SovereignVaultService.stop(context)
+            pipelineCoordinator.cancelActiveProcessing()
+            audioPlaybackHelper.stop()
+            memoryCoordinator.clearSearchCache()
+            memoryDao.deleteAllAskAiHistory()
+            memoryDao.deleteAllEmbeddings()
+            memoryDao.deleteAllSummaries()
+            memoryDao.deleteAllTasks()
+            memoryDao.deleteAllMemories()
+            memoryDao.deleteAllEntities()
+            transcriptDao.deleteAll()
+            syncedContentDao.deleteAllSegments()
+            syncedContentDao.deleteAllSessions()
+            audioStorage.wipeAllSyncedAudio()
+            _latestAskAnswer.value = null
+            _searchResultOverride.value = null
+            _aiBrief.value = null
+            _storageNotice.value = "All local audio, transcripts, and memories wiped."
+        }
+    }
+
+    fun prepareForRoleSwitch() {
+        activeAskJob?.cancel()
+        audioPlaybackHelper.stop()
+        pipelineCoordinator.cancelActiveProcessing()
+        SovereignVaultService.stop(context)
+        SovereignBleHostService.stop(context)
+    }
+
+    private data class CaptureBundle(
+        val permissions: SovereignPermissionsState,
+        val capture: SovereignCaptureSnapshot,
+        val pipeline: SovereignPipelineSnapshot,
+        val sovereignSettings: SovereignVaultSettings,
+        val primarySettings: PrimaryAppSettings,
+        val bleHostState: SovereignBleHostRuntimeState,
+        val blePairingState: SovereignBlePairingUiState
+    )
+
+    private data class AudioBundle(
+        val filtered: List<SegmentWithTranscript>,
+        val spokenIds: Set<String>,
+        val failedCount: Int,
+        val totalSynced: Int,
+        val pendingAsr: Int,
+        val activeAudioCount: Int,
+        val activeAudioBytes: Long,
+        val searchQuery: String,
+        val languageFilter: String,
+        val playingSegId: String?,
+        val exportingSegId: String?,
+        val lastExported: ExportedAudioResult?,
+        val storageNotice: String?,
+        val highlightedTrId: String?
+    )
+
+    private data class MemoryBundle(
+        val status: MemoryEngineStatusSnapshot,
+        val memories: List<MemoryItemEntity>,
+        val archived: List<MemoryItemEntity>,
+        val filtered: List<MemoryItemEntity>,
+        val vaultFilter: MemoryVaultFilter,
+        val searchQuery: String,
+        val selectedCategory: MemoryCategory?,
+        val selectedEntity: String?,
+        val topEntities: List<EntityNodeEntity>,
+        val tasks: List<TaskReminderEntity>,
+        val summaries: List<SummaryEntity>,
+        val insights: SecondMindInsightsSnapshot,
+        val aiBrief: String?,
+        val isGeneratingBrief: Boolean,
+        val latestAsk: AskAiAnswer?,
+        val askHistory: List<AskAiAuditEntity>,
+        val streamingAsk: String
+    )
+
+    private data class UoaiBundle(
+        val connection: UoaiConnectionState?,
+        val audioStatus: UoaiAudioStatusResponse?,
+        val audioProviders: List<UoaiAudioProviderInfo>,
+        val audioModels: List<UoaiAudioModelInfo>,
+        val isManagingModel: Boolean,
+        val notice: String?
+    )
+}

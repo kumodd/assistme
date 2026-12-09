@@ -3,6 +3,19 @@ package com.personalai.protocol
 import kotlinx.serialization.Serializable
 
 @Serializable
+enum class PeerRoleType {
+    SECONDARY_RECORDER,
+    SOVEREIGN_VAULT;
+
+    companion object {
+        fun parseOrDefault(raw: String?): PeerRoleType {
+            if (raw.isNullOrBlank()) return SECONDARY_RECORDER
+            return runCatching { valueOf(raw.trim().uppercase()) }.getOrDefault(SECONDARY_RECORDER)
+        }
+    }
+}
+
+@Serializable
 enum class CommandType(val opCode: Byte) {
     START_RECORDING(0x01),
     STOP_RECORDING(0x02),
@@ -16,7 +29,21 @@ enum class CommandType(val opCode: Byte) {
     SYNC_ACK(0x0A),
     FETCH_SEGMENT_CHUNK(0x0B),
     AUTH_VERIFY(0x10),
-    PAIR_EXCHANGE(0x11);
+    PAIR_EXCHANGE(0x11),
+    // Remote Sovereign Vault Control commands (AES-256-GCM encrypted payloads)
+    SV_GET_LIVE_STATUS(0x30),
+    SV_CONTROL_CAPTURE(0x31),
+    SV_UPDATE_CONFIG(0x32),
+    SV_TRIGGER_PIPELINE(0x33),
+    SV_ASK_QUESTION(0x34),
+    SV_ASK_CANCEL(0x35),
+    SV_MUTATE_VAULT(0x36),
+    SV_GENERATE_AI_REPORT(0x37),
+    SV_SYNC_DELTA(0x38),
+    SV_FETCH_AUDIO_CLIP(0x39);
+
+    val isSovereignCommand: Boolean
+        get() = (opCode.toInt() and 0xFF) in 0x30..0x3F
 
     companion object {
         fun fromOpCode(code: Byte): CommandType? = entries.firstOrNull { it.opCode == code }
@@ -43,7 +70,12 @@ enum class StatusEventType(val opCode: Byte) {
     AUTH_CHALLENGE(0x22),
     BATTERY_INFO(0x23),
     STORAGE_INFO(0x24),
-    SYNC_MANIFEST(0x25);
+    SYNC_MANIFEST(0x25),
+    // Remote Sovereign Vault push events (AES-256-GCM encrypted payloads)
+    SV_LIVE_STATUS_PUSH(0x40),
+    SV_LIVE_CAPTION_PUSH(0x41),
+    SV_ASK_STREAM_EVENT(0x42),
+    SV_VAULT_REVISION_PUSH(0x43);
 
     companion object {
         fun fromOpCode(code: Byte): StatusEventType? = entries.firstOrNull { it.opCode == code }
@@ -134,7 +166,8 @@ data class DeviceInfoPayload(
     val maxMtuHint: Int,
     val manufacturer: String,
     val model: String,
-    val androidSdk: Int
+    val androidSdk: Int,
+    val peerRole: PeerRoleType = PeerRoleType.SECONDARY_RECORDER
 )
 
 @Serializable
@@ -248,7 +281,8 @@ data class PairingExchangeResponsePayload(
     val serverDeviceName: String,
     val serverPublicKeyBase64: String,
     val sasCode: String,
-    val accepted: Boolean
+    val accepted: Boolean,
+    val peerRole: PeerRoleType = PeerRoleType.SECONDARY_RECORDER
 )
 
 @Serializable

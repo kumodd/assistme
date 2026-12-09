@@ -1142,6 +1142,15 @@ class BlePeripheralManager @Inject constructor(
                     dataJson = json.encodeToString(resp)
                 )
             }
+
+            else -> AcknowledgementPayload(
+                commandId = envelope.commandId,
+                commandType = commandType,
+                success = false,
+                errorCode = ProtocolErrorCode.INVALID_ARGUMENT,
+                message = "Command ${commandType.name} is not supported by Secondary Recorder",
+                serverTimeMs = now
+            )
         }
     }
 

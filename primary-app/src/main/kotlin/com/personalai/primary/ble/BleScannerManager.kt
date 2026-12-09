@@ -12,6 +12,7 @@ import android.content.Context
 import android.os.ParcelUuid
 import com.personalai.primary.permissions.PrimaryPermissionManager
 import com.personalai.protocol.BleProtocolConstants
+import com.personalai.protocol.PeerRoleType
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -31,7 +32,8 @@ data class DiscoveredRecorderDevice(
     val name: String,
     val rssi: Int,
     val deviceTagHex: String?,
-    val bondState: Int
+    val bondState: Int,
+    val peerRole: PeerRoleType = PeerRoleType.SECONDARY_RECORDER
 )
 
 @Singleton
@@ -91,13 +93,19 @@ class BleScannerManager @Inject constructor(
                 val scanRecord = result.scanRecord
                 val tagBytes = scanRecord?.getManufacturerSpecificData(BleProtocolConstants.BLE_MANUFACTURER_ID)
                     ?: scanRecord?.getServiceData(ParcelUuid(BleProtocolConstants.SERVICE_UUID))
-                val tagHex = tagBytes?.joinToString("") { "%02x".format(it) }
+                val (peerRole, tagHex) = BleProtocolConstants.parseManufacturerBeacon(tagBytes)
+                val defaultName = if (peerRole == PeerRoleType.SOVEREIGN_VAULT) {
+                    "Sunbo Sovereign Vault"
+                } else {
+                    "Sunbo Recorder"
+                }
                 val entry = DiscoveredRecorderDevice(
                     address = dev.address,
-                    name = scanRecord?.deviceName ?: dev.name ?: "Sunbo Recorder",
+                    name = scanRecord?.deviceName ?: dev.name ?: defaultName,
                     rssi = result.rssi,
                     deviceTagHex = tagHex,
-                    bondState = dev.bondState
+                    bondState = dev.bondState,
+                    peerRole = peerRole
                 )
                 _discovered.update { current ->
                     val others = current.filterNot { it.address == entry.address }

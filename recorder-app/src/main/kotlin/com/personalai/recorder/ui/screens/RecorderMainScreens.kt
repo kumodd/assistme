@@ -267,7 +267,8 @@ fun RecorderOperationalShell(
     onWipeAll: () -> Unit,
     onReopenOnboarding: () -> Unit,
     onToggleMicTest: () -> Unit,
-    onSwitchToPrimary: (() -> Unit)? = null
+    onSwitchToPrimary: (() -> Unit)? = null,
+    onOpenRolePicker: (() -> Unit)? = null
 ) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var confirmStopRecording by remember { mutableStateOf(false) }
@@ -390,7 +391,8 @@ fun RecorderOperationalShell(
                     onSetLocalOnlyPauseSync = onSetLocalOnlyPauseSync,
                     onWipeAll = onWipeAll,
                     onReopenOnboarding = onReopenOnboarding,
-                    onSwitchToPrimary = onSwitchToPrimary
+                    onSwitchToPrimary = onSwitchToPrimary,
+                    onOpenRolePicker = onOpenRolePicker
                 )
             }
         }
@@ -1060,7 +1062,8 @@ private fun PrivacySettingsTab(
     onSetLocalOnlyPauseSync: (Boolean) -> Unit,
     onWipeAll: () -> Unit,
     onReopenOnboarding: () -> Unit,
-    onSwitchToPrimary: (() -> Unit)? = null
+    onSwitchToPrimary: (() -> Unit)? = null,
+    onOpenRolePicker: (() -> Unit)? = null
 ) {
     var confirmWipe by remember { mutableStateOf(false) }
     var confirmRoleSwitch by remember { mutableStateOf(false) }
@@ -1188,7 +1191,15 @@ private fun PrivacySettingsTab(
                 }) { Text("Switch to Primary", color = RecorderGalleryColors.LinkBlue) }
             },
             dismissButton = {
-                TextButton(onClick = { confirmRoleSwitch = false }) { Text("Cancel") }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (onOpenRolePicker != null) {
+                        TextButton(onClick = {
+                            confirmRoleSwitch = false
+                            onOpenRolePicker()
+                        }) { Text("All Roles", color = RecorderGalleryColors.Emerald) }
+                    }
+                    TextButton(onClick = { confirmRoleSwitch = false }) { Text("Cancel") }
+                }
             }
         )
     }

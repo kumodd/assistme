@@ -22,21 +22,72 @@ object SovereignL2capFraming {
     const val REQ_END: Byte = 0
     const val REQ_VAULT_DELTA: Byte = 1
     const val REQ_AUDIO_CLIP: Byte = 2
+    const val REQ_VAULT_DELTA_AUTH: Byte = 11
+    const val REQ_AUDIO_CLIP_AUTH: Byte = 12
 
     const val STATUS_OK: Byte = 0
     const val STATUS_NOT_FOUND: Byte = 1
     const val STATUS_ERROR: Byte = 2
+    const val STATUS_UNAUTHORIZED: Byte = 3
 
     private const val CHUNK_SIZE = 16_384
     private const val IV_SIZE = 12
+    private const val MAC_SIZE = 32
     private const val GCM_TAG_BITS = 128
     private const val ALGORITHM = "AES/GCM/NoPadding"
     private const val MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024 // 16 MiB zip-bomb safety ceiling
     private val secureRandom = SecureRandom()
 
     sealed interface Request {
-        data class VaultDelta(val sinceRevision: Long, val sinceTimestampMs: Long) : Request
-        data class AudioClip(val segmentId: String, val resumeOffsetBytes: Long) : Request
+        data class VaultDelta(
+            val sinceRevision: Long,
+            val sinceTimestampMs: Long,
+            val resumeOffsetBytes: Long = 0L,
+            val authenticated: Boolean = false
+        ) : Request
+        data class AudioClip(
+            val segmentId: String,
+            val resumeOffsetBytes: Long,
+            val authenticated: Boolean = false
+        ) : Request
+    }
+
+    fun computeDeltaRequestMac(
+        sinceRevision: Long,
+        sinceTimestampMs: Long,
+        resumeOffsetBytes: Long,
+        sessionHmacKey: ByteArray,
+        sessionContext: ByteArray
+    ): ByteArray {
+        val prefix = "L2CAP-DELTA-V2|".toByteArray(Charsets.UTF_8)
+        val out = ByteArrayOutputStream(prefix.size + 24 + sessionContext.size)
+        val dos = DataOutputStream(out)
+        dos.write(prefix)
+        dos.writeLong(sinceRevision.coerceAtLeast(0L))
+        dos.writeLong(sinceTimestampMs.coerceAtLeast(0L))
+        dos.writeLong(resumeOffsetBytes.coerceAtLeast(0L))
+        dos.write(sessionContext)
+        dos.flush()
+        return ProtocolCrypto.hmacSha256(sessionHmacKey, out.toByteArray())
+    }
+
+    fun computeAudioRequestMac(
+        segmentId: String,
+        resumeOffsetBytes: Long,
+        sessionHmacKey: ByteArray,
+        sessionContext: ByteArray
+    ): ByteArray {
+        val prefix = "L2CAP-AUDIO-V2|".toByteArray(Charsets.UTF_8)
+        val idBytes = segmentId.toByteArray(Charsets.UTF_8)
+        val out = ByteArrayOutputStream(prefix.size + 2 + idBytes.size + 8 + sessionContext.size)
+        val dos = DataOutputStream(out)
+        dos.write(prefix)
+        dos.writeShort(idBytes.size)
+        dos.write(idBytes)
+        dos.writeLong(resumeOffsetBytes.coerceAtLeast(0L))
+        dos.write(sessionContext)
+        dos.flush()
+        return ProtocolCrypto.hmacSha256(sessionHmacKey, out.toByteArray())
     }
 
     fun writeVaultDeltaRequest(out: OutputStream, sinceRevision: Long, sinceTimestampMs: Long) {
@@ -44,6 +95,27 @@ object SovereignL2capFraming {
         dos.writeByte(REQ_VAULT_DELTA.toInt())
         dos.writeLong(sinceRevision.coerceAtLeast(0L))
         dos.writeLong(sinceTimestampMs.coerceAtLeast(0L))
+        dos.flush()
+    }
+
+    fun writeAuthenticatedVaultDeltaRequest(
+        out: OutputStream,
+        sinceRevision: Long,
+        sinceTimestampMs: Long,
+        resumeOffsetBytes: Long = 0L,
+        sessionHmacKey: ByteArray,
+        sessionContext: ByteArray
+    ) {
+        val safeRev = sinceRevision.coerceAtLeast(0L)
+        val safeTs = sinceTimestampMs.coerceAtLeast(0L)
+        val safeOffset = resumeOffsetBytes.coerceAtLeast(0L)
+        val mac = computeDeltaRequestMac(safeRev, safeTs, safeOffset, sessionHmacKey, sessionContext)
+        val dos = DataOutputStream(out)
+        dos.writeByte(REQ_VAULT_DELTA_AUTH.toInt())
+        dos.writeLong(safeRev)
+        dos.writeLong(safeTs)
+        dos.writeLong(safeOffset)
+        dos.write(mac)
         dos.flush()
     }
 
@@ -57,31 +129,97 @@ object SovereignL2capFraming {
         dos.flush()
     }
 
+    fun writeAuthenticatedAudioClipRequest(
+        out: OutputStream,
+        segmentId: String,
+        resumeOffsetBytes: Long = 0L,
+        sessionHmacKey: ByteArray,
+        sessionContext: ByteArray
+    ) {
+        val idBytes = segmentId.toByteArray(Charsets.UTF_8)
+        require(idBytes.size in 1..256) { "Invalid segmentId length: ${idBytes.size}" }
+        val safeOffset = resumeOffsetBytes.coerceAtLeast(0L)
+        val mac = computeAudioRequestMac(segmentId, safeOffset, sessionHmacKey, sessionContext)
+        val dos = DataOutputStream(out)
+        dos.writeByte(REQ_AUDIO_CLIP_AUTH.toInt())
+        dos.writeShort(idBytes.size)
+        dos.write(idBytes)
+        dos.writeLong(safeOffset)
+        dos.write(mac)
+        dos.flush()
+    }
+
     fun writeEndOfSession(out: OutputStream) {
         val dos = DataOutputStream(out)
         dos.writeByte(REQ_END.toInt())
         dos.flush()
     }
 
-    fun readRequest(input: InputStream): Request? {
+    fun readRequest(
+        input: InputStream,
+        sessionHmacKey: ByteArray? = null,
+        sessionContext: ByteArray = ByteArray(0),
+        requireAuth: Boolean = false
+    ): Request? {
         val dis = DataInputStream(input)
-        return when (dis.readByte()) {
+        return when (val opcode = dis.readByte()) {
             REQ_END -> null
             REQ_VAULT_DELTA -> {
+                if (requireAuth) throw GeneralSecurityException("Unauthenticated L2CAP delta request rejected")
                 val sinceRev = dis.readLong().coerceAtLeast(0L)
                 val sinceTs = dis.readLong().coerceAtLeast(0L)
-                Request.VaultDelta(sinceRev, sinceTs)
+                Request.VaultDelta(sinceRev, sinceTs, resumeOffsetBytes = 0L, authenticated = false)
             }
             REQ_AUDIO_CLIP -> {
+                if (requireAuth) throw GeneralSecurityException("Unauthenticated L2CAP audio request rejected")
                 val len = dis.readUnsignedShort()
                 require(len in 1..256) { "Invalid segmentId length: $len" }
                 val idBytes = ByteArray(len)
                 dis.readFully(idBytes)
                 val offset = dis.readLong().coerceAtLeast(0L)
-                Request.AudioClip(String(idBytes, Charsets.UTF_8), offset)
+                Request.AudioClip(String(idBytes, Charsets.UTF_8), offset, authenticated = false)
             }
-            else -> throw IllegalArgumentException("Unknown Sovereign L2CAP request opcode")
+            REQ_VAULT_DELTA_AUTH -> {
+                val sinceRev = dis.readLong().coerceAtLeast(0L)
+                val sinceTs = dis.readLong().coerceAtLeast(0L)
+                val resumeOffset = dis.readLong().coerceAtLeast(0L)
+                val providedMac = ByteArray(MAC_SIZE)
+                dis.readFully(providedMac)
+                val key = sessionHmacKey ?: throw GeneralSecurityException("Missing L2CAP session HMAC key")
+                val expectedMac = computeDeltaRequestMac(sinceRev, sinceTs, resumeOffset, key, sessionContext)
+                if (!ProtocolCrypto.constantTimeEquals(expectedMac, providedMac)) {
+                    throw GeneralSecurityException("L2CAP delta request HMAC verification failed")
+                }
+                Request.VaultDelta(sinceRev, sinceTs, resumeOffsetBytes = resumeOffset, authenticated = true)
+            }
+            REQ_AUDIO_CLIP_AUTH -> {
+                val len = dis.readUnsignedShort()
+                require(len in 1..256) { "Invalid segmentId length: $len" }
+                val idBytes = ByteArray(len)
+                dis.readFully(idBytes)
+                val segId = String(idBytes, Charsets.UTF_8)
+                val offset = dis.readLong().coerceAtLeast(0L)
+                val providedMac = ByteArray(MAC_SIZE)
+                dis.readFully(providedMac)
+                val key = sessionHmacKey ?: throw GeneralSecurityException("Missing L2CAP session HMAC key")
+                val expectedMac = computeAudioRequestMac(segId, offset, key, sessionContext)
+                if (!ProtocolCrypto.constantTimeEquals(expectedMac, providedMac)) {
+                    throw GeneralSecurityException("L2CAP audio request HMAC verification failed")
+                }
+                Request.AudioClip(segId, offset, authenticated = true)
+            }
+            else -> throw IllegalArgumentException("Unknown Sovereign L2CAP request opcode: $opcode")
         }
+    }
+
+    fun verifyDeltaBundleSha256(plainJsonBytes: ByteArray, expectedSha256Hex: String): Boolean {
+        val cleanExpected = expectedSha256Hex.trim().lowercase()
+        if (cleanExpected.length != 64) return false
+        val actual = ProtocolCrypto.sha256Hex(plainJsonBytes)
+        return ProtocolCrypto.constantTimeEquals(
+            actual.toByteArray(Charsets.UTF_8),
+            cleanExpected.toByteArray(Charsets.UTF_8)
+        )
     }
 
     fun writeErrorStatus(out: OutputStream, status: Byte) {

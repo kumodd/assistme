@@ -100,10 +100,11 @@ object ProtocolCrypto {
         clientNonce: ByteArray,
         clientDeviceId: String
     ): ByteArray {
-        val payload = ByteBuffer.allocate(serverNonce.size + clientNonce.size + clientDeviceId.length)
+        val idBytes = clientDeviceId.toByteArray(Charsets.UTF_8)
+        val payload = ByteBuffer.allocate(serverNonce.size + clientNonce.size + idBytes.size)
             .put(serverNonce)
             .put(clientNonce)
-            .put(clientDeviceId.toByteArray(Charsets.UTF_8))
+            .put(idBytes)
             .array()
         return hmacSha256(masterKey, payload)
     }
@@ -122,6 +123,11 @@ object ProtocolCrypto {
         val digest = MessageDigest.getInstance("SHA-256")
             .digest(deviceId.toByteArray(Charsets.UTF_8))
         return digest.copyOfRange(0, 8)
+    }
+
+    fun sha256Hex(data: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(data)
+        return digest.joinToString("") { "%02x".format(it) }
     }
 
     private fun hkdfSha256(

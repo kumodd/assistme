@@ -19,7 +19,8 @@ import javax.inject.Singleton
 enum class ModelCategory(val folderName: String, val displayName: String) {
     ASR("asr", "ASR"),
     LLM("llm", "LLM"),
-    EMBEDDINGS("embeddings", "Embeddings")
+    EMBEDDINGS("embeddings", "Embeddings"),
+    SPEAKER("speaker", "Speaker")
 }
 
 data class ModelDownloadFile(
@@ -402,6 +403,47 @@ object LocalModelScanner {
                 )
             ),
             approxDownloadSizeMb = 129
+        ),
+
+        // --- Speaker Diarization & Voiceprint Embeddings (sherpa-onnx CPU) ---
+        ModelSlotSpec(
+            id = "pyannote-segmentation-3-0",
+            category = ModelCategory.SPEAKER,
+            displayName = "Pyannote Segmentation 3.0",
+            description = "Offline multi-speaker turn & overlap detector via sherpa-onnx (~7 MB)",
+            relativePath = "pyannote-segmentation-3-0",
+            alternateFileNames = listOf("sherpa-onnx-pyannote-segmentation-3-0"),
+            isDirectorySlot = true,
+            recommendedTier = "Speaker Diarization",
+            downloadFiles = listOf(
+                ModelDownloadFile(
+                    url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2",
+                    targetFileName = "archive.tar.bz2",
+                    isTarBz2Archive = true
+                )
+            ),
+            approxDownloadSizeMb = 7
+        ),
+        ModelSlotSpec(
+            id = "speaker-embed-campplus-en",
+            category = ModelCategory.SPEAKER,
+            displayName = "3D-Speaker CAM++ Voiceprint",
+            description = "Offline speaker embedding extractor for diarization & voice ID (~28 MB)",
+            relativePath = "3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
+            alternateFileNames = listOf(
+                "speaker-embedding.onnx",
+                "wespeaker_en_voxceleb_resnet34_LM.onnx",
+                "nemo_en_titanet_small.onnx"
+            ),
+            isDirectorySlot = false,
+            recommendedTier = "Speaker Identity",
+            downloadFiles = listOf(
+                ModelDownloadFile(
+                    url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
+                    targetFileName = "3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx"
+                )
+            ),
+            approxDownloadSizeMb = 28
         )
     )
 

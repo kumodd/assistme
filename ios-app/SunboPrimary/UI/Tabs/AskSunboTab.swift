@@ -15,12 +15,23 @@ public struct AskSunboTab: View {
     @State private var confirmClearHistory: Bool = false
     @FocusState private var composerFocused: Bool
 
-    private let starterPrompts = [
-        "Summarize my open action items",
-        "What decisions did I make today?",
-        "What did I promise to do this week?",
-        "Who did I talk to this week?",
-        "Remind me of upcoming deadlines"
+    private let categorizedPrompts: [(String, [String])] = [
+        ("Execution & Commitments", [
+            "What am I supposed to do today?",
+            "Which commitments or follow-ups are pending?"
+        ]),
+        ("Memory & People", [
+            "What happened in my recent meetings?",
+            "Who did I talk to recently?"
+        ]),
+        ("Investment & Financials", [
+            "Which investment opportunities or funding deals were discussed?",
+            "What revenue or valuation figures were mentioned?"
+        ]),
+        ("Strategic & Risks", [
+            "What decisions did I make or postpone?",
+            "What recurring blockers or risks keep coming up?"
+        ])
     ]
 
     public init(
@@ -175,34 +186,42 @@ public struct AskSunboTab: View {
 
     private var starterPromptsCard: some View {
         MindSurfaceCard {
-            Text("Quick Executive Prompts")
+            Text("Executive Chief of Staff Prompts")
                 .font(.subheadline.weight(.bold))
                 .foregroundStyle(SunboPalette.inkPrimary)
 
-            VStack(spacing: 8) {
-                ForEach(starterPrompts, id: \.self) { prompt in
-                    Button {
-                        questionText = prompt
-                        submitQuestion()
-                    } label: {
-                        HStack {
-                            Image(systemName: "sparkle")
-                                .font(.caption)
-                                .foregroundStyle(SunboPalette.heroCoral)
-                            Text(prompt)
-                                .font(.subheadline)
-                                .foregroundStyle(SunboPalette.inkPrimary)
-                            Spacer()
-                            Image(systemName: "arrow.up.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(SunboPalette.inkMuted)
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(categorizedPrompts, id: \.0) { category, prompts in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(category.uppercased())
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(SunboPalette.inkMuted)
+                        ForEach(prompts, id: \.self) { prompt in
+                            Button {
+                                questionText = prompt
+                                submitQuestion()
+                            } label: {
+                                HStack {
+                                    Image(systemName: "sparkle")
+                                        .font(.caption)
+                                        .foregroundStyle(SunboPalette.heroCoral)
+                                    Text(prompt)
+                                        .font(.subheadline)
+                                        .foregroundStyle(SunboPalette.inkPrimary)
+                                        .multilineTextAlignment(.leading)
+                                    Spacer()
+                                    Image(systemName: "arrow.up.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(SunboPalette.inkMuted)
+                                }
+                                .padding(11)
+                                .background(SunboPalette.surfaceMuted)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!controller.isReady)
                         }
-                        .padding(12)
-                        .background(SunboPalette.surfaceMuted)
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
-                    .buttonStyle(.plain)
-                    .disabled(!controller.isReady)
                 }
             }
         }
@@ -213,7 +232,9 @@ public struct AskSunboTab: View {
         return MindSurfaceCard(borderColor: SunboPalette.linkBlue.opacity(0.35)) {
             HStack {
                 StatusPill(
-                    ans.grounded ? "Grounded Answer" : "Vault Answer",
+                    ans.grounded
+                        ? (ans.detectedIntentLabel ?? "Grounded Answer")
+                        : "Vault Answer",
                     fg: ans.grounded ? SunboPalette.emerald : SunboPalette.linkBlue,
                     bg: ans.grounded ? SunboPalette.emeraldSoft : SunboPalette.linkBlueSoft,
                     systemImage: "checkmark.seal.fill"
@@ -223,6 +244,16 @@ public struct AskSunboTab: View {
                     Text("\(ans.citedSources.count) source(s)")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(SunboPalette.inkMuted)
+                }
+            }
+
+            if !ans.retrievalChannelsUsed.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(ans.retrievalChannelsUsed, id: \.self) { ch in
+                            StatusPill(ch, fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft)
+                        }
+                    }
                 }
             }
 
@@ -304,14 +335,24 @@ public struct AskSunboTab: View {
                                     .background(SunboPalette.linkBlue)
                                     .clipShape(Capsule())
 
-                                VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: 3) {
                                     Text(
-                                        isSpokenClip
-                                            ? "Audio Transcript • \(SunboFormatters.formatTimestampShort(src.timestampMs))"
-                                            : "\(SunboFormatters.formatHumanEnum(src.ownerType)) • \(SunboFormatters.formatTimestampShort(src.timestampMs))"
+                                        src.sourceLabel ?? (
+                                            isSpokenClip
+                                                ? "Audio Transcript • \(SunboFormatters.formatTimestampShort(src.timestampMs))"
+                                                : "\(SunboFormatters.formatHumanEnum(src.ownerType)) • \(SunboFormatters.formatTimestampShort(src.timestampMs))"
+                                        )
                                     )
                                     .font(.caption.weight(.bold))
                                     .foregroundStyle(canNavigate ? SunboPalette.linkBlue : SunboPalette.inkPrimary)
+                                    if src.speakerLabel != nil || src.relativeTimestampLabel != nil || src.verificationLabel != nil {
+                                        let meta = [src.speakerLabel, src.relativeTimestampLabel, src.verificationLabel].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " • ")
+                                        if !meta.isEmpty {
+                                            Text(meta)
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(SunboPalette.inkMuted)
+                                        }
+                                    }
                                     Text(src.snippet)
                                         .font(.caption)
                                         .foregroundStyle(SunboPalette.inkSecondary)

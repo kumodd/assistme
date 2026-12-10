@@ -27,11 +27,16 @@ import com.personalai.primary.audio.AudioRetentionPolicy
 import com.personalai.primary.audio.ExportedAudioResult
 import com.personalai.primary.data.db.AsrProcessingStatus
 import com.personalai.primary.data.db.AskAiAuditEntity
+import com.personalai.primary.data.db.CaptureMode
+import com.personalai.primary.data.db.ConversationSessionEntity
 import com.personalai.primary.data.db.EntityNodeEntity
+import com.personalai.primary.data.db.ExecutiveGraphDao
+import com.personalai.primary.data.db.ExecutiveIntelligenceDao
 import com.personalai.primary.data.db.MemoryCategory
 import com.personalai.primary.data.db.MemoryDao
 import com.personalai.primary.data.db.MemoryItemEntity
 import com.personalai.primary.data.db.SegmentWithTranscript
+import com.personalai.primary.data.db.SpeakerMeetingDao
 import com.personalai.primary.data.db.SummaryEntity
 import com.personalai.primary.data.db.SummaryType
 import com.personalai.primary.data.db.SyncedContentDao
@@ -39,6 +44,7 @@ import com.personalai.primary.data.db.SyncedSegmentEntity
 import com.personalai.primary.data.db.TaskReminderEntity
 import com.personalai.primary.data.db.TaskReminderStatus
 import com.personalai.primary.data.db.TranscriptDao
+import com.personalai.primary.data.db.VoiceProfileEntity
 import com.personalai.primary.data.prefs.PrimaryAppSettings
 import com.personalai.primary.data.prefs.PrimarySettingsRepository
 import com.personalai.primary.memory.AskAiAnswer
@@ -54,6 +60,7 @@ import com.personalai.primary.sovereign.ble.SovereignBleHostManager
 import com.personalai.primary.sovereign.ble.SovereignBleHostRuntimeState
 import com.personalai.primary.sovereign.ble.SovereignBleHostService
 import com.personalai.primary.sovereign.ble.SovereignBlePairingUiState
+import com.personalai.primary.speaker.MeetingIntelligenceCoordinator
 import com.personalai.primary.ui.MemoryVaultFilter
 import com.personalai.primary.ui.PrimaryUiState
 import com.personalai.protocol.AudioSourcePreset
@@ -110,6 +117,18 @@ data class SovereignVaultUiState(
     val insights: SecondMindInsightsSnapshot = SecondMindInsightsSnapshot(),
     val tasks: List<TaskReminderEntity> = emptyList(),
     val memories: List<MemoryItemEntity> = emptyList(),
+    val selectedCaptureMode: CaptureMode = CaptureMode.AMBIENT,
+    val pendingQuickCaptureSessionId: String? = null,
+    val completedMeetingSessionId: String? = null,
+    val recentMeetings: List<ConversationSessionEntity> = emptyList(),
+    val voiceProfiles: List<VoiceProfileEntity> = emptyList(),
+    val peopleCount: Int = 0,
+    val companiesCount: Int = 0,
+    val openCommitmentsCount: Int = 0,
+    val overdueCommitmentsCount: Int = 0,
+    val decisionsCount: Int = 0,
+    val opportunitiesCount: Int = 0,
+    val activeRisksCount: Int = 0,
     // Clean read-only adapter so Sovereign Vault reuses AskAiTab & MemoryHubTab with zero duplicated UI!
     val sharedMemoryUiState: PrimaryUiState = PrimaryUiState(
         permissions = PrimaryPermissionsSnapshot(canUseBle = true, items = emptyList())
@@ -127,6 +146,10 @@ class SovereignVaultViewModel @Inject constructor(
     private val syncedContentDao: SyncedContentDao,
     private val transcriptDao: TranscriptDao,
     private val memoryDao: MemoryDao,
+    private val executiveDao: ExecutiveIntelligenceDao,
+    private val speakerMeetingDao: SpeakerMeetingDao,
+    private val executiveGraphDao: ExecutiveGraphDao,
+    private val meetingCoordinator: MeetingIntelligenceCoordinator,
     private val audioStorage: PrimaryEncryptedAudioStorage,
     private val audioPlaybackHelper: AudioPlaybackHelper,
     private val audioRetentionManager: AudioRetentionManager,
@@ -159,6 +182,9 @@ class SovereignVaultViewModel @Inject constructor(
     private val _exportingSegmentId = MutableStateFlow<String?>(null)
     private val _lastExportedAudio = MutableStateFlow<ExportedAudioResult?>(null)
     private val _storageNotice = MutableStateFlow<String?>(null)
+    private val _selectedCaptureMode = MutableStateFlow(CaptureMode.AMBIENT)
+    private val _pendingQuickCaptureSessionId = MutableStateFlow<String?>(null)
+    private val _completedMeetingSessionId = MutableStateFlow<String?>(null)
 
     private var memorySearchJob: Job? = null
     private var activeAskJob: Job? = null
@@ -351,12 +377,77 @@ class SovereignVaultViewModel @Inject constructor(
         RuntimeBundle(snap, models, notice)
     }
 
+    private val executiveSummaryCountsFlow = combine(
+        executiveDao.observeCommitments(300),
+        executiveDao.observeDecisions(300),
+        executiveDao.observeOpportunities(300),
+        executiveDao.observeRisks(300)
+    ) { commitments, decisions, opps, risks ->
+        val now = System.currentTimeMillis()
+        val overdue = commitments.count { c ->
+            c.status == com.personalai.primary.data.db.CommitmentStatus.OVERDUE ||
+                (c.status == com.personalai.primary.data.db.CommitmentStatus.PENDING && c.dueAtMs != null && c.dueAtMs < now)
+        }
+        val openC = commitments.count {
+            it.status == com.personalai.primary.data.db.CommitmentStatus.PENDING ||
+                it.status == com.personalai.primary.data.db.CommitmentStatus.OVERDUE
+        }
+        val activeOpp = opps.count {
+            it.stage != com.personalai.primary.data.db.OpportunityStage.PASSED
+        }
+        ExecutiveCountsSnapshot(
+            openCommitments = openC,
+            overdueCommitments = overdue,
+            decisions = decisions.size,
+            opportunities = activeOpp,
+            risks = risks.size
+        )
+    }
+
+    private val graphCountsFlow = combine(
+        executiveGraphDao.observeAllPeople(),
+        executiveGraphDao.observeAllCompanies(),
+        executiveSummaryCountsFlow
+    ) { p, c, execCounts ->
+        Triple(p.size, c.size, execCounts)
+    }
+
+    private val captureModeBundleFlow = combine(
+        _selectedCaptureMode,
+        _pendingQuickCaptureSessionId,
+        _completedMeetingSessionId,
+        executiveDao.observeSessionsByMode(CaptureMode.MEETING, 25),
+        speakerMeetingDao.observeVoiceProfiles(),
+        graphCountsFlow
+    ) { vals ->
+        val mode = vals[0] as CaptureMode
+        val pendingQcId = vals[1] as String?
+        val completedMeetingId = vals[2] as String?
+        @Suppress("UNCHECKED_CAST")
+        val meetings = vals[3] as List<ConversationSessionEntity>
+        @Suppress("UNCHECKED_CAST")
+        val profiles = vals[4] as List<VoiceProfileEntity>
+        @Suppress("UNCHECKED_CAST")
+        val triple = vals[5] as Triple<Int, Int, ExecutiveCountsSnapshot>
+        MeetingAndModeBundle(
+            selectedMode = mode,
+            pendingQuickSessionId = pendingQcId,
+            completedMeetingSessionId = completedMeetingId,
+            meetings = meetings,
+            profiles = profiles,
+            peopleCount = triple.first,
+            companiesCount = triple.second,
+            execCounts = triple.third
+        )
+    }
+
     val uiState: StateFlow<SovereignVaultUiState> = combine(
         captureBundleFlow,
         audioBundleFlow,
         memoryBundleFlow,
-        runtimeBundleFlow
-    ) { capB, audB, memB, rtB ->
+        runtimeBundleFlow,
+        captureModeBundleFlow
+    ) { capB, audB, memB, rtB, modeBundle ->
         val sharedPrimaryAdapter = PrimaryUiState(
             permissions = PrimaryPermissionsSnapshot(canUseBle = true, items = emptyList()),
             appSettings = capB.primarySettings,
@@ -419,6 +510,18 @@ class SovereignVaultViewModel @Inject constructor(
             insights = memB.insights,
             tasks = memB.tasks,
             memories = memB.memories,
+            selectedCaptureMode = modeBundle.selectedMode,
+            pendingQuickCaptureSessionId = modeBundle.pendingQuickSessionId,
+            completedMeetingSessionId = modeBundle.completedMeetingSessionId,
+            recentMeetings = modeBundle.meetings,
+            voiceProfiles = modeBundle.profiles,
+            peopleCount = modeBundle.peopleCount,
+            companiesCount = modeBundle.companiesCount,
+            openCommitmentsCount = modeBundle.execCounts.openCommitments,
+            overdueCommitmentsCount = modeBundle.execCounts.overdueCommitments,
+            decisionsCount = modeBundle.execCounts.decisions,
+            opportunitiesCount = modeBundle.execCounts.opportunities,
+            activeRisksCount = modeBundle.execCounts.risks,
             sharedMemoryUiState = sharedPrimaryAdapter
         )
     }.stateIn(
@@ -527,19 +630,75 @@ class SovereignVaultViewModel @Inject constructor(
     )
 
     // --- Sovereign Live Capture Controls ---
-    fun startListening() {
+    fun setSelectedCaptureMode(mode: CaptureMode) {
+        _selectedCaptureMode.value = mode
+    }
+
+    fun startListening(
+        captureMode: CaptureMode = _selectedCaptureMode.value,
+        title: String = "",
+        meetingCategory: String = "",
+        participantsCsv: String = "",
+        consentConfirmed: Boolean = true
+    ) {
         refreshPermissions()
         if (!_permissions.value.hasMicPermission) {
             stateMachine.dispatch(SovereignCaptureEvent.ErrorOccurred("Grant Microphone permission first."))
             return
         }
         stateMachine.clearError()
-        SovereignVaultService.start(context)
+        _selectedCaptureMode.value = captureMode
+        _completedMeetingSessionId.value = null
+        SovereignVaultService.start(
+            context = context,
+            captureMode = captureMode,
+            captureTitle = title.trim(),
+            meetingCategory = meetingCategory.trim(),
+            participantsCsv = participantsCsv.trim(),
+            consentConfirmed = consentConfirmed
+        )
     }
 
     fun pauseStandby() = SovereignVaultService.pauseStandby(context)
     fun resumeStandby() = SovereignVaultService.resumeStandby(context)
-    fun stopListening() = SovereignVaultService.stop(context)
+    fun stopListening() {
+        val snap = stateMachine.captureSnapshot.value
+        if (snap.captureMode == CaptureMode.QUICK_CAPTURE && snap.sessionId != null) {
+            _pendingQuickCaptureSessionId.value = snap.sessionId
+        } else if (snap.captureMode == CaptureMode.MEETING && snap.sessionId != null) {
+            val sid = snap.sessionId
+            _completedMeetingSessionId.value = sid
+            viewModelScope.launch(Dispatchers.IO) {
+                delay(1_200L)
+                runCatching { pipelineCoordinator.drainPendingQueue() }
+                runCatching { meetingCoordinator.runSessionDiarization(sid) }
+            }
+        }
+        SovereignVaultService.stop(context)
+    }
+
+    fun dismissCompletedMeetingBanner() {
+        _completedMeetingSessionId.value = null
+    }
+
+    fun reclassifyQuickCaptureSession(sessionId: String, targetMode: CaptureMode, title: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            executiveDao.updateConversationSessionClassification(
+                sessionId = sessionId,
+                captureMode = targetMode,
+                title = title.trim(),
+                preserveAudio = targetMode == CaptureMode.MEETING,
+                updatedAtMs = System.currentTimeMillis()
+            )
+            _pendingQuickCaptureSessionId.value = null
+            _storageNotice.value = "Saved capture as ${targetMode.displayName}."
+        }
+    }
+
+    fun dismissQuickCaptureClassification() {
+        _pendingQuickCaptureSessionId.value = null
+    }
+
     fun clearCaptureError() = stateMachine.clearError()
 
     // --- In-Process Local AI Runtime & Simultaneous Processing Controls ---
@@ -903,6 +1062,9 @@ class SovereignVaultViewModel @Inject constructor(
             pipelineCoordinator.cancelActiveProcessing()
             audioPlaybackHelper.stop()
             memoryCoordinator.clearSearchCache()
+            executiveGraphDao.deleteAllGraphData()
+            speakerMeetingDao.deleteAllSpeakerAndMeetingData()
+            executiveDao.deleteAllExecutiveData()
             memoryDao.deleteAllAskAiHistory()
             memoryDao.deleteAllEmbeddings()
             memoryDao.deleteAllSummaries()
@@ -982,5 +1144,24 @@ class SovereignVaultViewModel @Inject constructor(
         val snapshot: RuntimeResidencySnapshot,
         val models: List<LocalModelStatus>,
         val notice: String?
+    )
+
+    private data class ExecutiveCountsSnapshot(
+        val openCommitments: Int = 0,
+        val overdueCommitments: Int = 0,
+        val decisions: Int = 0,
+        val opportunities: Int = 0,
+        val risks: Int = 0
+    )
+
+    private data class MeetingAndModeBundle(
+        val selectedMode: CaptureMode,
+        val pendingQuickSessionId: String?,
+        val completedMeetingSessionId: String?,
+        val meetings: List<ConversationSessionEntity>,
+        val profiles: List<VoiceProfileEntity>,
+        val peopleCount: Int,
+        val companiesCount: Int,
+        val execCounts: ExecutiveCountsSnapshot = ExecutiveCountsSnapshot()
     )
 }

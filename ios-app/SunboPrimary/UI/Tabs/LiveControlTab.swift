@@ -12,6 +12,9 @@ public struct LiveControlTab: View {
 
     @State private var showStopConfirmation = false
     @State private var dismissedErrorText: String?
+    @State private var selectedCaptureMode: String = "AMBIENT"
+    @State private var meetingTitleInput: String = ""
+    @State private var executiveSheetSegment: ExecutiveCompanionSegment? = nil
 
     public var body: some View {
         NavigationStack {
@@ -22,9 +25,14 @@ public struct LiveControlTab: View {
                         controller: controller,
                         dismissedErrorText: $dismissedErrorText,
                         showStopConfirmation: $showStopConfirmation,
+                        selectedCaptureMode: $selectedCaptureMode,
+                        meetingTitleInput: $meetingTitleInput,
                         onOpenSettings: onOpenSettings
                     )
                     LiveSyncTelemetryBarView(controller: controller)
+                    LiveExecutiveOverviewCardView(controller: controller) { seg in
+                        executiveSheetSegment = seg
+                    }
                     LiveMetricsGridView(controller: controller)
                     quickActionsStrip
                     LiveRecentTranscriptsSectionView(controller: controller, onOpenAudio: onOpenAudio)
@@ -41,6 +49,22 @@ public struct LiveControlTab: View {
                 await controller.refreshLiveStatus()
             }
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: Binding(
+                get: { executiveSheetSegment != nil },
+                set: { if !$0 { executiveSheetSegment = nil } }
+            )) {
+                ExecutiveCompanionSheet(
+                    controller: controller,
+                    initialSegment: executiveSheetSegment ?? .briefing,
+                    onAskAboutContext: { prompt in
+                        controller.prefillAskQuestion = prompt
+                        onOpenAsk()
+                    },
+                    onOpenTranscript: { tid in
+                        onOpenAudio(tid)
+                    }
+                )
+            }
             .alert("Stop Sovereign Vault Mic?", isPresented: $showStopConfirmation) {
                 Button("Pause to Standby (Instant Resume)", role: nil) {
                     controller.controlCapture(.pauseStandby)
@@ -58,6 +82,9 @@ public struct LiveControlTab: View {
     private var quickActionsStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
+                SoftPillButton("Briefing", systemImage: "doc.plaintext", fg: SunboPalette.inkPrimary, bg: SunboPalette.surface, border: SunboPalette.border) {
+                    executiveSheetSegment = .briefing
+                }
                 SoftPillButton("Capture", systemImage: "plus.circle.fill", fg: .white, bg: SunboPalette.heroCoral, border: nil, action: onOpenCaptureSheet)
                 SoftPillButton("Ask Sunbo", systemImage: "sparkles", fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft, border: nil, action: onOpenAsk)
                 SoftPillButton("Digests", systemImage: "doc.text.magnifyingglass") { onOpenSecondMind(.digests) }
@@ -97,6 +124,8 @@ private struct LiveCaptureHeroCardView: View {
     let controller: RemoteSovereignController
     @Binding var dismissedErrorText: String?
     @Binding var showStopConfirmation: Bool
+    @Binding var selectedCaptureMode: String
+    @Binding var meetingTitleInput: String
     let onOpenSettings: () -> Void
 
     @State private var pendingAction: SovereignCaptureAction?
@@ -292,17 +321,59 @@ private struct LiveCaptureHeroCardView: View {
                         }
                     }
                 } else {
-                    SoftPillButton(
-                        pendingAction == .start ? "Starting…" : "Start Remote Listening",
-                        systemImage: "mic.fill",
-                        fg: .white,
-                        bg: SunboPalette.heroCoral,
-                        border: nil,
-                        fullWidth: true,
-                        disabled: pendingAction != nil
-                    ) {
-                        dismissedErrorText = nil
-                        dispatchCapture(.start)
+                    VStack(spacing: 8) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach([
+                                    ("AMBIENT", "Ambient"),
+                                    ("MEETING", "Meeting"),
+                                    ("VOICE_JOURNAL", "Journal"),
+                                    ("QUICK_CAPTURE", "Quick")
+                                ], id: \.0) { modeKey, modeTitle in
+                                    let active = selectedCaptureMode == modeKey
+                                    Button {
+                                        selectedCaptureMode = modeKey
+                                    } label: {
+                                        Text(modeTitle)
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(active ? .white : SunboPalette.inkSecondary)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(active ? SunboPalette.linkBlue : SunboPalette.tonalPill)
+                                            .clipShape(Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+
+                        if selectedCaptureMode == "MEETING" {
+                            TextField("Optional meeting title…", text: $meetingTitleInput)
+                                .font(.caption)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(SunboPalette.surfaceMuted)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+
+                        SoftPillButton(
+                            pendingAction == .start ? "Starting…" : "Start Remote Listening",
+                            systemImage: "mic.fill",
+                            fg: .white,
+                            bg: SunboPalette.heroCoral,
+                            border: nil,
+                            fullWidth: true,
+                            disabled: pendingAction != nil
+                        ) {
+                            dismissedErrorText = nil
+                            let cleanTitle = meetingTitleInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            pendingAction = .start
+                            controller.controlCapture(
+                                .start,
+                                captureMode: selectedCaptureMode,
+                                meetingTitle: cleanTitle.isEmpty ? nil : cleanTitle
+                            )
+                        }
                     }
                 }
             }
@@ -426,11 +497,11 @@ private struct LiveSyncTelemetryBarView: View {
                     }
 
                     HStack(spacing: 10) {
-                        if let st = controller.liveStatus {
+                        if let transport = controller.syncStatus.lastTransportLabel {
+                            Text("\(transport)\(controller.syncStatus.lastIntegrityVerified ? " • SHA-256 ✓" : "")")
+                        } else if let st = controller.liveStatus {
                             Label("\(st.batteryPct)%\(st.isCharging ? " ⚡" : "")", systemImage: "battery.75")
                             Label(SunboFormatters.formatStorageBytes(st.freeStorageBytes) + " free", systemImage: "internaldrive")
-                        } else if let transport = controller.syncStatus.lastTransportLabel {
-                            Text("Via \(transport)")
                         } else {
                             Text("Encrypted local mirror on iPhone")
                         }
@@ -482,6 +553,58 @@ private struct LiveSyncTelemetryBarView: View {
                 showSyncSpinner = true
             }
         }
+    }
+}
+
+private struct LiveExecutiveOverviewCardView: View {
+    let controller: RemoteSovereignController
+    let onOpenExecutive: (ExecutiveCompanionSegment) -> Void
+
+    var body: some View {
+        let openCommitments = controller.snapshot.commitments.filter { $0.statusName != "COMPLETED" && $0.statusName != "CANCELLED" }.count
+        let decisions = controller.snapshot.decisions.count
+        let deals = controller.snapshot.opportunities.count
+        let people = controller.snapshot.people.filter { !$0.isPrincipal }.count
+        let briefingCount = controller.snapshot.dailyBriefing?.topPriorities.count ?? 0
+
+        MindSurfaceCard(borderColor: SunboPalette.linkBlue.opacity(0.25), padding: 14) {
+            HStack {
+                StarEyebrowBadge("Executive Chief of Staff")
+                Spacer()
+                Button("Open Hub") { onOpenExecutive(.briefing) }
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(SunboPalette.linkBlue)
+            }
+
+            if let top = controller.snapshot.dailyBriefing?.topPriorities.first {
+                Text(top.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(SunboPalette.inkPrimary)
+                    .lineLimit(2)
+            } else {
+                Text("Private offline briefing, commitments, decisions, investment pipeline & contact dossiers.")
+                    .font(.caption)
+                    .foregroundStyle(SunboPalette.inkSecondary)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    SoftPillButton("Briefing (\(briefingCount))", systemImage: "doc.plaintext", fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft, border: nil) {
+                        onOpenExecutive(.briefing)
+                    }
+                    SoftPillButton("Commitments (\(openCommitments))", systemImage: "checklist") {
+                        onOpenExecutive(.commitments)
+                    }
+                    SoftPillButton("Deals (\(deals))", systemImage: "chart.line.uptrend.xyaxis") {
+                        onOpenExecutive(.deals)
+                    }
+                    SoftPillButton("People (\(people)) • \(decisions)d", systemImage: "person.2") {
+                        onOpenExecutive(.people)
+                    }
+                }
+            }
+        }
+        .transaction { $0.animation = nil }
     }
 }
 

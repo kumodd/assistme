@@ -218,15 +218,17 @@ class RemoteSovereignController @Inject constructor(
                 text = dto.snippet
             )
         }
-        val completedAns = AskAiAnswer(
-            queryId = ev.queryId,
-            question = activeAskQuestion,
-            answer = finalAnswerText,
-            citedSources = sources,
-            providerUsed = ev.providerUsed ?: "Sovereign Vault • Gemma 4",
-            grounded = ev.grounded,
-            followUpSuggestions = ev.followUpSuggestions
-        )
+            val completedAns = AskAiAnswer(
+                queryId = ev.queryId,
+                question = activeAskQuestion,
+                answer = finalAnswerText,
+                citedSources = sources,
+                providerUsed = ev.providerUsed ?: "Sovereign Vault • Gemma 4",
+                grounded = ev.grounded,
+                followUpSuggestions = ev.followUpSuggestions,
+                detectedIntentLabel = ev.detectedIntentLabel,
+                retrievalChannelsUsed = ev.retrievalChannelsUsed
+            )
         _latestAskAnswer.value = completedAns
         _askSessionTurns.value = (_askSessionTurns.value + completedAns).takeLast(6)
         _streamingAskText.value = ""
@@ -281,11 +283,20 @@ class RemoteSovereignController @Inject constructor(
                 transportLabel = "BLE Inline"
             } else if (resp.transportMode == SyncTransportMode.L2CAP_COC && resp.l2capPsm != null) {
                 val encKey = bleClient.getSessionEncryptionKey()
-                val l2capResult = if (encKey != null) {
+                val hmacKey = bleClient.getSessionHmacKey()
+                val sessCtx = bleClient.getSessionContext()
+                val l2capResult = if (encKey != null && hmacKey != null) {
                     runCatching {
                         val sock = bleClient.openL2capSocket(resp.l2capPsm!!).getOrThrow()
                         sock.use { s ->
-                            SovereignL2capFraming.writeVaultDeltaRequest(s.outputStream, sinceRev, sinceTs)
+                            SovereignL2capFraming.writeAuthenticatedVaultDeltaRequest(
+                                out = s.outputStream,
+                                sinceRevision = sinceRev,
+                                sinceTimestampMs = sinceTs,
+                                resumeOffsetBytes = 0L,
+                                sessionHmacKey = hmacKey,
+                                sessionContext = sessCtx
+                            )
                             val received = SovereignL2capFraming.receiveEncryptedPayload(
                                 input = s.inputStream,
                                 aadContext = "sv_delta|$sinceRev",
@@ -296,7 +307,7 @@ class RemoteSovereignController @Inject constructor(
                         }
                     }
                 } else {
-                    Result.failure(IllegalStateException("Missing session encryption key"))
+                    Result.failure(IllegalStateException("Missing session encryption/HMAC keys"))
                 }
 
                 if (l2capResult.isSuccess) {
@@ -313,6 +324,11 @@ class RemoteSovereignController @Inject constructor(
             }
 
             val jsonBytes = SovereignL2capFraming.gzipDecompress(gzipBytes)
+            resp.payloadSha256?.takeIf { it.isNotBlank() }?.let { expectedSha ->
+                if (!SovereignL2capFraming.verifyDeltaBundleSha256(jsonBytes, expectedSha)) {
+                    throw SecurityException("Delta bundle SHA-256 integrity verification failed")
+                }
+            }
             val bundle = json.decodeFromString<SovereignSyncDeltaBundle>(jsonBytes.toString(Charsets.UTF_8))
             mirrorDao.applyDeltaBundle(bundle)
             bleClient.updatePairedVaultRevision(bundle.latestRevision)
@@ -689,11 +705,19 @@ class RemoteSovereignController @Inject constructor(
                 val resp = json.decodeFromString<SovereignFetchAudioResponsePayload>(ack.dataJson!!)
                 val wavBytes = if (resp.transportMode == SyncTransportMode.L2CAP_COC && resp.l2capPsm != null) {
                     val encKey = bleClient.getSessionEncryptionKey()
-                    val l2capRes = if (encKey != null) {
+                    val hmacKey = bleClient.getSessionHmacKey()
+                    val sessCtx = bleClient.getSessionContext()
+                    val l2capRes = if (encKey != null && hmacKey != null) {
                         runCatching {
                             val sock = bleClient.openL2capSocket(resp.l2capPsm!!).getOrThrow()
                             sock.use { s ->
-                                SovereignL2capFraming.writeAudioClipRequest(s.outputStream, segment.segmentId, 0L)
+                                SovereignL2capFraming.writeAuthenticatedAudioClipRequest(
+                                    out = s.outputStream,
+                                    segmentId = segment.segmentId,
+                                    resumeOffsetBytes = 0L,
+                                    sessionHmacKey = hmacKey,
+                                    sessionContext = sessCtx
+                                )
                                 val data = SovereignL2capFraming.receiveEncryptedPayload(
                                     input = s.inputStream,
                                     aadContext = "sv_audio|${segment.segmentId}",

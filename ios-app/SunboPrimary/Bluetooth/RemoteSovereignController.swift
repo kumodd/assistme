@@ -13,6 +13,8 @@ public struct AskAnswerState: Sendable, Equatable, Identifiable {
     public let providerUsed: String
     public let grounded: Bool
     public let followUpSuggestions: [String]
+    public let detectedIntentLabel: String?
+    public let retrievalChannelsUsed: [String]
 
     public init(
         queryId: String,
@@ -21,7 +23,9 @@ public struct AskAnswerState: Sendable, Equatable, Identifiable {
         citedSources: [SovereignCitedSourceDto],
         providerUsed: String,
         grounded: Bool,
-        followUpSuggestions: [String] = []
+        followUpSuggestions: [String] = [],
+        detectedIntentLabel: String? = nil,
+        retrievalChannelsUsed: [String] = []
     ) {
         self.queryId = queryId
         self.question = question
@@ -30,6 +34,8 @@ public struct AskAnswerState: Sendable, Equatable, Identifiable {
         self.providerUsed = providerUsed
         self.grounded = grounded
         self.followUpSuggestions = followUpSuggestions
+        self.detectedIntentLabel = detectedIntentLabel
+        self.retrievalChannelsUsed = retrievalChannelsUsed
     }
 }
 
@@ -39,6 +45,9 @@ public struct RemoteSyncStatus: Sendable, Equatable {
     public var lastSyncedAt: Date?
     public var lastTransportLabel: String?
     public var lastSyncError: String?
+    public var lastIntegrityVerified: Bool = false
+    public var protocolVersion: Int = 2
+    public var wasDuplicateSkipped: Bool = false
 }
 
 public enum MemoryVaultFilter: String, CaseIterable, Sendable {
@@ -285,7 +294,13 @@ public final class RemoteSovereignController {
 
     // MARK: - Live Capture, Pipeline & Config Controls
 
-    public func controlCapture(_ action: SovereignCaptureAction) {
+    public func controlCapture(
+        _ action: SovereignCaptureAction,
+        captureMode: String? = nil,
+        meetingTitle: String? = nil,
+        meetingCategory: String? = nil,
+        participantsCsv: String? = nil
+    ) {
         Task { @MainActor [weak self] in
             guard let self else { return }
             let cid = ObjectIdentifier(self)
@@ -293,7 +308,14 @@ public final class RemoteSovereignController {
             ControllerGateState.captureInFlight.insert(cid)
             defer { ControllerGateState.captureInFlight.remove(cid) }
 
-            guard let jsonStr = encodeJson(SovereignCaptureControlPayload(action: action)) else { return }
+            let payload = SovereignCaptureControlPayload(
+                action: action,
+                captureModeName: captureMode,
+                meetingTitle: meetingTitle,
+                meetingCategory: meetingCategory,
+                participantsCsv: participantsCsv
+            )
+            guard let jsonStr = encodeJson(payload) else { return }
             let ack = await bleManager.sendSovereignCommand(type: .svControlCapture, payloadJson: jsonStr, timeoutSeconds: 10)
             if ack?.success != true {
                 showNotice(ack?.message.nilIfEmpty ?? "Vault did not respond")
@@ -609,6 +631,73 @@ public final class RemoteSovereignController {
         submitMutation(SovereignVaultMutationPayload(type: .updateTaskPriority, taskId: taskId, priority: priority))
     }
 
+    // --- Executive Chief of Staff Authoritative Mutations (Offline Outbox Safe) ---
+
+    public func updateCommitmentStatus(commitmentId: String, status: String, verification: String = "USER_VERIFIED") {
+        submitMutation(
+            SovereignVaultMutationPayload(
+                type: .updateCommitmentStatus,
+                entityId: commitmentId,
+                statusName: status,
+                verificationStatusName: verification
+            )
+        )
+    }
+
+    public func updateDecisionStatus(
+        decisionId: String,
+        status: String,
+        attribution: String = "DECISION",
+        verification: String = "USER_VERIFIED"
+    ) {
+        submitMutation(
+            SovereignVaultMutationPayload(
+                type: .updateDecisionStatus,
+                entityId: decisionId,
+                statusName: status,
+                attributionName: attribution,
+                verificationStatusName: verification
+            )
+        )
+    }
+
+    public func updateOpportunityStage(
+        opportunityId: String,
+        stage: String,
+        nextStep: String? = nil,
+        verification: String = "USER_VERIFIED"
+    ) {
+        submitMutation(
+            SovereignVaultMutationPayload(
+                type: .updateOpportunityStage,
+                entityId: opportunityId,
+                stageName: stage,
+                verificationStatusName: verification,
+                nextStep: nextStep
+            )
+        )
+    }
+
+    public func markQuestionAnswered(questionId: String, answered: Bool, answerSummary: String? = nil) {
+        submitMutation(
+            SovereignVaultMutationPayload(
+                type: .markQuestionAnswered,
+                content: answerSummary,
+                entityId: questionId,
+                statusName: answered ? "ANSWERED" : "OPEN"
+            )
+        )
+    }
+
+    public func requestExecutiveBackfill() {
+        submitMutation(SovereignVaultMutationPayload(type: .backfillExecutiveRecords))
+        showNotice("Scanning transcripts for executive intelligence on Sovereign Vault…")
+    }
+
+    public func refreshDailyExecutiveBriefing() {
+        generateReport(.dailyExecutiveBriefing)
+    }
+
     public func generateReport(_ type: SovereignReportType) {
         guard !isGeneratingReport else { return }
         guard isReady else {
@@ -673,19 +762,39 @@ public final class RemoteSovereignController {
             if let inlineB64 = resp.inlineGzipBase64, !inlineB64.isEmpty, let decoded = Data(base64Encoded: inlineB64) {
                 gzipData = decoded
                 transport = "BLE Inline"
-            } else if resp.transportMode == .l2capCoc, let psm = resp.l2capPsm, let encKey = bleManager.getSessionEncryptionKey() {
+            } else if resp.transportMode == .l2capCoc,
+                      let psm = resp.l2capPsm,
+                      let encKey = bleManager.getSessionEncryptionKey(),
+                      let hmacKey = bleManager.getSessionHmacKey() {
+                let partialAccumulator = ByteAccumulator()
+                let sessCtx = bleManager.getSessionContext()
                 do {
                     let chBox = try await bleManager.openL2capChannel(psm: psm)
                     gzipData = try await SovereignL2capClient.fetchVaultDelta(
                         channel: chBox.channel,
                         sinceRevision: sinceRev,
                         sinceTimestampMs: sinceTs,
-                        sessionEncryptionKey: encKey
-                    )
+                        resumeOffsetBytes: 0,
+                        sessionEncryptionKey: encKey,
+                        sessionHmacKey: hmacKey,
+                        sessionContext: sessCtx
+                    ) { chunk in
+                        partialAccumulator.append(chunk)
+                    }
                     transport = "L2CAP CoC"
                 } catch {
-                    gzipData = try await fetchGattFallbackPayload(cacheKey: "delta:\(sinceRev)")
-                    transport = "GATT Fallback"
+                    let partialPrefix = partialAccumulator.snapshot()
+                    if !partialPrefix.isEmpty {
+                        let tail = try await fetchGattFallbackPayload(
+                            cacheKey: "delta:\(sinceRev)",
+                            startingAtOffset: Int64(partialPrefix.count)
+                        )
+                        gzipData = partialPrefix + tail
+                        transport = "L2CAP → GATT Resume"
+                    } else {
+                        gzipData = try await fetchGattFallbackPayload(cacheKey: "delta:\(sinceRev)")
+                        transport = "GATT Fallback"
+                    }
                 }
             } else {
                 gzipData = try await fetchGattFallbackPayload(cacheKey: "delta:\(sinceRev)")
@@ -693,8 +802,14 @@ public final class RemoteSovereignController {
             }
 
             let rawJson = try SovereignL2capFraming.gzipDecompress(gzipData)
+            if let expectedSha = resp.payloadSha256, !expectedSha.isEmpty {
+                guard SovereignL2capFraming.verifyDeltaBundleSha256(plainJsonData: rawJson, expectedSha256Hex: expectedSha) else {
+                    syncStatus.lastIntegrityVerified = false
+                    throw MirrorStoreError.sqlError("Delta bundle SHA-256 integrity check failed")
+                }
+            }
             let bundle = try JSONDecoder().decode(SovereignSyncDeltaBundle.self, from: rawJson)
-            try await mirrorStore.applyDeltaBundle(bundle)
+            let applyOutcome = try await mirrorStore.applyDeltaBundle(bundle, payloadSha256: resp.payloadSha256)
             if bundle.fullSnapshot {
                 hasHydratedStatelessSession = true
                 // Re-apply any still-pending offline mutations optimistically on top of fresh snapshot
@@ -713,6 +828,9 @@ public final class RemoteSovereignController {
             syncStatus.lastSyncedRevision = bundle.latestRevision
             syncStatus.lastSyncedAt = Date()
             syncStatus.lastTransportLabel = transport
+            syncStatus.lastIntegrityVerified = true
+            syncStatus.protocolVersion = bundle.protocolVersion
+            syncStatus.wasDuplicateSkipped = (applyOutcome == .skippedDuplicate)
             await reloadMirrorSnapshot()
         } catch {
             syncStatus.lastSyncError = error.localizedDescription
@@ -750,19 +868,39 @@ public final class RemoteSovereignController {
                 }
                 let resp = try JSONDecoder().decode(SovereignFetchAudioResponsePayload.self, from: Data(dataJson.utf8))
                 let wavBytes: Data
-                if resp.transportMode == .l2capCoc, let psm = resp.l2capPsm, let encKey = bleManager.getSessionEncryptionKey() {
+                if resp.transportMode == .l2capCoc,
+                   let psm = resp.l2capPsm,
+                   let encKey = bleManager.getSessionEncryptionKey(),
+                   let hmacKey = bleManager.getSessionHmacKey() {
+                    let partialAccumulator = ByteAccumulator()
+                    let sessCtx = bleManager.getSessionContext()
                     do {
                         let chBox = try await bleManager.openL2capChannel(psm: psm)
                         wavBytes = try await SovereignL2capClient.fetchAudioClip(
                             channel: chBox.channel,
                             segmentId: segment.segmentId,
-                            sessionEncryptionKey: encKey
+                            resumeOffsetBytes: 0,
+                            sessionEncryptionKey: encKey,
+                            sessionHmacKey: hmacKey,
+                            sessionContext: sessCtx,
+                            onChunk: { chunk in partialAccumulator.append(chunk) }
                         ) { [weak self] prog in
                             Task { @MainActor in self?.fetchingAudioProgress = prog }
                         }
                     } catch {
-                        wavBytes = try await fetchGattFallbackPayload(cacheKey: "audio:\(segment.segmentId)") { [weak self] prog in
-                            Task { @MainActor in self?.fetchingAudioProgress = prog }
+                        let partialPrefix = partialAccumulator.snapshot()
+                        if !partialPrefix.isEmpty {
+                            let tail = try await fetchGattFallbackPayload(
+                                cacheKey: "audio:\(segment.segmentId)",
+                                startingAtOffset: Int64(partialPrefix.count)
+                            ) { [weak self] prog in
+                                Task { @MainActor in self?.fetchingAudioProgress = prog }
+                            }
+                            wavBytes = partialPrefix + tail
+                        } else {
+                            wavBytes = try await fetchGattFallbackPayload(cacheKey: "audio:\(segment.segmentId)") { [weak self] prog in
+                                Task { @MainActor in self?.fetchingAudioProgress = prog }
+                            }
                         }
                     }
                 } else {
@@ -886,9 +1024,13 @@ public final class RemoteSovereignController {
         }
     }
 
-    private func fetchGattFallbackPayload(cacheKey: String, onProgress: (@Sendable (Float) -> Void)? = nil) async throws -> Data {
+    private func fetchGattFallbackPayload(
+        cacheKey: String,
+        startingAtOffset: Int64 = 0,
+        onProgress: (@Sendable (Float) -> Void)? = nil
+    ) async throws -> Data {
         var result = Data()
-        var offset: Int64 = 0
+        var offset: Int64 = max(0, startingAtOffset)
         while true {
             guard let reqJson = encodeJson(FetchSegmentChunkRequestPayload(segmentId: cacheKey, byteOffset: offset, maxBytes: 2_048)) else {
                 throw SovereignL2capClient.TransferError.writeFailed
@@ -1147,7 +1289,9 @@ public final class RemoteSovereignController {
             citedSources: ev.citedSources,
             providerUsed: ev.providerUsed ?? "Sovereign Vault • Gemma 4",
             grounded: ev.grounded,
-            followUpSuggestions: ev.followUpSuggestions
+            followUpSuggestions: ev.followUpSuggestions,
+            detectedIntentLabel: ev.detectedIntentLabel,
+            retrievalChannelsUsed: ev.retrievalChannelsUsed
         )
         latestAskAnswer = completed
         askSessionTurns = Array((askSessionTurns + [completed]).suffix(6))
@@ -1203,6 +1347,23 @@ private enum ControllerGateState {
     static var captureInFlight = Set<ObjectIdentifier>()
     static var pendingTargetRevision: [ObjectIdentifier: Int64] = [:]
     static var revisionDebounceTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+}
+
+private final class ByteAccumulator: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    func append(_ chunk: Data) {
+        lock.lock()
+        data.append(chunk)
+        lock.unlock()
+    }
+
+    func snapshot() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return data
+    }
 }
 
 private extension String {

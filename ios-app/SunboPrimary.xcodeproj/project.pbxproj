@@ -21,6 +21,7 @@
 		0FAD5F92F45C2CF4C52F08E2 /* SovereignPairingScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB7C15FB498313B7B397D897 /* SovereignPairingScreen.swift */; };
 		4F5FC1E0665B276B011863F6 /* AskSunboTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F1029BD2B393BCF107402B3 /* AskSunboTab.swift */; };
 		F8C4079F903FB566A935C835 /* LiveControlTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = D91EEC853BEDE814FCD444FC /* LiveControlTab.swift */; };
+		E8B10C224A5F9177823B9011 /* ExecutiveCompanionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8B10C224A5F9177823B9012 /* ExecutiveCompanionView.swift */; };
 		D54171E00B0099900F796AA1 /* SecondMindHubTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63D91987886552ADF992ECF2 /* SecondMindHubTab.swift */; };
 		79C649BAC574B45BCA44D33D /* VaultAudioTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECF58C12DF124B924724FBCD /* VaultAudioTab.swift */; };
 		D34521FC22FCDCF59D5A4371 /* VaultSettingsTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D93167850D03C771D14AFA2 /* VaultSettingsTab.swift */; };
@@ -43,6 +44,7 @@
 		FB7C15FB498313B7B397D897 /* SovereignPairingScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SovereignPairingScreen.swift; sourceTree = "<group>"; };
 		7F1029BD2B393BCF107402B3 /* AskSunboTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AskSunboTab.swift; sourceTree = "<group>"; };
 		D91EEC853BEDE814FCD444FC /* LiveControlTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveControlTab.swift; sourceTree = "<group>"; };
+		E8B10C224A5F9177823B9012 /* ExecutiveCompanionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExecutiveCompanionView.swift; sourceTree = "<group>"; };
 		63D91987886552ADF992ECF2 /* SecondMindHubTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecondMindHubTab.swift; sourceTree = "<group>"; };
 		ECF58C12DF124B924724FBCD /* VaultAudioTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultAudioTab.swift; sourceTree = "<group>"; };
 		7D93167850D03C771D14AFA2 /* VaultSettingsTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultSettingsTab.swift; sourceTree = "<group>"; };
@@ -159,6 +161,7 @@
 			children = (
 				7F1029BD2B393BCF107402B3 /* AskSunboTab.swift */,
 				D91EEC853BEDE814FCD444FC /* LiveControlTab.swift */,
+				E8B10C224A5F9177823B9012 /* ExecutiveCompanionView.swift */,
 				63D91987886552ADF992ECF2 /* SecondMindHubTab.swift */,
 				ECF58C12DF124B924724FBCD /* VaultAudioTab.swift */,
 				7D93167850D03C771D14AFA2 /* VaultSettingsTab.swift */,
@@ -261,6 +264,7 @@
 				0FAD5F92F45C2CF4C52F08E2 /* SovereignPairingScreen.swift in Sources */,
 				4F5FC1E0665B276B011863F6 /* AskSunboTab.swift in Sources */,
 				F8C4079F903FB566A935C835 /* LiveControlTab.swift in Sources */,
+				E8B10C224A5F9177823B9011 /* ExecutiveCompanionView.swift in Sources */,
 				D54171E00B0099900F796AA1 /* SecondMindHubTab.swift in Sources */,
 				79C649BAC574B45BCA44D33D /* VaultAudioTab.swift in Sources */,
 				D34521FC22FCDCF59D5A4371 /* VaultSettingsTab.swift in Sources */,

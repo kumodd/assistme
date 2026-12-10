@@ -184,6 +184,53 @@ class MemorySearchEngine @Inject constructor(
         )
     }
 
+    suspend fun indexExecutiveRecord(
+        ownerType: EmbeddingOwnerType,
+        ownerId: String,
+        text: String
+    ) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val modelId = activeModelId()
+        val vector = embedDoc(clean)
+        if (cachedModelId == modelId || cachedModelId == null) {
+            cachedModelId = modelId
+            vectorCache[ownerType to ownerId] = vector
+        }
+        memoryDao.upsertEmbedding(
+            EmbeddingVectorEntity(
+                vectorId = UUID.randomUUID().toString(),
+                ownerType = ownerType,
+                ownerId = ownerId,
+                modelId = modelId,
+                dimensions = vector.size,
+                vectorBlob = LocalSemanticEmbedder.toByteArray(vector),
+                updatedAtMs = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun scoreRecordsByVector(
+        query: String,
+        candidates: List<Triple<EmbeddingOwnerType, String, String>>
+    ): Map<Pair<EmbeddingOwnerType, String>, Float> {
+        if (candidates.isEmpty() || query.isBlank()) return emptyMap()
+        ensureVectorCacheWarmed()
+        val qVec = embedQuery(query)
+        val out = LinkedHashMap<Pair<EmbeddingOwnerType, String>, Float>(candidates.size)
+        for ((ownerType, ownerId, fallbackText) in candidates) {
+            val key = ownerType to ownerId
+            val vec = vectorCache[key] ?: run {
+                val clean = fallbackText.trim()
+                if (clean.isEmpty()) null else embedDoc(clean).also { vectorCache[key] = it }
+            }
+            if (vec != null) {
+                out[key] = LocalSemanticEmbedder.cosineSimilarity(qVec, vec).coerceAtLeast(0f)
+            }
+        }
+        return out
+    }
+
     suspend fun retrieveTopChunksForQuery(
         query: String,
         topK: Int = 3,

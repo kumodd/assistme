@@ -4,6 +4,7 @@ import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -41,12 +42,14 @@ import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Insights
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -105,6 +108,7 @@ import com.personalai.primary.asr.AsrLanguageMode
 import com.personalai.primary.audio.AudioRetentionPolicy
 import com.personalai.primary.audio.ExportedAudioResult
 import com.personalai.primary.data.db.AsrProcessingStatus
+import com.personalai.primary.data.db.CaptureMode
 import com.personalai.primary.data.db.MemoryCategory
 import com.personalai.primary.data.db.MemoryItemEntity
 import com.personalai.primary.data.db.SummaryType
@@ -150,6 +154,19 @@ fun SovereignVaultShell(
     onOpenBatterySettings: () -> Unit,
     onOpenAppSettings: () -> Unit,
     onStartListening: () -> Unit,
+    onSelectCaptureMode: (CaptureMode) -> Unit = {},
+    onStartListeningWithMode: (CaptureMode, String, String, String, Boolean) -> Unit = { _, _, _, _, _ -> onStartListening() },
+    onReclassifyQuickCapture: (String, CaptureMode, String) -> Unit = { _, _, _ -> },
+    onDismissQuickCapturePrompt: () -> Unit = {},
+    onDismissCompletedMeeting: () -> Unit = {},
+    onOpenMeetingDetail: (String) -> Unit = {},
+    onOpenVoiceProfiles: () -> Unit = {},
+    onOpenExecutiveDirectory: () -> Unit = {},
+    onOpenExecutiveHub: (Int) -> Unit = {},
+    onOpenDailyBriefing: () -> Unit = {},
+    onOpenPrivacySecurity: () -> Unit = {},
+    externalAskPrefill: String? = null,
+    onConsumeExternalAskPrefill: () -> Unit = {},
     onPauseStandby: () -> Unit,
     onResumeStandby: () -> Unit,
     onStopListening: () -> Unit,
@@ -241,6 +258,15 @@ fun SovereignVaultShell(
 
     BackHandler(enabled = selectedTab != 0) {
         selectedTab = 0
+    }
+
+    LaunchedEffect(externalAskPrefill) {
+        val ext = externalAskPrefill?.trim().orEmpty()
+        if (ext.isNotEmpty()) {
+            onConsumeExternalAskPrefill()
+            prefillAskQuestion = ext
+            selectedTab = 1
+        }
     }
 
     LaunchedEffect(uiState.storageNotice, uiState.lastExportedAudio) {
@@ -487,7 +513,14 @@ fun SovereignVaultShell(
                     uiState = uiState,
                     liveMeterFlow = liveMeterFlow,
                     onRequestPermissions = onRequestPermissions,
-                    onStartListening = onStartListening,
+                    onSelectCaptureMode = onSelectCaptureMode,
+                    onStartListening = onStartListeningWithMode,
+                    onDismissCompletedMeeting = onDismissCompletedMeeting,
+                    onOpenMeetingDetail = onOpenMeetingDetail,
+                    onOpenVoiceProfiles = onOpenVoiceProfiles,
+                    onOpenExecutiveDirectory = onOpenExecutiveDirectory,
+                    onOpenExecutiveHub = onOpenExecutiveHub,
+                    onOpenDailyBriefing = onOpenDailyBriefing,
                     onPauseStandby = onPauseStandby,
                     onResumeStandby = onResumeStandby,
                     onRequestStopListening = { confirmStopCapture = true },
@@ -541,7 +574,8 @@ fun SovereignVaultShell(
                     onDeleteAskHistoryItem = onDeleteAskHistoryItem,
                     onClearAskHistory = onClearAskHistory,
                     prefillQuestion = prefillAskQuestion,
-                    onConsumePrefillQuestion = { prefillAskQuestion = null }
+                    onConsumePrefillQuestion = { prefillAskQuestion = null },
+                    onOpenMeetingDetail = onOpenMeetingDetail
                 )
                 2 -> MemoryHubTab(
                     uiState = uiState.sharedMemoryUiState,
@@ -604,6 +638,9 @@ fun SovereignVaultShell(
                     onRunNightDeepBriefNow = onRunNightDeepBriefNow,
                     onOpenModelManager = onOpenModelManager,
                     onOpenBenchmarkLab = onOpenBenchmarkLab,
+                    onOpenVoiceProfiles = onOpenVoiceProfiles,
+                    onOpenExecutiveDirectory = onOpenExecutiveDirectory,
+                    onOpenPrivacySecurity = onOpenPrivacySecurity,
                     onSetVadThreshold = onSetVadThreshold,
                     onSetSilenceTimeoutMs = onSetSilenceTimeoutMs,
                     onSetMaxSegmentDurationMs = onSetMaxSegmentDurationMs,
@@ -664,14 +701,72 @@ fun SovereignVaultShell(
             }
         )
     }
+
+    uiState.pendingQuickCaptureSessionId?.let { pendingSessionId ->
+        var qcTitle by remember(pendingSessionId) { mutableStateOf(uiState.capture.captureTitle) }
+        var qcMode by remember(pendingSessionId) { mutableStateOf(CaptureMode.VOICE_JOURNAL) }
+        AlertDialog(
+            onDismissRequest = onDismissQuickCapturePrompt,
+            containerColor = SecondMindColors.CardSurface,
+            title = { Text("Classify Quick Capture") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Save this recording as a Voice Journal note, Meeting, or General Memory.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SecondMindColors.SecondaryInk
+                    )
+                    OutlinedTextField(
+                        value = qcTitle,
+                        onValueChange = { qcTitle = it },
+                        label = { Text("Optional title or context") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(
+                            CaptureMode.VOICE_JOURNAL to "Voice Note",
+                            CaptureMode.MEETING to "Meeting",
+                            CaptureMode.AMBIENT to "Memory"
+                        ).forEach { (mode, label) ->
+                            FilterChip(
+                                selected = qcMode == mode,
+                                onClick = { qcMode = mode },
+                                label = { Text(label, maxLines = 1) }
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onReclassifyQuickCapture(pendingSessionId, qcMode, qcTitle)
+                }) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissQuickCapturePrompt) { Text("Keep Quick Capture") }
+            }
+        )
+    }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SovereignLiveTab(
     uiState: SovereignVaultUiState,
     liveMeterFlow: StateFlow<SovereignLiveMeter>,
     onRequestPermissions: () -> Unit,
-    onStartListening: () -> Unit,
+    onSelectCaptureMode: (CaptureMode) -> Unit,
+    onStartListening: (CaptureMode, String, String, String, Boolean) -> Unit,
+    onDismissCompletedMeeting: () -> Unit,
+    onOpenMeetingDetail: (String) -> Unit,
+    onOpenVoiceProfiles: () -> Unit,
+    onOpenExecutiveDirectory: () -> Unit,
+    onOpenExecutiveHub: (Int) -> Unit = {},
+    onOpenDailyBriefing: () -> Unit = {},
     onPauseStandby: () -> Unit,
     onResumeStandby: () -> Unit,
     onRequestStopListening: () -> Unit,
@@ -778,7 +873,11 @@ private fun SovereignLiveTab(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "${cap.vadBackendLabel} • ${cap.inputDeviceName} • Session: ${cap.sessionClipsCount} clips",
+                            text = if (isActive && cap.captureMode != CaptureMode.AMBIENT) {
+                                "${cap.captureMode.displayName}${if (cap.captureTitle.isNotBlank()) " · ${cap.captureTitle}" else ""} • ${cap.sessionClipsCount} clips"
+                            } else {
+                                "${cap.vadBackendLabel} • ${cap.inputDeviceName} • Session: ${cap.sessionClipsCount} clips"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = SecondMindColors.MutedText,
                             maxLines = 1,
@@ -787,7 +886,9 @@ private fun SovereignLiveTab(
                     }
                 }
                 StatusPill(
-                    label = if (isActive) "LIVE" else "OFF",
+                    label = if (isActive) {
+                        if (cap.captureMode == CaptureMode.AMBIENT) "LIVE" else cap.captureMode.displayName.uppercase()
+                    } else "OFF",
                     dotColor = if (isActive) SecondMindColors.HeroCoral else SecondMindColors.MutedText,
                     containerColor = if (isActive) SecondMindColors.HeroCoralSoft else SecondMindColors.CardElevated
                 )
@@ -822,13 +923,144 @@ private fun SovereignLiveTab(
                     modifier = Modifier.fillMaxWidth()
                 )
             } else if (!isActive) {
+                var captureTitleDraft by rememberSaveable { mutableStateOf("") }
+                var meetingCategoryDraft by rememberSaveable { mutableStateOf("General") }
+                var meetingParticipantsDraft by rememberSaveable { mutableStateOf("") }
+                var meetingConsentChecked by rememberSaveable { mutableStateOf(true) }
+
+                val modeChoices = listOf(
+                    CaptureMode.AMBIENT to "Ambient",
+                    CaptureMode.MEETING to "Meeting",
+                    CaptureMode.VOICE_JOURNAL to "Voice Journal",
+                    CaptureMode.QUICK_CAPTURE to "Quick Capture"
+                )
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    maxItemsInEachRow = 2
+                ) {
+                    modeChoices.forEach { (mode, label) ->
+                        FilterChip(
+                            selected = uiState.selectedCaptureMode == mode,
+                            onClick = { onSelectCaptureMode(mode) },
+                            label = { Text(label, maxLines = 1, style = MaterialTheme.typography.labelSmall) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                if (uiState.selectedCaptureMode == CaptureMode.MEETING) {
+                    OutlinedTextField(
+                        value = captureTitleDraft,
+                        onValueChange = { captureTitleDraft = it },
+                        label = { Text("Meeting title (e.g. Investor Sync)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        listOf("General", "Investor", "Board", "Client", "Strategy", "1:1").forEach { cat ->
+                            FilterChip(
+                                selected = meetingCategoryDraft.equals(cat, ignoreCase = true),
+                                onClick = { meetingCategoryDraft = cat },
+                                label = { Text(cat, style = MaterialTheme.typography.labelSmall) },
+                                shape = RoundedCornerShape(50)
+                            )
+                        }
+                    }
+                    if (uiState.voiceProfiles.isNotEmpty()) {
+                        Text("Enrolled Speakers:", style = MaterialTheme.typography.labelSmall, color = SecondMindColors.MutedText)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            uiState.voiceProfiles.forEach { vp ->
+                                val alreadyIncluded = meetingParticipantsDraft.split(",").any {
+                                    it.trim().equals(vp.displayName, ignoreCase = true)
+                                }
+                                FilterChip(
+                                    selected = alreadyIncluded,
+                                    onClick = {
+                                        val current = meetingParticipantsDraft.split(",")
+                                            .map { it.trim() }
+                                            .filter { it.isNotEmpty() }
+                                            .toMutableList()
+                                        if (alreadyIncluded) {
+                                            current.removeAll { it.equals(vp.displayName, ignoreCase = true) }
+                                        } else {
+                                            current.add(vp.displayName)
+                                        }
+                                        meetingParticipantsDraft = current.joinToString(", ")
+                                    },
+                                    label = { Text(vp.displayName, style = MaterialTheme.typography.labelSmall) },
+                                    shape = RoundedCornerShape(50)
+                                )
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = meetingParticipantsDraft,
+                        onValueChange = { meetingParticipantsDraft = it },
+                        label = { Text("Participants (comma-separated, optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { meetingConsentChecked = !meetingConsentChecked },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Checkbox(checked = meetingConsentChecked, onCheckedChange = { meetingConsentChecked = it })
+                        Text(
+                            "Visible recording & participant consent confirmed (raw meeting audio preserved)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SecondMindColors.SecondaryInk
+                        )
+                    }
+                } else if (uiState.selectedCaptureMode != CaptureMode.AMBIENT) {
+                    OutlinedTextField(
+                        value = captureTitleDraft,
+                        onValueChange = { captureTitleDraft = it },
+                        label = {
+                            Text(
+                                if (uiState.selectedCaptureMode == CaptureMode.VOICE_JOURNAL) {
+                                    "Voice Journal note context (optional)"
+                                } else {
+                                    "Quick Capture context (optional)"
+                                }
+                            )
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                val startButtonLabel = when {
+                    uiState.sovereignSettings.privacyKillSwitch -> "Privacy Kill-Switch Active"
+                    uiState.selectedCaptureMode == CaptureMode.MEETING -> "Start Meeting Recording"
+                    uiState.selectedCaptureMode == CaptureMode.VOICE_JOURNAL -> "Record Voice Journal"
+                    uiState.selectedCaptureMode == CaptureMode.QUICK_CAPTURE -> "Start Quick Capture"
+                    else -> "Start Listening & Processing"
+                }
+                val canStartNow = !uiState.sovereignSettings.privacyKillSwitch &&
+                    (uiState.selectedCaptureMode != CaptureMode.MEETING || meetingConsentChecked)
                 SoftPillButton(
-                    text = if (uiState.sovereignSettings.privacyKillSwitch) "Privacy Kill-Switch Active" else "Start Listening & Processing",
+                    text = startButtonLabel,
                     icon = Icons.Default.Mic,
-                    enabled = !uiState.sovereignSettings.privacyKillSwitch,
+                    enabled = canStartNow,
                     containerColor = SecondMindColors.HeroCoral,
                     contentColor = Color.White,
-                    onClick = onStartListening,
+                    onClick = {
+                        val title = captureTitleDraft.trim()
+                        val cat = if (uiState.selectedCaptureMode == CaptureMode.MEETING) meetingCategoryDraft else ""
+                        val parts = if (uiState.selectedCaptureMode == CaptureMode.MEETING) meetingParticipantsDraft.trim() else ""
+                        val consent = if (uiState.selectedCaptureMode == CaptureMode.MEETING) meetingConsentChecked else true
+                        onStartListening(uiState.selectedCaptureMode, title, cat, parts, consent)
+                        if (title.isNotEmpty()) captureTitleDraft = ""
+                    },
                     modifier = Modifier.fillMaxWidth()
                 )
             } else {
@@ -921,6 +1153,220 @@ private fun SovereignLiveTab(
                 pipe.backoffMessage?.let { msg ->
                     Text(msg, style = MaterialTheme.typography.bodySmall, color = SecondMindColors.AmberHighlight)
                 }
+            }
+        }
+
+        uiState.completedMeetingSessionId?.let { completedId ->
+            MindSurfaceCard(
+                containerColor = SecondMindColors.BlueSoftContainer,
+                borderColor = SecondMindColors.CyanAccent.copy(alpha = 0.45f)
+            ) {
+                Text(
+                    "Meeting Recording Saved",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = SecondMindColors.PrimaryInk
+                )
+                Text(
+                    "Audio preserved offline. Inspect transcript, identify speakers, and generate a structured summary.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SecondMindColors.SecondaryInk
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SoftPillButton(
+                        text = "Open Meeting",
+                        icon = Icons.Default.RecordVoiceOver,
+                        compact = true,
+                        containerColor = SecondMindColors.PrimaryInk,
+                        contentColor = Color.White,
+                        onClick = {
+                            onDismissCompletedMeeting()
+                            onOpenMeetingDetail(completedId)
+                        }
+                    )
+                    TextButton(onClick = onDismissCompletedMeeting) { Text("Dismiss") }
+                }
+            }
+        }
+
+        // Meetings & Speaker Intelligence spotlight
+        MindSurfaceCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Meetings & Speaker Intelligence",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SecondMindColors.PrimaryInk
+                    )
+                    Text(
+                        "${uiState.recentMeetings.size} meeting(s) • ${uiState.voiceProfiles.size} enrolled voice(s)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SecondMindColors.MutedText
+                    )
+                }
+                SoftPillButton(
+                    text = "Voice Profiles",
+                    icon = Icons.Default.RecordVoiceOver,
+                    compact = true,
+                    onClick = onOpenVoiceProfiles
+                )
+            }
+            SoftPillButton(
+                text = "People (${uiState.peopleCount}) & Companies (${uiState.companiesCount})",
+                icon = Icons.Default.Groups,
+                compact = true,
+                containerColor = SecondMindColors.BlueSoftContainer,
+                contentColor = SecondMindColors.PrimaryInk,
+                onClick = onOpenExecutiveDirectory,
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (uiState.recentMeetings.isNotEmpty()) {
+                uiState.recentMeetings.take(3).forEachIndexed { idx, meeting ->
+                    if (idx > 0) {
+                        HorizontalDivider(thickness = 0.5.dp, color = SecondMindColors.HairlineBorder)
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onOpenMeetingDetail(meeting.sessionId) }
+                            .padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = meeting.title.ifBlank { "Untitled Meeting" },
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SecondMindColors.PrimaryInk,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = listOf(
+                                    meeting.category.takeIf { it.isNotBlank() },
+                                    formatter.format(Date(meeting.createdAtMs)),
+                                    formatHumanEnum(meeting.diarizationStatus.name)
+                                ).filterNotNull().joinToString(" • "),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SecondMindColors.MutedText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text("Open", style = MaterialTheme.typography.labelMedium, color = SecondMindColors.CyanAccent, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+
+        // Today's Executive Briefing card
+        MindSurfaceCard(
+            containerColor = SecondMindColors.BlueSoftContainer.copy(alpha = 0.7f),
+            borderColor = SecondMindColors.CyanAccent.copy(alpha = 0.25f)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        "Today's Executive Briefing",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = SecondMindColors.PrimaryInk
+                    )
+                    val summaryLine = if (uiState.openCommitmentsCount == 0 && uiState.decisionsCount == 0 && uiState.activeRisksCount == 0) {
+                        "Tap to backfill past clips or view daily priorities"
+                    } else {
+                        "${uiState.overdueCommitmentsCount} overdue • ${uiState.openCommitmentsCount} open commitments • ${uiState.decisionsCount} decisions"
+                    }
+                    Text(
+                        text = summaryLine,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (uiState.overdueCommitmentsCount > 0) SecondMindColors.CoralAlert else SecondMindColors.SecondaryInk
+                    )
+                }
+                SoftPillButton(
+                    text = "Briefing",
+                    compact = true,
+                    containerColor = SecondMindColors.PrimaryInk,
+                    contentColor = Color.White,
+                    onClick = onOpenDailyBriefing
+                )
+            }
+        }
+
+        // Executive Intelligence Modules spotlight
+        MindSurfaceCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Executive Intelligence",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SecondMindColors.PrimaryInk
+                    )
+                    Text(
+                        if (uiState.overdueCommitmentsCount > 0) {
+                            "${uiState.overdueCommitmentsCount} overdue commitment(s) • ${uiState.opportunitiesCount} active deal(s)"
+                        } else {
+                            "Commitments, decisions, investments & business blockers"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (uiState.overdueCommitmentsCount > 0) SecondMindColors.CoralAlert else SecondMindColors.MutedText
+                    )
+                }
+                Text(
+                    "Open Hub",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = SecondMindColors.CyanAccent,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable { onOpenExecutiveHub(0) }
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                MetricTile(
+                    value = "${uiState.openCommitmentsCount}",
+                    label = "Commitments",
+                    accent = if (uiState.overdueCommitmentsCount > 0) SecondMindColors.CoralAlert else SecondMindColors.HeroCoral,
+                    modifier = Modifier.weight(1f),
+                    onClick = { onOpenExecutiveHub(0) }
+                )
+                MetricTile(
+                    value = "${uiState.decisionsCount}",
+                    label = "Decisions",
+                    accent = SecondMindColors.EmeraldPrivacy,
+                    modifier = Modifier.weight(1f),
+                    onClick = { onOpenExecutiveHub(1) }
+                )
+                MetricTile(
+                    value = "${uiState.opportunitiesCount}",
+                    label = "Deals",
+                    accent = SecondMindColors.CyanAccent,
+                    modifier = Modifier.weight(1f),
+                    onClick = { onOpenExecutiveHub(2) }
+                )
+                MetricTile(
+                    value = "${uiState.activeRisksCount}",
+                    label = "Risks",
+                    accent = SecondMindColors.AmberHighlight,
+                    modifier = Modifier.weight(1f),
+                    onClick = { onOpenExecutiveHub(3) }
+                )
             }
         }
 
@@ -1418,6 +1864,13 @@ private fun SovereignAudioTab(
                             trackColor = SecondMindColors.HeroCoralSoft
                         )
                     } else if (tr != null) {
+                        if (!tr.speakerLabel.isNullOrBlank()) {
+                            StatusPill(
+                                label = tr.speakerLabel,
+                                dotColor = SecondMindColors.CyanAccent,
+                                containerColor = SecondMindColors.BlueSoftContainer
+                            )
+                        }
                         SelectionContainer {
                             Text(tr.text, style = MaterialTheme.typography.bodyMedium, color = SecondMindColors.PrimaryInk)
                         }
@@ -1534,6 +1987,9 @@ private fun SovereignSettingsTab(
     onRunNightDeepBriefNow: () -> Unit,
     onOpenModelManager: () -> Unit,
     onOpenBenchmarkLab: () -> Unit,
+    onOpenVoiceProfiles: () -> Unit,
+    onOpenExecutiveDirectory: () -> Unit,
+    onOpenPrivacySecurity: () -> Unit = {},
     onSetVadThreshold: (Float) -> Unit,
     onSetSilenceTimeoutMs: (Int) -> Unit,
     onSetMaxSegmentDurationMs: (Int) -> Unit,
@@ -1588,9 +2044,22 @@ private fun SovereignSettingsTab(
                 Text("100% On-Device Sovereign Vault", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = SecondMindColors.EmeraldPrivacy)
             }
             Text(
-                "Single-device zero-network architecture. Microphone capture, Silero VAD, AES-256-GCM encryption, Hinglish ASR (CPU/QNN), LiteRT-LM Gemma 4, and local vector search all run in-process on this phone.",
+                "Single-device zero-network architecture. Microphone capture, Silero VAD, SQLCipher AES-256 database encryption, Keystore AES-256-GCM audio & voiceprints, Hinglish ASR, and LiteRT-LM Gemma 4 all run in-process on this phone.",
                 style = MaterialTheme.typography.bodySmall,
                 color = SecondMindColors.PrimaryInk
+            )
+            SoftPillButton(
+                text = if (pri.appLockEnabled) {
+                    "Privacy & Security • App Lock ON"
+                } else {
+                    "Privacy, App Lock & Encrypted Backup"
+                },
+                icon = Icons.Default.Lock,
+                compact = true,
+                containerColor = SecondMindColors.PrimaryInk,
+                contentColor = Color.White,
+                onClick = onOpenPrivacySecurity,
+                modifier = Modifier.fillMaxWidth()
             )
         }
 
@@ -1611,6 +2080,48 @@ private fun SovereignSettingsTab(
             SoftPillButton(
                 text = "Change Device Role",
                 onClick = { confirmSwitchRole = true },
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        GallerySectionLabel("Meeting & Speaker Intelligence")
+        MindSurfaceCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Default.RecordVoiceOver, contentDescription = null, tint = SecondMindColors.CyanAccent, modifier = Modifier.size(20.dp))
+                    Text("Voice Profiles & Diarization", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = SecondMindColors.PrimaryInk)
+                }
+                StatusPill(
+                    label = "${uiState.voiceProfiles.size} Enrolled",
+                    dotColor = SecondMindColors.EmeraldPrivacy,
+                    containerColor = SecondMindColors.EmeraldContainer
+                )
+            }
+            Text(
+                "Enroll Principal & key contact voiceprints (Keystore AES-256-GCM encrypted) for offline sherpa-onnx speaker diarization in Meetings.",
+                style = MaterialTheme.typography.bodySmall,
+                color = SecondMindColors.SecondaryInk
+            )
+            SoftPillButton(
+                text = "Manage Voice Profiles & Models",
+                icon = Icons.Default.RecordVoiceOver,
+                compact = true,
+                containerColor = SecondMindColors.PrimaryInk,
+                contentColor = Color.White,
+                onClick = onOpenVoiceProfiles,
+                modifier = Modifier.fillMaxWidth()
+            )
+            SoftPillButton(
+                text = "People (${uiState.peopleCount}) & Companies (${uiState.companiesCount})",
+                icon = Icons.Default.Groups,
+                compact = true,
+                containerColor = SecondMindColors.BlueSoftContainer,
+                contentColor = SecondMindColors.PrimaryInk,
+                onClick = onOpenExecutiveDirectory,
                 modifier = Modifier.fillMaxWidth()
             )
         }

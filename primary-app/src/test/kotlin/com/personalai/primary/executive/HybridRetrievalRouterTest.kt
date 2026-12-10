@@ -1,0 +1,514 @@
+package com.personalai.primary.executive
+
+import com.personalai.primary.data.db.AliasMatchType
+import com.personalai.primary.data.db.AsrProcessingStatus
+import com.personalai.primary.data.db.CaptureMode
+import com.personalai.primary.data.db.CommitmentEntity
+import com.personalai.primary.data.db.CommitmentOwnerRole
+import com.personalai.primary.data.db.CommitmentStatus
+import com.personalai.primary.data.db.CompanyEntity
+import com.personalai.primary.data.db.ConversationEntityLinkEntity
+import com.personalai.primary.data.db.ConversationSessionEntity
+import com.personalai.primary.data.db.DecisionAttributionType
+import com.personalai.primary.data.db.DecisionEntity
+import com.personalai.primary.data.db.DecisionStatus
+import com.personalai.primary.data.db.EntityAliasEntity
+import com.personalai.primary.data.db.EntityKind
+import com.personalai.primary.data.db.EvidenceOwnerType
+import com.personalai.primary.data.db.EvidenceReferenceEntity
+import com.personalai.primary.data.db.FinancialMetricType
+import com.personalai.primary.data.db.FinancialRecordEntity
+import com.personalai.primary.data.db.OpportunityEntity
+import com.personalai.primary.data.db.OpportunityStage
+import com.personalai.primary.data.db.OpportunityType
+import com.personalai.primary.data.db.PersonEntity
+import com.personalai.primary.data.db.RelationshipEntity
+import com.personalai.primary.data.db.RelationshipType
+import com.personalai.primary.data.db.RiskEntity
+import com.personalai.primary.data.db.RiskSeverity
+import com.personalai.primary.data.db.StatementKind
+import com.personalai.primary.data.db.SummaryEntity
+import com.personalai.primary.data.db.SummaryType
+import com.personalai.primary.data.db.TranscriptEntity
+import com.personalai.primary.data.db.VerificationStatus
+import com.personalai.primary.data.db.CertaintyLevel
+import com.personalai.primary.memory.AskConversationTurn
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class HybridRetrievalRouterTest {
+
+    private val baseNowMs = 1_765_550_000_000L
+
+    @Test
+    fun `classifies memory execution investment and strategic query families cleanly`() {
+        val exec = ExecutiveQueryClassifier.classify("What did I promise Rahul?", baseNowMs)
+        assertEquals(ExecutiveQueryIntent.EXECUTION_COMMITMENTS, exec.primaryIntent)
+        assertTrue(exec.principalOnlyCommitments)
+        assertTrue(RetrievalChannel.STRUCTURED_COMMITMENTS in exec.channels)
+        assertTrue(RetrievalChannel.ENTITY_GRAPH in exec.channels)
+        assertTrue(exec.entityNameHints.any { it.contains("Rahul", ignoreCase = true) })
+
+        val fin = ExecutiveQueryClassifier.classify("Which company was looking for ₹20 crore?", baseNowMs)
+        assertEquals(ExecutiveQueryIntent.FINANCIAL_NUMERIC, fin.primaryIntent)
+        assertTrue(RetrievalChannel.STRUCTURED_FINANCIALS in fin.channels)
+        assertEquals(20.0, fin.financialHints.firstOrNull()?.numberValue)
+
+        val inv = ExecutiveQueryClassifier.classify("Which deals require due diligence?", baseNowMs)
+        assertEquals(ExecutiveQueryIntent.INVESTMENT_PIPELINE, inv.primaryIntent)
+        assertTrue(inv.dueDiligenceOnly)
+        assertTrue(RetrievalChannel.STRUCTURED_OPPORTUNITIES in inv.channels)
+
+        val strat = ExecutiveQueryClassifier.classify("What decisions have I postponed?", baseNowMs)
+        assertEquals(ExecutiveQueryIntent.STRATEGIC_DECISIONS, strat.primaryIntent)
+        assertTrue(strat.deferredDecisionsOnly)
+        assertTrue(RetrievalChannel.STRUCTURED_DECISIONS in strat.channels)
+
+        val mtg = ExecutiveQueryClassifier.classify("What happened in my previous meeting?", baseNowMs)
+        assertEquals(ExecutiveQueryIntent.MEETING_RECALL, mtg.primaryIntent)
+        assertTrue(mtg.latestMeetingQuery)
+        assertTrue(RetrievalChannel.MEETING_SUMMARIES in mtg.channels)
+    }
+
+    @Test
+    fun `principal commitment query returns structured commitment with full meeting speaker timestamp provenance`() {
+        val sessionStartMs = baseNowMs - 3_600_000L
+        val promiseOffsetMs = (18 * 60 + 42) * 1_000L // 18:42 into meeting
+        val promiseTsMs = sessionStartMs + promiseOffsetMs
+
+        val session = ConversationSessionEntity(
+            sessionId = "sess_biz",
+            captureMode = CaptureMode.MEETING,
+            title = "Business Discussion",
+            category = "Investment",
+            participantsCsv = "Principal, Rahul Sharma",
+            preserveAudio = true,
+            createdAtMs = sessionStartMs,
+            updatedAtMs = promiseTsMs
+        )
+        val rahul = PersonEntity(
+            personId = "p_rahul",
+            canonicalName = "Rahul Sharma",
+            normalizedName = "rahul sharma",
+            organization = "FinPulse",
+            firstSeenAtMs = sessionStartMs,
+            lastInteractionAtMs = promiseTsMs,
+            createdAtMs = sessionStartMs,
+            updatedAtMs = promiseTsMs
+        )
+        val commitment = CommitmentEntity(
+            commitmentId = "c_1",
+            ownerRole = CommitmentOwnerRole.PRINCIPAL,
+            ownerName = "Principal",
+            recipientName = "Rahul Sharma",
+            actionText = "Introduce Rahul to our seed lead investor",
+            dueAtMs = baseNowMs + 86_400_000L,
+            dueLabel = "Tomorrow",
+            status = CommitmentStatus.PENDING,
+            sessionId = "sess_biz",
+            sourceTranscriptId = "tr_1",
+            confidence = 0.92f,
+            verificationStatus = VerificationStatus.EXTRACTED,
+            createdAtMs = promiseTsMs,
+            updatedAtMs = promiseTsMs
+        )
+        val evidence = EvidenceReferenceEntity(
+            evidenceId = "ev_1",
+            ownerType = EvidenceOwnerType.COMMITMENT,
+            ownerId = "c_1",
+            sessionId = "sess_biz",
+            transcriptId = "tr_1",
+            speakerLabel = "Principal",
+            timestampStartMs = promiseTsMs,
+            timestampEndMs = promiseTsMs + 4_000L,
+            quoteText = "I promised Rahul an introduction to the investor.",
+            confidence = 0.92f,
+            verificationStatus = VerificationStatus.EXTRACTED,
+            createdAtMs = promiseTsMs
+        )
+
+        val corpus = ExecutiveRetrievalCorpus(
+            nowMs = baseNowMs,
+            people = listOf(rahul),
+            commitments = listOf(commitment),
+            sessions = listOf(session),
+            evidenceReferences = listOf(evidence)
+        )
+
+        val classified = ExecutiveQueryClassifier.classify("What did I promise Rahul?", baseNowMs)
+        val res = ExecutiveHybridRetrievalLogic.retrieveAndFuse(classified, corpus)
+
+        assertTrue(res.sources.isNotEmpty())
+        val top = res.sources.first()
+        assertEquals("Commitment", top.recordType)
+        assertEquals("Business Discussion", top.sourceLabel)
+        assertEquals("Principal", top.speakerLabel)
+        assertEquals("18:42", top.relativeTimestampLabel)
+        assertTrue(top.text.contains("Introduce Rahul", ignoreCase = true))
+    }
+
+    @Test
+    fun `financial numeric query matches exact crore figure and preserves tentative investment qualifier`() {
+        val session = ConversationSessionEntity(
+            sessionId = "sess_deal",
+            captureMode = CaptureMode.MEETING,
+            title = "NovaTech Pitch",
+            createdAtMs = baseNowMs - 7_200_000L,
+            updatedAtMs = baseNowMs - 3_600_000L
+        )
+        val fundingAsk = FinancialRecordEntity(
+            financialId = "fin_ask",
+            metricType = FinancialMetricType.FUNDING_ASK,
+            amountValue = 20.0,
+            currency = "INR",
+            rawAmountText = "₹20 crore",
+            relatedEntityName = "NovaTech",
+            statementKind = StatementKind.CLAIMED,
+            originalStatement = "NovaTech is looking for ₹20 crore Series A.",
+            sessionId = "sess_deal",
+            sourceTranscriptId = "tr_deal",
+            confidence = 0.90f,
+            verificationStatus = VerificationStatus.EXTRACTED,
+            createdAtMs = baseNowMs - 5_000_000L,
+            updatedAtMs = baseNowMs - 5_000_000L
+        )
+        val tentativeInvest = FinancialRecordEntity(
+            financialId = "fin_tentative",
+            metricType = FinancialMetricType.INVESTMENT_AMOUNT,
+            amountValue = 5.0,
+            currency = "INR",
+            rawAmountText = "₹5 crore",
+            relatedEntityName = "NovaTech",
+            statementKind = StatementKind.TENTATIVE,
+            originalStatement = "I might invest ₹5 crore if unit economics hold.",
+            sessionId = "sess_deal",
+            sourceTranscriptId = "tr_deal",
+            confidence = 0.78f,
+            verificationStatus = VerificationStatus.UNVERIFIED,
+            createdAtMs = baseNowMs - 4_000_000L,
+            updatedAtMs = baseNowMs - 4_000_000L
+        )
+
+        val corpus = ExecutiveRetrievalCorpus(
+            nowMs = baseNowMs,
+            financials = listOf(fundingAsk, tentativeInvest),
+            sessions = listOf(session)
+        )
+
+        val q1 = ExecutiveQueryClassifier.classify("Which company was looking for ₹20 crore?", baseNowMs)
+        val r1 = ExecutiveHybridRetrievalLogic.retrieveAndFuse(q1, corpus)
+        assertEquals(1, r1.sources.size)
+        assertTrue(r1.sources[0].text.contains("NovaTech"))
+        assertTrue(r1.sources[0].text.contains("20 crore"))
+        assertTrue(r1.sources[0].verificationLabel?.contains("Claimed") == true)
+
+        val q2 = ExecutiveQueryClassifier.classify("Did I talk about investing ₹5 crore?", baseNowMs)
+        val r2 = ExecutiveHybridRetrievalLogic.retrieveAndFuse(q2, corpus)
+        assertEquals(1, r2.sources.size)
+        assertTrue(r2.sources[0].verificationLabel?.contains("Tentative") == true)
+        assertEquals(CertaintyLevel.UNCERTAIN, r2.sources[0].certaintyLevel)
+    }
+
+    @Test
+    fun `overdue commitments due diligence deals deferred decisions and recurring risks route accurately`() {
+        val overdueCommitment = CommitmentEntity(
+            commitmentId = "c_old",
+            ownerRole = CommitmentOwnerRole.PRINCIPAL,
+            ownerName = "Principal",
+            recipientName = "CFO",
+            actionText = "Approve Q4 audit sign-off",
+            dueAtMs = baseNowMs - 172_800_000L,
+            status = CommitmentStatus.PENDING,
+            sessionId = "s1",
+            sourceTranscriptId = "t1",
+            confidence = 0.85f,
+            createdAtMs = baseNowMs - 300_000_000L,
+            updatedAtMs = baseNowMs - 300_000_000L
+        )
+        val ddDeal = OpportunityEntity(
+            opportunityId = "opp_dd",
+            title = "Kaveri Robotics Seed",
+            description = "Autonomous warehouse robotics round",
+            opportunityType = OpportunityType.INVESTMENT,
+            relatedEntityName = "Kaveri Robotics",
+            potentialValueText = "₹8 crore pre-money",
+            nextStep = "Complete financial due diligence",
+            stage = OpportunityStage.DUE_DILIGENCE,
+            sessionId = "s2",
+            sourceTranscriptId = "t2",
+            confidence = 0.88f,
+            createdAtMs = baseNowMs - 200_000_000L,
+            updatedAtMs = baseNowMs - 200_000_000L
+        )
+        val deferredDec = DecisionEntity(
+            decisionId = "d_def",
+            title = "Singapore entity incorporation",
+            description = "Defer Singapore holding decision until tax counsel review",
+            attributionType = DecisionAttributionType.DECISION,
+            status = DecisionStatus.DEFERRED,
+            sessionId = "s1",
+            sourceTranscriptId = "t1",
+            decidedAtMs = baseNowMs - 100_000_000L,
+            confidence = 0.85f,
+            createdAtMs = baseNowMs - 100_000_000L,
+            updatedAtMs = baseNowMs - 100_000_000L
+        )
+        val r1 = RiskEntity(
+            riskId = "r1",
+            description = "Supply chain delay in Chennai plant",
+            severity = RiskSeverity.HIGH,
+            sessionId = "s1",
+            sourceTranscriptId = "t1",
+            confidence = 0.85f,
+            createdAtMs = baseNowMs - 250_000_000L,
+            updatedAtMs = baseNowMs - 250_000_000L
+        )
+        val r2 = RiskEntity(
+            riskId = "r2",
+            description = "Supply chain delay worsening in Chennai",
+            severity = RiskSeverity.CRITICAL,
+            sessionId = "s2",
+            sourceTranscriptId = "t2",
+            confidence = 0.90f,
+            createdAtMs = baseNowMs - 50_000_000L,
+            updatedAtMs = baseNowMs - 50_000_000L
+        )
+
+        val corpus = ExecutiveRetrievalCorpus(
+            nowMs = baseNowMs,
+            commitments = listOf(overdueCommitment),
+            opportunities = listOf(ddDeal),
+            decisions = listOf(deferredDec),
+            risks = listOf(r1, r2)
+        )
+
+        val overdueRes = ExecutiveHybridRetrievalLogic.retrieveAndFuse(
+            ExecutiveQueryClassifier.classify("Which commitments are overdue?", baseNowMs),
+            corpus
+        )
+        assertEquals(1, overdueRes.sources.size)
+        assertTrue(overdueRes.sources[0].verificationLabel?.contains("Overdue") == true)
+
+        // "What am I supposed to do today?" must surface overdue + today commitments while ignoring completed items
+        val dueTodayCommitment = CommitmentEntity(
+            commitmentId = "c_today",
+            ownerRole = CommitmentOwnerRole.PRINCIPAL,
+            ownerName = "Principal",
+            recipientName = "Board",
+            actionText = "Send board update memo",
+            dueAtMs = baseNowMs + 3_600_000L,
+            status = CommitmentStatus.PENDING,
+            sessionId = "s1",
+            sourceTranscriptId = "t1",
+            confidence = 0.9f,
+            createdAtMs = baseNowMs - 10_000_000L,
+            updatedAtMs = baseNowMs - 10_000_000L
+        )
+        val completedCommitment = overdueCommitment.copy(
+            commitmentId = "c_done",
+            actionText = "Archived done action",
+            status = CommitmentStatus.COMPLETED
+        )
+        val todayCorpus = corpus.copy(commitments = listOf(overdueCommitment, dueTodayCommitment, completedCommitment))
+        val todayRes = ExecutiveHybridRetrievalLogic.retrieveAndFuse(
+            ExecutiveQueryClassifier.classify("What am I supposed to do today?", baseNowMs),
+            todayCorpus
+        )
+        assertTrue(todayRes.sources.any { it.text.contains("Send board update memo") })
+        assertTrue(todayRes.sources.any { it.text.contains("Approve Q4 audit sign-off") })
+        assertFalse(todayRes.sources.any { it.text.contains("Archived done action") })
+
+        val ddRes = ExecutiveHybridRetrievalLogic.retrieveAndFuse(
+            ExecutiveQueryClassifier.classify("Which deals require due diligence?", baseNowMs),
+            corpus
+        )
+        assertEquals(1, ddRes.sources.size)
+        assertTrue(ddRes.sources[0].text.contains("Kaveri Robotics"))
+
+        val deferredRes = ExecutiveHybridRetrievalLogic.retrieveAndFuse(
+            ExecutiveQueryClassifier.classify("What decisions have I postponed?", baseNowMs),
+            corpus
+        )
+        assertEquals(1, deferredRes.sources.size)
+        assertTrue(deferredRes.sources[0].text.contains("Singapore entity incorporation"))
+
+        val recurringRes = ExecutiveHybridRetrievalLogic.retrieveAndFuse(
+            ExecutiveQueryClassifier.classify("What problems keep recurring?", baseNowMs),
+            corpus
+        )
+        assertTrue(recurringRes.sources.any { it.text.contains("Supply chain delay") })
+    }
+
+    @Test
+    fun `alias graph resolution and multi-turn follow-up resolution surface linked records`() {
+        val company = CompanyEntity(
+            companyId = "comp_1",
+            canonicalName = "Apex Technologies Pvt. Ltd.",
+            normalizedName = "apex",
+            industry = "Fintech",
+            valuationSummary = "₹120 crore",
+            firstSeenAtMs = baseNowMs - 10_000_000L,
+            lastMentionedAtMs = baseNowMs - 1_000_000L,
+            createdAtMs = baseNowMs - 10_000_000L,
+            updatedAtMs = baseNowMs - 1_000_000L
+        )
+        val alias = EntityAliasEntity(
+            aliasId = "al_1",
+            entityType = EntityKind.COMPANY,
+            entityId = "comp_1",
+            aliasText = "ApolloPay",
+            normalizedAlias = "apollopay",
+            matchType = AliasMatchType.NICKNAME,
+            createdAtMs = baseNowMs - 9_000_000L
+        )
+        val founder = PersonEntity(
+            personId = "p_vikram",
+            canonicalName = "Vikram Nair",
+            normalizedName = "vikram nair",
+            primaryCompanyId = "comp_1",
+            organization = "Apex Technologies Pvt. Ltd.",
+            designation = "Founder",
+            firstSeenAtMs = baseNowMs - 10_000_000L,
+            lastInteractionAtMs = baseNowMs - 1_000_000L,
+            createdAtMs = baseNowMs - 10_000_000L,
+            updatedAtMs = baseNowMs - 1_000_000L
+        )
+        val rel = RelationshipEntity(
+            relationshipId = "rel_1",
+            fromEntityType = EntityKind.PERSON,
+            fromEntityId = "p_vikram",
+            fromEntityName = "Vikram Nair",
+            toEntityType = EntityKind.COMPANY,
+            toEntityId = "comp_1",
+            toEntityName = "Apex Technologies Pvt. Ltd.",
+            relationshipType = RelationshipType.FOUNDER_OF,
+            createdAtMs = baseNowMs - 10_000_000L,
+            updatedAtMs = baseNowMs - 1_000_000L
+        )
+        val valFin = FinancialRecordEntity(
+            financialId = "fin_val",
+            metricType = FinancialMetricType.VALUATION,
+            amountValue = 120.0,
+            currency = "INR",
+            rawAmountText = "₹120 crore",
+            relatedEntityName = "Apex Technologies",
+            statementKind = StatementKind.CLAIMED,
+            originalStatement = "Vikram quoted ₹120 crore valuation for ApolloPay.",
+            sessionId = "s_val",
+            sourceTranscriptId = "tr_val",
+            confidence = 0.86f,
+            createdAtMs = baseNowMs - 1_000_000L,
+            updatedAtMs = baseNowMs - 1_000_000L
+        )
+        val link = ConversationEntityLinkEntity(
+            linkId = "lnk_1",
+            sessionId = "s_val",
+            transcriptId = "tr_val",
+            entityType = EntityKind.COMPANY,
+            entityId = "comp_1",
+            mentionTimestampMs = baseNowMs - 1_000_000L,
+            snippet = valFin.originalStatement
+        )
+
+        val corpus = ExecutiveRetrievalCorpus(
+            nowMs = baseNowMs,
+            people = listOf(founder),
+            companies = listOf(company),
+            aliases = listOf(alias),
+            relationships = listOf(rel),
+            entityLinks = listOf(link),
+            financials = listOf(valFin)
+        )
+
+        // Alias lookup: user asks using nickname "ApolloPay" -> resolves Apex + linked ₹120 crore record
+        val aliasClassified = ExecutiveQueryClassifier.classify("Tell me about ApolloPay", baseNowMs)
+        val aliasRes = ExecutiveHybridRetrievalLogic.retrieveAndFuse(aliasClassified, corpus)
+        assertTrue(aliasRes.resolvedEntityNames.contains("Apex Technologies Pvt. Ltd."))
+        assertTrue(aliasRes.sources.any { it.text.contains("Apex Technologies Pvt. Ltd.") })
+
+        // Follow-up pronoun resolution: "What valuation did he mention?" after discussing Vikram Nair
+        val followUp = ExecutiveQueryClassifier.classify(
+            question = "What valuation did he mention?",
+            nowMs = baseNowMs,
+            priorTurns = listOf(
+                AskConversationTurn(
+                    question = "Who is Vikram Nair?",
+                    answer = "Vikram Nair is Founder at Apex Technologies Pvt. Ltd."
+                )
+            )
+        )
+        val followRes = ExecutiveHybridRetrievalLogic.retrieveAndFuse(followUp, corpus)
+        assertTrue(followRes.sources.any { it.text.contains("120 crore") })
+    }
+
+    @Test
+    fun `meeting recall retrieves latest meeting summary and non-existent entity or figure triggers empty strict refusal`() {
+        val oldSession = ConversationSessionEntity(
+            sessionId = "m_old",
+            captureMode = CaptureMode.MEETING,
+            title = "Q1 Kickoff",
+            createdAtMs = baseNowMs - 86_400_000L,
+            updatedAtMs = baseNowMs - 86_000_000L
+        )
+        val latestSession = ConversationSessionEntity(
+            sessionId = "m_new",
+            captureMode = CaptureMode.MEETING,
+            title = "Board Strategy Review",
+            createdAtMs = baseNowMs - 7_200_000L,
+            updatedAtMs = baseNowMs - 3_600_000L
+        )
+        val latestSummary = SummaryEntity(
+            summaryId = "sum_new",
+            summaryType = SummaryType.MEETING,
+            title = "Meeting Summary (Board Strategy Review)",
+            periodStartMs = latestSession.createdAtMs,
+            periodEndMs = latestSession.updatedAtMs,
+            sessionId = "m_new",
+            markdownBody = "Approved hiring plan and EMEA market entry.",
+            keyDecisionsJson = "[]",
+            pendingTasksJson = "[]",
+            followUpsJson = "[]",
+            sourceTranscriptIdsJson = "[]",
+            createdAtMs = latestSession.updatedAtMs
+        )
+        val latestTranscript = TranscriptEntity(
+            transcriptId = "tr_new",
+            segmentId = "seg_new",
+            sessionId = "m_new",
+            text = "We agreed to expand into EMEA next quarter.",
+            language = "en",
+            startTimeMs = latestSession.createdAtMs + 125_000L,
+            endTimeMs = latestSession.createdAtMs + 135_000L,
+            confidence = 0.9f,
+            asrProvider = "whisper",
+            speakerLabel = "COO",
+            createdAtMs = latestSession.createdAtMs + 125_000L
+        )
+
+        val corpus = ExecutiveRetrievalCorpus(
+            nowMs = baseNowMs,
+            sessions = listOf(oldSession, latestSession),
+            summaries = listOf(latestSummary),
+            transcripts = listOf(latestTranscript)
+        )
+
+        val mtgQuery = ExecutiveQueryClassifier.classify("What happened in my previous meeting?", baseNowMs)
+        val mtgRes = ExecutiveHybridRetrievalLogic.retrieveAndFuse(mtgQuery, corpus)
+        assertTrue(mtgRes.sources.isNotEmpty())
+        assertTrue(mtgRes.sources.any { it.sourceLabel == "Board Strategy Review" })
+        assertTrue(mtgRes.sources.any { it.speakerLabel == "COO" && it.relativeTimestampLabel == "02:05" })
+
+        // Unknown person must return empty list rather than falling back to unrelated Board meeting
+        val unknownPerson = ExecutiveQueryClassifier.classify("What did I discuss with Zorgon?", baseNowMs)
+        val emptyRes = ExecutiveHybridRetrievalLogic.retrieveAndFuse(unknownPerson, corpus)
+        assertTrue(emptyRes.sources.isEmpty())
+        assertFalse(unknownPerson.isBroadStructuredListing)
+
+        // Unknown numeric financial constraint must also refuse strictly
+        val unknownNum = ExecutiveQueryClassifier.classify("Which company raised ₹999 crore?", baseNowMs)
+        val emptyNumRes = ExecutiveHybridRetrievalLogic.retrieveAndFuse(unknownNum, corpus)
+        assertTrue(emptyNumRes.sources.isEmpty())
+    }
+}

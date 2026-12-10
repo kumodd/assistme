@@ -69,6 +69,7 @@ class SovereignBleCredentialsStore @Inject constructor(
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_ALIAS = "personal_ai_sovereign_ble_kek_v1"
         private const val FILE_NAME = "sovereign_ble_creds_v1.enc"
+        const val PAIRING_WINDOW_TTL_MS = 180_000L
     }
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -76,6 +77,7 @@ class SovereignBleCredentialsStore @Inject constructor(
     private val credsFile: File get() = File(context.filesDir, FILE_NAME)
     private var cached: SovereignBleKeyBundle? = null
     private var pairingWindowOpen: Boolean = false
+    private var pairingWindowExpiresAtMs: Long = 0L
     private var pendingPairing: PendingSovereignPairing? = null
 
     private val _uiState = MutableStateFlow(SovereignBlePairingUiState())
@@ -101,11 +103,25 @@ class SovereignBleCredentialsStore @Inject constructor(
         created
     }
 
-    fun isPairingWindowOpen(): Boolean = synchronized(lock) { pairingWindowOpen }
+    fun isPairingWindowOpen(): Boolean {
+        val expired = synchronized(lock) {
+            if (pairingWindowOpen && pairingWindowExpiresAtMs > 0L && System.currentTimeMillis() > pairingWindowExpiresAtMs) {
+                pairingWindowOpen = false
+                pairingWindowExpiresAtMs = 0L
+                pendingPairing = null
+                true
+            } else {
+                false
+            }
+        }
+        if (expired) refreshUiState()
+        return synchronized(lock) { pairingWindowOpen }
+    }
 
     fun setPairingWindowOpen(open: Boolean) {
         synchronized(lock) {
             pairingWindowOpen = open
+            pairingWindowExpiresAtMs = if (open) System.currentTimeMillis() + PAIRING_WINDOW_TTL_MS else 0L
             if (!open) pendingPairing = null
         }
         refreshUiState()

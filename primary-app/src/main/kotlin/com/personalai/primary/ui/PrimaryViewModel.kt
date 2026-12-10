@@ -32,12 +32,15 @@ import com.personalai.primary.data.db.AskAiAuditEntity
 import com.personalai.primary.data.db.CommandAuditDao
 import com.personalai.primary.data.db.CommandAuditEntity
 import com.personalai.primary.data.db.EntityNodeEntity
+import com.personalai.primary.data.db.ExecutiveGraphDao
+import com.personalai.primary.data.db.ExecutiveIntelligenceDao
 import com.personalai.primary.data.db.MemoryCategory
 import com.personalai.primary.data.db.MemoryDao
 import com.personalai.primary.data.db.MemoryItemEntity
 import com.personalai.primary.data.db.PairedRecorderDao
 import com.personalai.primary.data.db.PairedRecorderEntity
 import com.personalai.primary.data.db.SegmentWithTranscript
+import com.personalai.primary.data.db.SpeakerMeetingDao
 import com.personalai.primary.data.db.SummaryEntity
 import com.personalai.primary.data.db.SummaryType
 import com.personalai.primary.data.db.SyncedContentDao
@@ -172,7 +175,10 @@ class PrimaryViewModel @Inject constructor(
     auditDao: CommandAuditDao,
     private val syncedContentDao: SyncedContentDao,
     private val transcriptDao: TranscriptDao,
-    private val memoryDao: MemoryDao
+    private val memoryDao: MemoryDao,
+    private val executiveDao: ExecutiveIntelligenceDao,
+    private val speakerMeetingDao: SpeakerMeetingDao,
+    private val executiveGraphDao: ExecutiveGraphDao
 ) : ViewModel() {
 
     // Scoped high-frequency playback progress flow so only the playing card recomposes (~6 Hz).
@@ -960,6 +966,9 @@ class PrimaryViewModel @Inject constructor(
             audioPlayback.stop()
             audioStorage.wipeAllSyncedAudio()
             memoryCoordinator.clearSearchCache()
+            executiveGraphDao.deleteAllGraphData()
+            speakerMeetingDao.deleteAllSpeakerAndMeetingData()
+            executiveDao.deleteAllExecutiveData()
             memoryDao.deleteAllAskAiHistory()
             memoryDao.deleteAllEmbeddings()
             memoryDao.deleteAllSummaries()

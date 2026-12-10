@@ -38,6 +38,7 @@ public struct SecondMindHubTab: View {
     @State private var taskSearchQuery: String = ""
     @State private var showCreateTaskSheet = false
     @State private var editingTask: RemoteTaskDto?
+    @State private var executiveSheetSegment: ExecutiveCompanionSegment? = nil
 
     public init(
         controller: RemoteSovereignController,
@@ -94,6 +95,23 @@ public struct SecondMindHubTab: View {
                         }
                     }
                     .pickerStyle(.segmented)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            SoftPillButton("Briefing", systemImage: "doc.plaintext", fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft, border: nil) {
+                                executiveSheetSegment = .briefing
+                            }
+                            SoftPillButton("Commitments (\(controller.snapshot.commitments.filter { $0.statusName != "COMPLETED" }.count))", systemImage: "checklist") {
+                                executiveSheetSegment = .commitments
+                            }
+                            SoftPillButton("Deals (\(controller.snapshot.opportunities.count))", systemImage: "chart.line.uptrend.xyaxis") {
+                                executiveSheetSegment = .deals
+                            }
+                            SoftPillButton("People (\(controller.snapshot.people.filter { !$0.isPrincipal }.count))", systemImage: "person.2") {
+                                executiveSheetSegment = .people
+                            }
+                        }
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 10)
@@ -122,6 +140,21 @@ public struct SecondMindHubTab: View {
                 EditMemorySheet(memory: mem) { title, content, cat in
                     controller.editMemory(memoryId: mem.memoryId, title: title, content: content, category: cat)
                 }
+            }
+            .sheet(isPresented: Binding(
+                get: { executiveSheetSegment != nil },
+                set: { if !$0 { executiveSheetSegment = nil } }
+            )) {
+                ExecutiveCompanionSheet(
+                    controller: controller,
+                    initialSegment: executiveSheetSegment ?? .briefing,
+                    onAskAboutContext: { prompt in
+                        onAskAboutContext(prompt)
+                    },
+                    onOpenTranscript: { tid in
+                        onOpenTranscript(tid)
+                    }
+                )
             }
             .alert("Delete Memory Permanently?", isPresented: Binding(
                 get: { deletingMemory != nil },

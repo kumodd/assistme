@@ -467,6 +467,7 @@ class ModelDownloadManager @Inject constructor(
                     settingsRepo.setPreferredLlmModelId(spec.id)
                 }
             }
+            ModelCategory.SPEAKER -> Unit
         }
     }
 

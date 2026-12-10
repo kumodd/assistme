@@ -1,7 +1,9 @@
 package com.personalai.primary.ai.contracts
 
 import com.personalai.primary.asr.AsrLanguageMode
+import com.personalai.primary.data.db.CaptureMode
 import com.personalai.primary.data.db.SummaryType
+import com.personalai.primary.executive.ExecutiveExtractionBundle
 import com.personalai.primary.memory.AskConversationTurn
 import com.personalai.primary.memory.ExtractedMemoryDraft
 import com.personalai.primary.memory.GeneratedSummaryDraft
@@ -71,6 +73,14 @@ interface LlmEngine {
         language: String,
         timestampMs: Long
     ): Result<List<ExtractedMemoryDraft>>
+
+    suspend fun extractExecutiveIntelligence(
+        transcriptText: String,
+        language: String,
+        captureMode: CaptureMode,
+        speakerLabel: String?,
+        timestampMs: Long
+    ): Result<ExecutiveExtractionBundle>
 
     suspend fun extractStructuredBenchmark(
         transcriptText: String

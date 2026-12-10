@@ -9,7 +9,33 @@ public enum SovereignCaptureAction: String, Codable, Sendable {
 
 public struct SovereignCaptureControlPayload: Codable, Sendable, Equatable {
     public let action: SovereignCaptureAction
-    public init(action: SovereignCaptureAction) { self.action = action }
+    public let captureModeName: String?
+    public let meetingTitle: String?
+    public let meetingCategory: String?
+    public let participantsCsv: String?
+
+    public init(
+        action: SovereignCaptureAction,
+        captureModeName: String? = nil,
+        meetingTitle: String? = nil,
+        meetingCategory: String? = nil,
+        participantsCsv: String? = nil
+    ) {
+        self.action = action
+        self.captureModeName = captureModeName
+        self.meetingTitle = meetingTitle
+        self.meetingCategory = meetingCategory
+        self.participantsCsv = participantsCsv
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.action = try c.decode(SovereignCaptureAction.self, forKey: .action)
+        self.captureModeName = try c.decodeIfPresent(String.self, forKey: .captureModeName)
+        self.meetingTitle = try c.decodeIfPresent(String.self, forKey: .meetingTitle)
+        self.meetingCategory = try c.decodeIfPresent(String.self, forKey: .meetingCategory)
+        self.participantsCsv = try c.decodeIfPresent(String.self, forKey: .participantsCsv)
+    }
 }
 
 public enum SovereignPipelineAction: String, Codable, Sendable {
@@ -76,6 +102,148 @@ public struct SovereignLiveStatusPayload: Codable, Sendable, Equatable {
     public let activeAudioBytes: Int64
     public let vaultRevision: Int64
     public let timestampMs: Int64
+    public let activeCaptureModeName: String?
+    public let activeCaptureTitle: String?
+
+    public init(
+        captureStateName: String,
+        sessionId: String? = nil,
+        sessionClipsCount: Int = 0,
+        inputDeviceName: String = "Built-in Mic",
+        vadBackendLabel: String = "Silero ONNX",
+        interruptionReason: String? = nil,
+        captureError: String? = nil,
+        isTranscribing: Bool = false,
+        isExtracting: Bool = false,
+        activeSegmentSequence: Int64? = nil,
+        queuedCount: Int = 0,
+        lastProviderUsed: String? = nil,
+        pipelineBackoffMessage: String? = nil,
+        pipelineError: String? = nil,
+        localAiStatusLabel: String = "Initializing Local AI",
+        localAiReady: Bool = false,
+        activeLlmModelName: String? = nil,
+        asrBackendId: String = "maya_transcribe",
+        asrScriptName: String = "CANONICAL",
+        asrLanguageName: String = "HINGLISH",
+        llmProviderName: String = "LOCAL_LITERT_LM",
+        autoTranscribe: Bool = true,
+        autoExtractMemory: Bool = true,
+        audioRetentionPolicyName: String = "DAYS_3",
+        vadThreshold: Float = 0.50,
+        silenceTimeoutMs: Int = 1_600,
+        maxSegmentDurationMs: Int = 45_000,
+        audioSourceName: String = "VOICE_RECOGNITION",
+        useStreamingAsr: Bool = true,
+        privacyKillSwitch: Bool = false,
+        batteryPct: Int = -1,
+        isCharging: Bool = false,
+        thermalStatus: Int = 0,
+        freeStorageBytes: Int64 = 0,
+        totalStorageBytes: Int64 = 0,
+        totalClipsCount: Int = 0,
+        pendingAsrCount: Int = 0,
+        failedAsrCount: Int = 0,
+        activeAudioChunkCount: Int = 0,
+        activeAudioBytes: Int64 = 0,
+        vaultRevision: Int64 = 0,
+        timestampMs: Int64 = 0,
+        activeCaptureModeName: String? = nil,
+        activeCaptureTitle: String? = nil
+    ) {
+        self.captureStateName = captureStateName
+        self.sessionId = sessionId
+        self.sessionClipsCount = sessionClipsCount
+        self.inputDeviceName = inputDeviceName
+        self.vadBackendLabel = vadBackendLabel
+        self.interruptionReason = interruptionReason
+        self.captureError = captureError
+        self.isTranscribing = isTranscribing
+        self.isExtracting = isExtracting
+        self.activeSegmentSequence = activeSegmentSequence
+        self.queuedCount = queuedCount
+        self.lastProviderUsed = lastProviderUsed
+        self.pipelineBackoffMessage = pipelineBackoffMessage
+        self.pipelineError = pipelineError
+        self.localAiStatusLabel = localAiStatusLabel
+        self.localAiReady = localAiReady
+        self.activeLlmModelName = activeLlmModelName
+        self.asrBackendId = asrBackendId
+        self.asrScriptName = asrScriptName
+        self.asrLanguageName = asrLanguageName
+        self.llmProviderName = llmProviderName
+        self.autoTranscribe = autoTranscribe
+        self.autoExtractMemory = autoExtractMemory
+        self.audioRetentionPolicyName = audioRetentionPolicyName
+        self.vadThreshold = vadThreshold
+        self.silenceTimeoutMs = silenceTimeoutMs
+        self.maxSegmentDurationMs = maxSegmentDurationMs
+        self.audioSourceName = audioSourceName
+        self.useStreamingAsr = useStreamingAsr
+        self.privacyKillSwitch = privacyKillSwitch
+        self.batteryPct = batteryPct
+        self.isCharging = isCharging
+        self.thermalStatus = thermalStatus
+        self.freeStorageBytes = freeStorageBytes
+        self.totalStorageBytes = totalStorageBytes
+        self.totalClipsCount = totalClipsCount
+        self.pendingAsrCount = pendingAsrCount
+        self.failedAsrCount = failedAsrCount
+        self.activeAudioChunkCount = activeAudioChunkCount
+        self.activeAudioBytes = activeAudioBytes
+        self.vaultRevision = vaultRevision
+        self.timestampMs = timestampMs
+        self.activeCaptureModeName = activeCaptureModeName
+        self.activeCaptureTitle = activeCaptureTitle
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.captureStateName = try c.decode(String.self, forKey: .captureStateName)
+        self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
+        self.sessionClipsCount = try c.decodeIfPresent(Int.self, forKey: .sessionClipsCount) ?? 0
+        self.inputDeviceName = try c.decodeIfPresent(String.self, forKey: .inputDeviceName) ?? "Built-in Mic"
+        self.vadBackendLabel = try c.decodeIfPresent(String.self, forKey: .vadBackendLabel) ?? "Silero ONNX"
+        self.interruptionReason = try c.decodeIfPresent(String.self, forKey: .interruptionReason)
+        self.captureError = try c.decodeIfPresent(String.self, forKey: .captureError)
+        self.isTranscribing = try c.decodeIfPresent(Bool.self, forKey: .isTranscribing) ?? false
+        self.isExtracting = try c.decodeIfPresent(Bool.self, forKey: .isExtracting) ?? false
+        self.activeSegmentSequence = try c.decodeIfPresent(Int64.self, forKey: .activeSegmentSequence)
+        self.queuedCount = try c.decodeIfPresent(Int.self, forKey: .queuedCount) ?? 0
+        self.lastProviderUsed = try c.decodeIfPresent(String.self, forKey: .lastProviderUsed)
+        self.pipelineBackoffMessage = try c.decodeIfPresent(String.self, forKey: .pipelineBackoffMessage)
+        self.pipelineError = try c.decodeIfPresent(String.self, forKey: .pipelineError)
+        self.localAiStatusLabel = try c.decodeIfPresent(String.self, forKey: .localAiStatusLabel) ?? "Initializing Local AI"
+        self.localAiReady = try c.decodeIfPresent(Bool.self, forKey: .localAiReady) ?? false
+        self.activeLlmModelName = try c.decodeIfPresent(String.self, forKey: .activeLlmModelName)
+        self.asrBackendId = try c.decodeIfPresent(String.self, forKey: .asrBackendId) ?? "maya_transcribe"
+        self.asrScriptName = try c.decodeIfPresent(String.self, forKey: .asrScriptName) ?? "CANONICAL"
+        self.asrLanguageName = try c.decodeIfPresent(String.self, forKey: .asrLanguageName) ?? "HINGLISH"
+        self.llmProviderName = try c.decodeIfPresent(String.self, forKey: .llmProviderName) ?? "LOCAL_LITERT_LM"
+        self.autoTranscribe = try c.decodeIfPresent(Bool.self, forKey: .autoTranscribe) ?? true
+        self.autoExtractMemory = try c.decodeIfPresent(Bool.self, forKey: .autoExtractMemory) ?? true
+        self.audioRetentionPolicyName = try c.decodeIfPresent(String.self, forKey: .audioRetentionPolicyName) ?? "DAYS_3"
+        self.vadThreshold = try c.decodeIfPresent(Float.self, forKey: .vadThreshold) ?? 0.50
+        self.silenceTimeoutMs = try c.decodeIfPresent(Int.self, forKey: .silenceTimeoutMs) ?? 1600
+        self.maxSegmentDurationMs = try c.decodeIfPresent(Int.self, forKey: .maxSegmentDurationMs) ?? 45000
+        self.audioSourceName = try c.decodeIfPresent(String.self, forKey: .audioSourceName) ?? "VOICE_RECOGNITION"
+        self.useStreamingAsr = try c.decodeIfPresent(Bool.self, forKey: .useStreamingAsr) ?? true
+        self.privacyKillSwitch = try c.decodeIfPresent(Bool.self, forKey: .privacyKillSwitch) ?? false
+        self.batteryPct = try c.decodeIfPresent(Int.self, forKey: .batteryPct) ?? -1
+        self.isCharging = try c.decodeIfPresent(Bool.self, forKey: .isCharging) ?? false
+        self.thermalStatus = try c.decodeIfPresent(Int.self, forKey: .thermalStatus) ?? 0
+        self.freeStorageBytes = try c.decodeIfPresent(Int64.self, forKey: .freeStorageBytes) ?? 0
+        self.totalStorageBytes = try c.decodeIfPresent(Int64.self, forKey: .totalStorageBytes) ?? 0
+        self.totalClipsCount = try c.decodeIfPresent(Int.self, forKey: .totalClipsCount) ?? 0
+        self.pendingAsrCount = try c.decodeIfPresent(Int.self, forKey: .pendingAsrCount) ?? 0
+        self.failedAsrCount = try c.decodeIfPresent(Int.self, forKey: .failedAsrCount) ?? 0
+        self.activeAudioChunkCount = try c.decodeIfPresent(Int.self, forKey: .activeAudioChunkCount) ?? 0
+        self.activeAudioBytes = try c.decodeIfPresent(Int64.self, forKey: .activeAudioBytes) ?? 0
+        self.vaultRevision = try c.decodeIfPresent(Int64.self, forKey: .vaultRevision) ?? 0
+        self.timestampMs = try c.decodeIfPresent(Int64.self, forKey: .timestampMs) ?? 0
+        self.activeCaptureModeName = try c.decodeIfPresent(String.self, forKey: .activeCaptureModeName)
+        self.activeCaptureTitle = try c.decodeIfPresent(String.self, forKey: .activeCaptureTitle)
+    }
 
     public var isListening: Bool {
         ["LISTENING", "SPEECH_DETECTED", "TRAILING_SILENCE", "STARTING"].contains(captureStateName)
@@ -127,6 +295,8 @@ public struct SovereignLiveStatusPayload: Codable, Sendable, Equatable {
             && activeAudioChunkCount == other.activeAudioChunkCount
             && activeAudioBytes == other.activeAudioBytes
             && vaultRevision == other.vaultRevision
+            && activeCaptureModeName == other.activeCaptureModeName
+            && activeCaptureTitle == other.activeCaptureTitle
     }
 }
 
@@ -235,6 +405,12 @@ public struct SovereignCitedSourceDto: Codable, Sendable, Equatable, Identifiabl
     public let snippet: String
     public let timestampMs: Int64
     public let certainty: String
+    public let sessionId: String?
+    public let sourceLabel: String?
+    public let speakerLabel: String?
+    public let relativeTimestampLabel: String?
+    public let recordType: String?
+    public let verificationLabel: String?
 
     public init(
         sourceIndex: Int,
@@ -244,7 +420,13 @@ public struct SovereignCitedSourceDto: Codable, Sendable, Equatable, Identifiabl
         title: String,
         snippet: String,
         timestampMs: Int64,
-        certainty: String = "EXPLICIT"
+        certainty: String = "EXPLICIT",
+        sessionId: String? = nil,
+        sourceLabel: String? = nil,
+        speakerLabel: String? = nil,
+        relativeTimestampLabel: String? = nil,
+        recordType: String? = nil,
+        verificationLabel: String? = nil
     ) {
         self.sourceIndex = sourceIndex
         self.ownerType = ownerType
@@ -254,6 +436,30 @@ public struct SovereignCitedSourceDto: Codable, Sendable, Equatable, Identifiabl
         self.snippet = snippet
         self.timestampMs = timestampMs
         self.certainty = certainty
+        self.sessionId = sessionId
+        self.sourceLabel = sourceLabel
+        self.speakerLabel = speakerLabel
+        self.relativeTimestampLabel = relativeTimestampLabel
+        self.recordType = recordType
+        self.verificationLabel = verificationLabel
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.sourceIndex = try c.decode(Int.self, forKey: .sourceIndex)
+        self.ownerType = try c.decode(String.self, forKey: .ownerType)
+        self.transcriptId = try c.decode(String.self, forKey: .transcriptId)
+        self.memoryId = try c.decodeIfPresent(String.self, forKey: .memoryId)
+        self.title = try c.decode(String.self, forKey: .title)
+        self.snippet = try c.decode(String.self, forKey: .snippet)
+        self.timestampMs = try c.decode(Int64.self, forKey: .timestampMs)
+        self.certainty = try c.decodeIfPresent(String.self, forKey: .certainty) ?? "EXPLICIT"
+        self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
+        self.sourceLabel = try c.decodeIfPresent(String.self, forKey: .sourceLabel)
+        self.speakerLabel = try c.decodeIfPresent(String.self, forKey: .speakerLabel)
+        self.relativeTimestampLabel = try c.decodeIfPresent(String.self, forKey: .relativeTimestampLabel)
+        self.recordType = try c.decodeIfPresent(String.self, forKey: .recordType)
+        self.verificationLabel = try c.decodeIfPresent(String.self, forKey: .verificationLabel)
     }
 }
 
@@ -269,6 +475,8 @@ public struct SovereignAskStreamEventPayload: Codable, Sendable, Equatable {
     public let grounded: Bool
     public let errorMessage: String?
     public let vaultRevision: Int64
+    public let detectedIntentLabel: String?
+    public let retrievalChannelsUsed: [String]
 
     public init(
         queryId: String,
@@ -281,7 +489,9 @@ public struct SovereignAskStreamEventPayload: Codable, Sendable, Equatable {
         providerUsed: String? = nil,
         grounded: Bool = true,
         errorMessage: String? = nil,
-        vaultRevision: Int64 = 0
+        vaultRevision: Int64 = 0,
+        detectedIntentLabel: String? = nil,
+        retrievalChannelsUsed: [String] = []
     ) {
         self.queryId = queryId
         self.chunkSeq = chunkSeq
@@ -294,6 +504,8 @@ public struct SovereignAskStreamEventPayload: Codable, Sendable, Equatable {
         self.grounded = grounded
         self.errorMessage = errorMessage
         self.vaultRevision = vaultRevision
+        self.detectedIntentLabel = detectedIntentLabel
+        self.retrievalChannelsUsed = retrievalChannelsUsed
     }
 
     public init(from decoder: Decoder) throws {
@@ -309,6 +521,8 @@ public struct SovereignAskStreamEventPayload: Codable, Sendable, Equatable {
         self.grounded = try c.decodeIfPresent(Bool.self, forKey: .grounded) ?? true
         self.errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
         self.vaultRevision = try c.decodeIfPresent(Int64.self, forKey: .vaultRevision) ?? 0
+        self.detectedIntentLabel = try c.decodeIfPresent(String.self, forKey: .detectedIntentLabel)
+        self.retrievalChannelsUsed = try c.decodeIfPresent([String].self, forKey: .retrievalChannelsUsed) ?? []
     }
 }
 
@@ -333,6 +547,11 @@ public enum SovereignMutationType: String, Codable, Sendable {
     case deleteSummary = "DELETE_SUMMARY"
     case deleteAskHistoryItem = "DELETE_ASK_HISTORY_ITEM"
     case clearAskHistory = "CLEAR_ASK_HISTORY"
+    case updateCommitmentStatus = "UPDATE_COMMITMENT_STATUS"
+    case updateDecisionStatus = "UPDATE_DECISION_STATUS"
+    case updateOpportunityStage = "UPDATE_OPPORTUNITY_STAGE"
+    case markQuestionAnswered = "MARK_QUESTION_ANSWERED"
+    case backfillExecutiveRecords = "BACKFILL_EXECUTIVE_RECORDS"
 }
 
 public struct SovereignVaultMutationPayload: Codable, Sendable, Equatable {
@@ -352,6 +571,12 @@ public struct SovereignVaultMutationPayload: Codable, Sendable, Equatable {
     public let priority: Int?
     public let taskStatusName: String?
     public let clientTimestampMs: Int64
+    public let entityId: String?
+    public let statusName: String?
+    public let attributionName: String?
+    public let stageName: String?
+    public let verificationStatusName: String?
+    public let nextStep: String?
 
     public init(
         mutationId: String = UUID().uuidString.lowercased(),
@@ -369,7 +594,13 @@ public struct SovereignVaultMutationPayload: Codable, Sendable, Equatable {
         dueLabel: String? = nil,
         priority: Int? = nil,
         taskStatusName: String? = nil,
-        clientTimestampMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+        clientTimestampMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        entityId: String? = nil,
+        statusName: String? = nil,
+        attributionName: String? = nil,
+        stageName: String? = nil,
+        verificationStatusName: String? = nil,
+        nextStep: String? = nil
     ) {
         self.mutationId = mutationId
         self.type = type
@@ -387,6 +618,12 @@ public struct SovereignVaultMutationPayload: Codable, Sendable, Equatable {
         self.priority = priority
         self.taskStatusName = taskStatusName
         self.clientTimestampMs = clientTimestampMs
+        self.entityId = entityId
+        self.statusName = statusName
+        self.attributionName = attributionName
+        self.stageName = stageName
+        self.verificationStatusName = verificationStatusName
+        self.nextStep = nextStep
     }
 }
 
@@ -402,6 +639,7 @@ public enum SovereignReportType: String, Codable, Sendable {
     case conversationDigest = "CONVERSATION_DIGEST"
     case meetingDigest = "MEETING_DIGEST"
     case productivityBrief = "PRODUCTIVITY_BRIEF"
+    case dailyExecutiveBriefing = "DAILY_EXECUTIVE_BRIEFING"
 }
 
 public struct SovereignReportRequestPayload: Codable, Sendable, Equatable {
@@ -435,6 +673,40 @@ public struct SovereignSyncDeltaResponsePayload: Codable, Sendable, Equatable {
     public let inlineGzipBase64: String?
     public let totalItemCount: Int
     public let message: String
+    public let protocolVersion: Int
+    public let payloadSha256: String?
+
+    public init(
+        latestRevision: Int64,
+        transportMode: SyncTransportMode = .l2capCoc,
+        l2capPsm: Int? = nil,
+        inlineGzipBase64: String? = nil,
+        totalItemCount: Int = 0,
+        message: String = "OK",
+        protocolVersion: Int = 2,
+        payloadSha256: String? = nil
+    ) {
+        self.latestRevision = latestRevision
+        self.transportMode = transportMode
+        self.l2capPsm = l2capPsm
+        self.inlineGzipBase64 = inlineGzipBase64
+        self.totalItemCount = totalItemCount
+        self.message = message
+        self.protocolVersion = protocolVersion
+        self.payloadSha256 = payloadSha256
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.latestRevision = try c.decode(Int64.self, forKey: .latestRevision)
+        self.transportMode = try c.decodeIfPresent(SyncTransportMode.self, forKey: .transportMode) ?? .l2capCoc
+        self.l2capPsm = try c.decodeIfPresent(Int.self, forKey: .l2capPsm)
+        self.inlineGzipBase64 = try c.decodeIfPresent(String.self, forKey: .inlineGzipBase64)
+        self.totalItemCount = try c.decodeIfPresent(Int.self, forKey: .totalItemCount) ?? 0
+        self.message = try c.decodeIfPresent(String.self, forKey: .message) ?? "OK"
+        self.protocolVersion = try c.decodeIfPresent(Int.self, forKey: .protocolVersion) ?? 1
+        self.payloadSha256 = try c.decodeIfPresent(String.self, forKey: .payloadSha256)
+    }
 }
 
 public struct SovereignFetchAudioRequestPayload: Codable, Sendable, Equatable {
@@ -773,6 +1045,529 @@ public struct RemoteTombstoneDto: Codable, Sendable, Equatable {
     }
 }
 
+// MARK: - Executive Companion DTOs (Phases 1-6 Sync)
+
+public struct RemoteConversationSessionDto: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { sessionId }
+    public let sessionId: String
+    public let captureModeName: String
+    public let title: String
+    public let category: String
+    public let participantsCsv: String
+    public let consentConfirmed: Bool
+    public let preserveAudio: Bool
+    public let summaryId: String?
+    public let diarizationStatusName: String
+    public let diarizationNote: String
+    public let createdAtMs: Int64
+    public let updatedAtMs: Int64
+
+    public init(
+        sessionId: String,
+        captureModeName: String = "AMBIENT",
+        title: String = "",
+        category: String = "",
+        participantsCsv: String = "",
+        consentConfirmed: Bool = true,
+        preserveAudio: Bool = false,
+        summaryId: String? = nil,
+        diarizationStatusName: String = "PENDING",
+        diarizationNote: String = "",
+        createdAtMs: Int64 = 0,
+        updatedAtMs: Int64 = 0
+    ) {
+        self.sessionId = sessionId
+        self.captureModeName = captureModeName
+        self.title = title
+        self.category = category
+        self.participantsCsv = participantsCsv
+        self.consentConfirmed = consentConfirmed
+        self.preserveAudio = preserveAudio
+        self.summaryId = summaryId
+        self.diarizationStatusName = diarizationStatusName
+        self.diarizationNote = diarizationNote
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs
+    }
+}
+
+public struct RemoteCommitmentDto: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { commitmentId }
+    public let commitmentId: String
+    public let ownerRoleName: String
+    public let ownerName: String
+    public let recipientName: String?
+    public let actionText: String
+    public let dueAtMs: Int64?
+    public let dueLabel: String?
+    public let statusName: String
+    public let linkedTaskId: String?
+    public let sessionId: String
+    public let sourceTranscriptId: String
+    public let confidence: Float
+    public let verificationStatusName: String
+    public let createdAtMs: Int64
+    public let updatedAtMs: Int64
+
+    public init(
+        commitmentId: String,
+        ownerRoleName: String = "UNKNOWN",
+        ownerName: String = "",
+        recipientName: String? = nil,
+        actionText: String = "",
+        dueAtMs: Int64? = nil,
+        dueLabel: String? = nil,
+        statusName: String = "PENDING",
+        linkedTaskId: String? = nil,
+        sessionId: String = "",
+        sourceTranscriptId: String = "",
+        confidence: Float = 0.7,
+        verificationStatusName: String = "EXTRACTED",
+        createdAtMs: Int64 = 0,
+        updatedAtMs: Int64 = 0
+    ) {
+        self.commitmentId = commitmentId
+        self.ownerRoleName = ownerRoleName
+        self.ownerName = ownerName
+        self.recipientName = recipientName
+        self.actionText = actionText
+        self.dueAtMs = dueAtMs
+        self.dueLabel = dueLabel
+        self.statusName = statusName
+        self.linkedTaskId = linkedTaskId
+        self.sessionId = sessionId
+        self.sourceTranscriptId = sourceTranscriptId
+        self.confidence = confidence
+        self.verificationStatusName = verificationStatusName
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs
+    }
+}
+
+public struct RemoteDecisionDto: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { decisionId }
+    public let decisionId: String
+    public let title: String
+    public let description: String
+    public let ownerName: String?
+    public let participantsCsv: String
+    public let supportingContext: String
+    public let attributionTypeName: String
+    public let statusName: String
+    public let sessionId: String
+    public let sourceTranscriptId: String
+    public let decidedAtMs: Int64
+    public let confidence: Float
+    public let verificationStatusName: String
+    public let createdAtMs: Int64
+    public let updatedAtMs: Int64
+
+    public init(
+        decisionId: String,
+        title: String = "",
+        description: String = "",
+        ownerName: String? = nil,
+        participantsCsv: String = "",
+        supportingContext: String = "",
+        attributionTypeName: String = "DECISION",
+        statusName: String = "DECIDED",
+        sessionId: String = "",
+        sourceTranscriptId: String = "",
+        decidedAtMs: Int64 = 0,
+        confidence: Float = 0.7,
+        verificationStatusName: String = "EXTRACTED",
+        createdAtMs: Int64 = 0,
+        updatedAtMs: Int64 = 0
+    ) {
+        self.decisionId = decisionId
+        self.title = title
+        self.description = description
+        self.ownerName = ownerName
+        self.participantsCsv = participantsCsv
+        self.supportingContext = supportingContext
+        self.attributionTypeName = attributionTypeName
+        self.statusName = statusName
+        self.sessionId = sessionId
+        self.sourceTranscriptId = sourceTranscriptId
+        self.decidedAtMs = decidedAtMs
+        self.confidence = confidence
+        self.verificationStatusName = verificationStatusName
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs
+    }
+}
+
+public struct RemoteOpportunityDto: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { opportunityId }
+    public let opportunityId: String
+    public let title: String
+    public let description: String
+    public let opportunityTypeName: String
+    public let relatedEntityName: String?
+    public let potentialValueText: String?
+    public let nextStep: String?
+    public let stageName: String
+    public let sessionId: String
+    public let sourceTranscriptId: String
+    public let confidence: Float
+    public let verificationStatusName: String
+    public let createdAtMs: Int64
+    public let updatedAtMs: Int64
+
+    public init(
+        opportunityId: String,
+        title: String = "",
+        description: String = "",
+        opportunityTypeName: String = "INVESTMENT",
+        relatedEntityName: String? = nil,
+        potentialValueText: String? = nil,
+        nextStep: String? = nil,
+        stageName: String = "MENTIONED",
+        sessionId: String = "",
+        sourceTranscriptId: String = "",
+        confidence: Float = 0.7,
+        verificationStatusName: String = "UNVERIFIED",
+        createdAtMs: Int64 = 0,
+        updatedAtMs: Int64 = 0
+    ) {
+        self.opportunityId = opportunityId
+        self.title = title
+        self.description = description
+        self.opportunityTypeName = opportunityTypeName
+        self.relatedEntityName = relatedEntityName
+        self.potentialValueText = potentialValueText
+        self.nextStep = nextStep
+        self.stageName = stageName
+        self.sessionId = sessionId
+        self.sourceTranscriptId = sourceTranscriptId
+        self.confidence = confidence
+        self.verificationStatusName = verificationStatusName
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs
+    }
+}
+
+public struct RemoteRiskDto: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { riskId }
+    public let riskId: String
+    public let description: String
+    public let relatedEntityName: String?
+    public let severityName: String
+    public let sessionId: String
+    public let sourceTranscriptId: String
+    public let confidence: Float
+    public let verificationStatusName: String
+    public let createdAtMs: Int64
+    public let updatedAtMs: Int64
+
+    public init(
+        riskId: String,
+        description: String = "",
+        relatedEntityName: String? = nil,
+        severityName: String = "MEDIUM",
+        sessionId: String = "",
+        sourceTranscriptId: String = "",
+        confidence: Float = 0.7,
+        verificationStatusName: String = "UNVERIFIED",
+        createdAtMs: Int64 = 0,
+        updatedAtMs: Int64 = 0
+    ) {
+        self.riskId = riskId
+        self.description = description
+        self.relatedEntityName = relatedEntityName
+        self.severityName = severityName
+        self.sessionId = sessionId
+        self.sourceTranscriptId = sourceTranscriptId
+        self.confidence = confidence
+        self.verificationStatusName = verificationStatusName
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs
+    }
+}
+
+public struct RemoteFinancialDto: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { financialId }
+    public let financialId: String
+    public let metricTypeName: String
+    public let amountValue: Double?
+    public let currency: String
+    public let rawAmountText: String
+    public let periodLabel: String?
+    public let relatedEntityName: String?
+    public let statementKindName: String
+    public let originalStatement: String
+    public let sessionId: String
+    public let sourceTranscriptId: String
+    public let confidence: Float
+    public let verificationStatusName: String
+    public let createdAtMs: Int64
+    public let updatedAtMs: Int64
+
+    public init(
+        financialId: String,
+        metricTypeName: String = "OTHER",
+        amountValue: Double? = nil,
+        currency: String = "",
+        rawAmountText: String = "",
+        periodLabel: String? = nil,
+        relatedEntityName: String? = nil,
+        statementKindName: String = "TENTATIVE",
+        originalStatement: String = "",
+        sessionId: String = "",
+        sourceTranscriptId: String = "",
+        confidence: Float = 0.7,
+        verificationStatusName: String = "UNVERIFIED",
+        createdAtMs: Int64 = 0,
+        updatedAtMs: Int64 = 0
+    ) {
+        self.financialId = financialId
+        self.metricTypeName = metricTypeName
+        self.amountValue = amountValue
+        self.currency = currency
+        self.rawAmountText = rawAmountText
+        self.periodLabel = periodLabel
+        self.relatedEntityName = relatedEntityName
+        self.statementKindName = statementKindName
+        self.originalStatement = originalStatement
+        self.sessionId = sessionId
+        self.sourceTranscriptId = sourceTranscriptId
+        self.confidence = confidence
+        self.verificationStatusName = verificationStatusName
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs
+    }
+}
+
+public struct RemoteOpenQuestionDto: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { questionId }
+    public let questionId: String
+    public let questionText: String
+    public let isAnswered: Bool
+    public let answerSummary: String?
+    public let responsibleName: String?
+    public let sessionId: String
+    public let sourceTranscriptId: String
+    public let confidence: Float
+    public let verificationStatusName: String
+    public let createdAtMs: Int64
+    public let updatedAtMs: Int64
+
+    public init(
+        questionId: String,
+        questionText: String = "",
+        isAnswered: Bool = false,
+        answerSummary: String? = nil,
+        responsibleName: String? = nil,
+        sessionId: String = "",
+        sourceTranscriptId: String = "",
+        confidence: Float = 0.7,
+        verificationStatusName: String = "EXTRACTED",
+        createdAtMs: Int64 = 0,
+        updatedAtMs: Int64 = 0
+    ) {
+        self.questionId = questionId
+        self.questionText = questionText
+        self.isAnswered = isAnswered
+        self.answerSummary = answerSummary
+        self.responsibleName = responsibleName
+        self.sessionId = sessionId
+        self.sourceTranscriptId = sourceTranscriptId
+        self.confidence = confidence
+        self.verificationStatusName = verificationStatusName
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs
+    }
+}
+
+public struct RemotePersonDto: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { personId }
+    public let personId: String
+    public let canonicalName: String
+    public let organization: String
+    public let designation: String
+    public let roleLabel: String
+    public let relationshipToPrincipal: String
+    public let isPrincipal: Bool
+    public let hasEnrolledVoice: Bool
+    public let mentionCount: Int
+    public let lastInteractionAtMs: Int64
+    public let verificationStatusName: String
+    public let updatedAtMs: Int64
+
+    public init(
+        personId: String,
+        canonicalName: String = "",
+        organization: String = "",
+        designation: String = "",
+        roleLabel: String = "",
+        relationshipToPrincipal: String = "",
+        isPrincipal: Bool = false,
+        hasEnrolledVoice: Bool = false,
+        mentionCount: Int = 1,
+        lastInteractionAtMs: Int64 = 0,
+        verificationStatusName: String = "EXTRACTED",
+        updatedAtMs: Int64 = 0
+    ) {
+        self.personId = personId
+        self.canonicalName = canonicalName
+        self.organization = organization
+        self.designation = designation
+        self.roleLabel = roleLabel
+        self.relationshipToPrincipal = relationshipToPrincipal
+        self.isPrincipal = isPrincipal
+        self.hasEnrolledVoice = hasEnrolledVoice
+        self.mentionCount = mentionCount
+        self.lastInteractionAtMs = lastInteractionAtMs
+        self.verificationStatusName = verificationStatusName
+        self.updatedAtMs = updatedAtMs
+    }
+}
+
+public struct RemoteCompanyDto: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { companyId }
+    public let companyId: String
+    public let canonicalName: String
+    public let industry: String
+    public let businessModel: String
+    public let revenueSummary: String
+    public let valuationSummary: String
+    public let mentionCount: Int
+    public let lastMentionedAtMs: Int64
+    public let verificationStatusName: String
+    public let updatedAtMs: Int64
+
+    public init(
+        companyId: String,
+        canonicalName: String = "",
+        industry: String = "",
+        businessModel: String = "",
+        revenueSummary: String = "",
+        valuationSummary: String = "",
+        mentionCount: Int = 1,
+        lastMentionedAtMs: Int64 = 0,
+        verificationStatusName: String = "EXTRACTED",
+        updatedAtMs: Int64 = 0
+    ) {
+        self.companyId = companyId
+        self.canonicalName = canonicalName
+        self.industry = industry
+        self.businessModel = businessModel
+        self.revenueSummary = revenueSummary
+        self.valuationSummary = valuationSummary
+        self.mentionCount = mentionCount
+        self.lastMentionedAtMs = lastMentionedAtMs
+        self.verificationStatusName = verificationStatusName
+        self.updatedAtMs = updatedAtMs
+    }
+}
+
+public struct RemoteRelationshipDto: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { relationshipId }
+    public let relationshipId: String
+    public let fromEntityTypeName: String
+    public let fromEntityId: String
+    public let fromEntityName: String
+    public let toEntityTypeName: String
+    public let toEntityId: String
+    public let toEntityName: String
+    public let relationshipTypeName: String
+    public let description: String
+    public let confidence: Float
+    public let updatedAtMs: Int64
+
+    public init(
+        relationshipId: String,
+        fromEntityTypeName: String = "PERSON",
+        fromEntityId: String = "",
+        fromEntityName: String = "",
+        toEntityTypeName: String = "COMPANY",
+        toEntityId: String = "",
+        toEntityName: String = "",
+        relationshipTypeName: String = "OTHER",
+        description: String = "",
+        confidence: Float = 0.75,
+        updatedAtMs: Int64 = 0
+    ) {
+        self.relationshipId = relationshipId
+        self.fromEntityTypeName = fromEntityTypeName
+        self.fromEntityId = fromEntityId
+        self.fromEntityName = fromEntityName
+        self.toEntityTypeName = toEntityTypeName
+        self.toEntityId = toEntityId
+        self.toEntityName = toEntityName
+        self.relationshipTypeName = relationshipTypeName
+        self.description = description
+        self.confidence = confidence
+        self.updatedAtMs = updatedAtMs
+    }
+}
+
+public struct RemoteDailyBriefingPriorityDto: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { "\(categoryLabel)-\(title)" }
+    public let title: String
+    public let detail: String
+    public let categoryLabel: String
+    public let sessionId: String?
+    public let isUrgent: Bool
+
+    public init(
+        title: String,
+        detail: String,
+        categoryLabel: String,
+        sessionId: String? = nil,
+        isUrgent: Bool = false
+    ) {
+        self.title = title
+        self.detail = detail
+        self.categoryLabel = categoryLabel
+        self.sessionId = sessionId
+        self.isUrgent = isUrgent
+    }
+}
+
+public struct RemoteDailyBriefingDto: Codable, Sendable, Equatable {
+    public let generatedAtMs: Int64
+    public let dateLabel: String
+    public let topPriorities: [RemoteDailyBriefingPriorityDto]
+    public let overdueCount: Int
+    public let pendingCommitmentsCount: Int
+    public let upcomingDeadlinesCount: Int
+    public let unresolvedDecisionsCount: Int
+    public let followUpPeopleCount: Int
+    public let activeOpportunitiesCount: Int
+    public let emergingRisksCount: Int
+    public let recentMeetingsCount: Int
+    public let markdownBody: String
+
+    public init(
+        generatedAtMs: Int64 = 0,
+        dateLabel: String = "",
+        topPriorities: [RemoteDailyBriefingPriorityDto] = [],
+        overdueCount: Int = 0,
+        pendingCommitmentsCount: Int = 0,
+        upcomingDeadlinesCount: Int = 0,
+        unresolvedDecisionsCount: Int = 0,
+        followUpPeopleCount: Int = 0,
+        activeOpportunitiesCount: Int = 0,
+        emergingRisksCount: Int = 0,
+        recentMeetingsCount: Int = 0,
+        markdownBody: String = ""
+    ) {
+        self.generatedAtMs = generatedAtMs
+        self.dateLabel = dateLabel
+        self.topPriorities = topPriorities
+        self.overdueCount = overdueCount
+        self.pendingCommitmentsCount = pendingCommitmentsCount
+        self.upcomingDeadlinesCount = upcomingDeadlinesCount
+        self.unresolvedDecisionsCount = unresolvedDecisionsCount
+        self.followUpPeopleCount = followUpPeopleCount
+        self.activeOpportunitiesCount = activeOpportunitiesCount
+        self.emergingRisksCount = emergingRisksCount
+        self.recentMeetingsCount = recentMeetingsCount
+        self.markdownBody = markdownBody
+    }
+}
+
 public struct SovereignSyncDeltaBundle: Codable, Sendable, Equatable {
     public let latestRevision: Int64
     public let fullSnapshot: Bool
@@ -787,6 +1582,18 @@ public struct SovereignSyncDeltaBundle: Codable, Sendable, Equatable {
     public let summaries: [RemoteSummaryDto]
     public let askHistory: [RemoteAskAuditDto]
     public let tombstones: [RemoteTombstoneDto]
+    public let protocolVersion: Int
+    public let conversationSessions: [RemoteConversationSessionDto]
+    public let commitments: [RemoteCommitmentDto]
+    public let decisions: [RemoteDecisionDto]
+    public let opportunities: [RemoteOpportunityDto]
+    public let risks: [RemoteRiskDto]
+    public let financials: [RemoteFinancialDto]
+    public let openQuestions: [RemoteOpenQuestionDto]
+    public let people: [RemotePersonDto]
+    public let companies: [RemoteCompanyDto]
+    public let relationships: [RemoteRelationshipDto]
+    public let dailyBriefing: RemoteDailyBriefingDto?
 
     public init(
         latestRevision: Int64,
@@ -801,7 +1608,19 @@ public struct SovereignSyncDeltaBundle: Codable, Sendable, Equatable {
         tasks: [RemoteTaskDto] = [],
         summaries: [RemoteSummaryDto] = [],
         askHistory: [RemoteAskAuditDto] = [],
-        tombstones: [RemoteTombstoneDto] = []
+        tombstones: [RemoteTombstoneDto] = [],
+        protocolVersion: Int = 2,
+        conversationSessions: [RemoteConversationSessionDto] = [],
+        commitments: [RemoteCommitmentDto] = [],
+        decisions: [RemoteDecisionDto] = [],
+        opportunities: [RemoteOpportunityDto] = [],
+        risks: [RemoteRiskDto] = [],
+        financials: [RemoteFinancialDto] = [],
+        openQuestions: [RemoteOpenQuestionDto] = [],
+        people: [RemotePersonDto] = [],
+        companies: [RemoteCompanyDto] = [],
+        relationships: [RemoteRelationshipDto] = [],
+        dailyBriefing: RemoteDailyBriefingDto? = nil
     ) {
         self.latestRevision = latestRevision
         self.fullSnapshot = fullSnapshot
@@ -816,6 +1635,47 @@ public struct SovereignSyncDeltaBundle: Codable, Sendable, Equatable {
         self.summaries = summaries
         self.askHistory = askHistory
         self.tombstones = tombstones
+        self.protocolVersion = protocolVersion
+        self.conversationSessions = conversationSessions
+        self.commitments = commitments
+        self.decisions = decisions
+        self.opportunities = opportunities
+        self.risks = risks
+        self.financials = financials
+        self.openQuestions = openQuestions
+        self.people = people
+        self.companies = companies
+        self.relationships = relationships
+        self.dailyBriefing = dailyBriefing
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.latestRevision = try c.decode(Int64.self, forKey: .latestRevision)
+        self.fullSnapshot = try c.decodeIfPresent(Bool.self, forKey: .fullSnapshot) ?? false
+        self.serverTimeMs = try c.decodeIfPresent(Int64.self, forKey: .serverTimeMs) ?? 0
+        self.sessions = try c.decodeIfPresent([RemoteSessionDto].self, forKey: .sessions) ?? []
+        self.segments = try c.decodeIfPresent([RemoteSegmentDto].self, forKey: .segments) ?? []
+        self.transcripts = try c.decodeIfPresent([RemoteTranscriptDto].self, forKey: .transcripts) ?? []
+        self.memories = try c.decodeIfPresent([RemoteMemoryDto].self, forKey: .memories) ?? []
+        self.entities = try c.decodeIfPresent([RemoteEntityDto].self, forKey: .entities) ?? []
+        self.crossRefs = try c.decodeIfPresent([RemoteCrossRefDto].self, forKey: .crossRefs) ?? []
+        self.tasks = try c.decodeIfPresent([RemoteTaskDto].self, forKey: .tasks) ?? []
+        self.summaries = try c.decodeIfPresent([RemoteSummaryDto].self, forKey: .summaries) ?? []
+        self.askHistory = try c.decodeIfPresent([RemoteAskAuditDto].self, forKey: .askHistory) ?? []
+        self.tombstones = try c.decodeIfPresent([RemoteTombstoneDto].self, forKey: .tombstones) ?? []
+        self.protocolVersion = try c.decodeIfPresent(Int.self, forKey: .protocolVersion) ?? 1
+        self.conversationSessions = try c.decodeIfPresent([RemoteConversationSessionDto].self, forKey: .conversationSessions) ?? []
+        self.commitments = try c.decodeIfPresent([RemoteCommitmentDto].self, forKey: .commitments) ?? []
+        self.decisions = try c.decodeIfPresent([RemoteDecisionDto].self, forKey: .decisions) ?? []
+        self.opportunities = try c.decodeIfPresent([RemoteOpportunityDto].self, forKey: .opportunities) ?? []
+        self.risks = try c.decodeIfPresent([RemoteRiskDto].self, forKey: .risks) ?? []
+        self.financials = try c.decodeIfPresent([RemoteFinancialDto].self, forKey: .financials) ?? []
+        self.openQuestions = try c.decodeIfPresent([RemoteOpenQuestionDto].self, forKey: .openQuestions) ?? []
+        self.people = try c.decodeIfPresent([RemotePersonDto].self, forKey: .people) ?? []
+        self.companies = try c.decodeIfPresent([RemoteCompanyDto].self, forKey: .companies) ?? []
+        self.relationships = try c.decodeIfPresent([RemoteRelationshipDto].self, forKey: .relationships) ?? []
+        self.dailyBriefing = try c.decodeIfPresent(RemoteDailyBriefingDto.self, forKey: .dailyBriefing)
     }
 }
 

@@ -137,4 +137,159 @@ class SovereignProtocolTest {
         val decodedBundle = json.decodeFromString<SovereignSyncDeltaBundle>(decompressed.toString(Charsets.UTF_8))
         assertEquals(bundle, decodedBundle)
     }
+
+    @Test
+    fun `authenticated L2CAP v2 delta and audio requests verify HMAC-SHA256 and reject tampering`() {
+        val hmacKey = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        val wrongKey = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        val sessionCtx = "srv-nonce-1|cli-nonce-1".toByteArray(Charsets.UTF_8)
+
+        val deltaOut = ByteArrayOutputStream()
+        SovereignL2capFraming.writeAuthenticatedVaultDeltaRequest(
+            out = deltaOut,
+            sinceRevision = 55L,
+            sinceTimestampMs = 1_700_001_000_000L,
+            resumeOffsetBytes = 1024L,
+            sessionHmacKey = hmacKey,
+            sessionContext = sessionCtx
+        )
+        val deltaBytes = deltaOut.toByteArray()
+
+        val parsedDelta = SovereignL2capFraming.readRequest(
+            input = ByteArrayInputStream(deltaBytes),
+            sessionHmacKey = hmacKey,
+            sessionContext = sessionCtx,
+            requireAuth = true
+        ) as SovereignL2capFraming.Request.VaultDelta
+        assertTrue(parsedDelta.authenticated)
+        assertEquals(55L, parsedDelta.sinceRevision)
+        assertEquals(1024L, parsedDelta.resumeOffsetBytes)
+
+        var rejectedWrongKey = false
+        try {
+            SovereignL2capFraming.readRequest(
+                input = ByteArrayInputStream(deltaBytes),
+                sessionHmacKey = wrongKey,
+                sessionContext = sessionCtx,
+                requireAuth = true
+            )
+        } catch (_: GeneralSecurityException) {
+            rejectedWrongKey = true
+        }
+        assertTrue("Expected wrong HMAC key rejection", rejectedWrongKey)
+
+        // Tamper 1 byte in MAC tag
+        val tamperedDelta = deltaBytes.copyOf()
+        tamperedDelta[tamperedDelta.lastIndex] = (tamperedDelta.last().toInt() xor 0x01).toByte()
+        var rejectedTamper = false
+        try {
+            SovereignL2capFraming.readRequest(
+                input = ByteArrayInputStream(tamperedDelta),
+                sessionHmacKey = hmacKey,
+                sessionContext = sessionCtx,
+                requireAuth = true
+            )
+        } catch (_: GeneralSecurityException) {
+            rejectedTamper = true
+        }
+        assertTrue("Expected tampered L2CAP MAC rejection", rejectedTamper)
+
+        // Legacy unauthenticated request rejected when requireAuth = true
+        val legacyOut = ByteArrayOutputStream()
+        SovereignL2capFraming.writeVaultDeltaRequest(legacyOut, 55L, 1_700_000_000_000L)
+        var rejectedLegacy = false
+        try {
+            SovereignL2capFraming.readRequest(
+                input = ByteArrayInputStream(legacyOut.toByteArray()),
+                sessionHmacKey = hmacKey,
+                sessionContext = sessionCtx,
+                requireAuth = true
+            )
+        } catch (_: GeneralSecurityException) {
+            rejectedLegacy = true
+        }
+        assertTrue("Expected unauthenticated legacy opcode rejection", rejectedLegacy)
+
+        // Authenticated AudioClip request round-trip
+        val audioOut = ByteArrayOutputStream()
+        SovereignL2capFraming.writeAuthenticatedAudioClipRequest(
+            out = audioOut,
+            segmentId = "seg-99",
+            resumeOffsetBytes = 4096L,
+            sessionHmacKey = hmacKey,
+            sessionContext = sessionCtx
+        )
+        val parsedAudio = SovereignL2capFraming.readRequest(
+            input = ByteArrayInputStream(audioOut.toByteArray()),
+            sessionHmacKey = hmacKey,
+            sessionContext = sessionCtx,
+            requireAuth = true
+        ) as SovereignL2capFraming.Request.AudioClip
+        assertTrue(parsedAudio.authenticated)
+        assertEquals("seg-99", parsedAudio.segmentId)
+        assertEquals(4096L, parsedAudio.resumeOffsetBytes)
+    }
+
+    @Test
+    fun `executive delta bundle v2 SHA-256 verification and executive mutations round-trip`() {
+        val bundle = SovereignSyncDeltaBundle(
+            latestRevision = 101L,
+            fullSnapshot = true,
+            serverTimeMs = 1_700_000_000_000L,
+            protocolVersion = 2,
+            commitments = listOf(
+                RemoteCommitmentDto(
+                    commitmentId = "com-1",
+                    ownerRoleName = "PRINCIPAL",
+                    ownerName = "Principal",
+                    recipientName = "Rahul",
+                    actionText = "Send warm investor introduction",
+                    statusName = "PENDING",
+                    sessionId = "sess-1",
+                    sourceTranscriptId = "tr-1"
+                )
+            ),
+            decisions = listOf(
+                RemoteDecisionDto(
+                    decisionId = "dec-1",
+                    title = "Proceed with due diligence",
+                    description = "Evaluate Series A data room",
+                    attributionTypeName = "DECISION",
+                    statusName = "DECIDED",
+                    sessionId = "sess-1",
+                    sourceTranscriptId = "tr-1"
+                )
+            ),
+            dailyBriefing = RemoteDailyBriefingDto(
+                generatedAtMs = 1_700_000_000_000L,
+                dateLabel = "Thursday, Dec 10",
+                topPriorities = listOf(
+                    RemoteDailyBriefingPriorityDto(
+                        title = "Send warm investor introduction",
+                        detail = "Pending commitment • Rahul",
+                        categoryLabel = "Pending",
+                        sessionId = "sess-1",
+                        isUrgent = false
+                    )
+                ),
+                pendingCommitmentsCount = 1,
+                markdownBody = "# Daily Executive Briefing"
+            )
+        )
+        val encodedBytes = json.encodeToString(bundle).toByteArray(Charsets.UTF_8)
+        val sha = ProtocolCrypto.sha256Hex(encodedBytes)
+        assertEquals(64, sha.length)
+        assertTrue(SovereignL2capFraming.verifyDeltaBundleSha256(encodedBytes, sha))
+        assertFalse(SovereignL2capFraming.verifyDeltaBundleSha256(encodedBytes + byteArrayOf(0x20), sha))
+
+        val mut = SovereignVaultMutationPayload(
+            mutationId = "mut-exec-1",
+            type = SovereignMutationType.UPDATE_COMMITMENT_STATUS,
+            entityId = "com-1",
+            statusName = "COMPLETED",
+            verificationStatusName = "USER_VERIFIED"
+        )
+        val decodedMut = json.decodeFromString<SovereignVaultMutationPayload>(json.encodeToString(mut))
+        assertEquals(mut, decodedMut)
+    }
 }

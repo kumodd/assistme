@@ -41,7 +41,7 @@ class NightBriefWorker(
             val res = tierManager.runNightDeepBriefMode {
                 memoryCoordinator.generateEndOfDayDeepBrief()
             }
-            if (res.isSuccess) Result.success() else Result.success()
+            if (res.isSuccess) Result.success() else Result.retry()
         }.getOrElse {
             Result.retry()
         }

@@ -21,6 +21,7 @@ import com.personalai.primary.ai.runtime.DeviceTierManager
 import com.personalai.primary.ai.runtime.RuntimeResidencySnapshot
 import com.personalai.primary.data.prefs.PrimarySettingsRepository
 import com.personalai.primary.security.PrimaryCredentialsStore
+import com.personalai.primary.speaker.SpeakerEmbeddingService
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -74,7 +75,8 @@ class AiBenchmarkViewModel @Inject constructor(
     private val settingsRepo: PrimarySettingsRepository,
     private val asrEngine: AsrEngine,
     private val llmEngine: LlmEngine,
-    private val embeddingEngine: EmbeddingEngine
+    private val embeddingEngine: EmbeddingEngine,
+    private val speakerEmbeddingService: SpeakerEmbeddingService
 ) : ViewModel() {
 
     private val _hasHfToken = MutableStateFlow(credentialsStore.hasHuggingFaceToken())
@@ -323,6 +325,15 @@ class AiBenchmarkViewModel @Inject constructor(
                             _notice.value = "Failed loading ${status.spec.displayName}: ${err.message}"
                         }
                 }
+                ModelCategory.SPEAKER -> {
+                    if (status.spec.id == SpeakerEmbeddingService.EMBEDDING_MODEL_ID) {
+                        speakerEmbeddingService.preload()
+                            .onSuccess { ms -> _notice.value = "Loaded ${status.spec.displayName} in ${ms}ms" }
+                            .onFailure { err -> _notice.value = "Failed loading ${status.spec.displayName}: ${err.message}" }
+                    } else {
+                        _notice.value = "${status.spec.displayName} is ready for on-demand meeting diarization."
+                    }
+                }
             }
             deviceTierManager.refreshTelemetry()
             _isTestingLoad.value = false
@@ -353,6 +364,9 @@ class AiBenchmarkViewModel @Inject constructor(
                 ModelCategory.EMBEDDINGS -> {
                     embeddingEngine.unload()
                 }
+                ModelCategory.SPEAKER -> {
+                    speakerEmbeddingService.unload()
+                }
             }
             deviceTierManager.refreshTelemetry()
             _notice.value = "Unloaded ${status.spec.displayName} from RAM."
@@ -366,6 +380,7 @@ class AiBenchmarkViewModel @Inject constructor(
                 ModelCategory.LLM -> if (llmEngine.activeModelId().equals(status.spec.id, ignoreCase = true)) llmEngine.unload()
                 ModelCategory.ASR -> if (asrEngine.activeBackendId()?.wireId == status.spec.id) asrEngine.unloadStandbyBackends(except = null)
                 ModelCategory.EMBEDDINGS -> if (embeddingEngine.activeBackendId.wireId == status.spec.id) embeddingEngine.unload()
+                ModelCategory.SPEAKER -> speakerEmbeddingService.unload()
             }
             modelRegistry.deleteModel(status.spec.id)
                 .onSuccess {

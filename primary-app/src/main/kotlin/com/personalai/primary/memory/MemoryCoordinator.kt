@@ -8,11 +8,13 @@ import com.personalai.primary.data.db.AsrProcessingStatus
 import com.personalai.primary.data.db.AskAiAuditEntity
 import com.personalai.primary.data.db.CertaintyLevel
 import com.personalai.primary.data.db.EntityNodeEntity
+import com.personalai.primary.data.db.ExecutiveIntelligenceDao
 import com.personalai.primary.data.db.MemoryCategory
 import com.personalai.primary.data.db.MemoryDao
 import com.personalai.primary.data.db.MemoryEntityCrossRef
 import com.personalai.primary.data.db.MemoryExtractionStatus
 import com.personalai.primary.data.db.MemoryItemEntity
+import com.personalai.primary.data.db.SpeakerMeetingDao
 import com.personalai.primary.data.db.SummaryEntity
 import com.personalai.primary.data.db.SummaryType
 import com.personalai.primary.data.db.SyncedContentDao
@@ -23,6 +25,9 @@ import com.personalai.primary.data.db.TranscriptChunkDao
 import com.personalai.primary.data.db.TranscriptDao
 import com.personalai.primary.data.db.TranscriptEntity
 import com.personalai.primary.data.prefs.PrimarySettingsRepository
+import com.personalai.primary.executive.ExecutiveExtractionEngine
+import com.personalai.primary.executive.ExecutiveHybridRetriever
+import com.personalai.primary.executive.ExecutiveQueryIntent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -63,7 +68,11 @@ class MemoryCoordinator @Inject constructor(
     private val llmEngine: LlmEngine,
     private val deviceTierManager: DeviceTierManager,
     private val offlineLlm: LocalHeuristicLlmProvider,
-    private val reminderScheduler: ReminderScheduler
+    private val reminderScheduler: ReminderScheduler,
+    private val executiveExtractionEngine: ExecutiveExtractionEngine,
+    private val hybridRetriever: ExecutiveHybridRetriever,
+    private val executiveDao: ExecutiveIntelligenceDao,
+    private val speakerMeetingDao: SpeakerMeetingDao
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -223,12 +232,46 @@ class MemoryCoordinator @Inject constructor(
                 }
             }
 
+            runCatching {
+                executiveExtractionEngine.extractAndPersist(transcript = transcript, useLiteRt = useLiteRt)
+            }
+
             transcriptDao.updateMemoryExtractionStatus(transcript.transcriptId, MemoryExtractionStatus.COMPLETED)
             _status.value = _status.value.copy(lastProviderUsed = usedProviderName)
         }.onFailure { err ->
             transcriptDao.updateMemoryExtractionStatus(transcript.transcriptId, MemoryExtractionStatus.FAILED)
             _status.value = _status.value.copy(lastError = "Memory extraction failed: ${err.message}")
         }
+    }
+
+    suspend fun summarizeUnsummarizedChunks(maxChunks: Int = 3): Int = extractMutex.withLock {
+        val pending = transcriptChunkDao.getUnsummarizedChunks(limit = maxChunks)
+            .filter { it.mergedText.length >= 120 }
+        if (pending.isEmpty()) return@withLock 0
+
+        val settings = settingsRepo.getSettings()
+        if (settings.llmProviderType != LlmProviderType.LOCAL_LITERT_LM) return@withLock 0
+        if (deviceTierManager.ensureLlmReady(isNightDeepBrief = false).isFailure) return@withLock 0
+
+        var summarized = 0
+        for (chunk in pending) {
+            val label = searchEngine.formatTimestamp(chunk.startTimeMs)
+            llmEngine.generateRollingSummary(
+                chunkTexts = listOf(chunk.mergedText),
+                periodLabel = label
+            ).onSuccess { draft ->
+                val summaryText = "${draft.title}: ${draft.markdownBody}".trim()
+                if (summaryText.isNotBlank()) {
+                    transcriptChunkDao.updateRollingSummary(
+                        chunkId = chunk.chunkId,
+                        summary = summaryText,
+                        updatedAtMs = System.currentTimeMillis()
+                    )
+                    summarized++
+                }
+            }
+        }
+        summarized
     }
 
     suspend fun generateEndOfDayDeepBrief(nowMs: Long = System.currentTimeMillis()): Result<SummaryEntity> {
@@ -307,10 +350,14 @@ class MemoryCoordinator @Inject constructor(
                     } else {
                         transcriptDao.getRecentTranscripts(40).reversed()
                     }
+                    val conv = sessionId?.let { runCatching { executiveDao.getConversationSession(it) }.getOrNull() }
                     val s = trs.minOfOrNull { it.startTimeMs } ?: nowMs
                     val e = trs.maxOfOrNull { it.endTimeMs } ?: nowMs
                     val mems = memoryDao.getByDateRange(s, e)
-                    SummaryScope(s, e, sessionId?.take(8) ?: "Latest Conversations", trs, mems)
+                    val label = conv?.title?.takeIf { it.isNotBlank() }
+                        ?: sessionId?.take(8)
+                        ?: "Latest Conversations"
+                    SummaryScope(s, e, label, trs, mems)
                 }
             }
 
@@ -322,8 +369,42 @@ class MemoryCoordinator @Inject constructor(
             }
 
             val chunks = runCatching { transcriptChunkDao.getByDateRange(startMs, endMs) }.getOrDefault(emptyList())
+            val meetingConv = if (summaryType == SummaryType.MEETING && sessionId != null) {
+                runCatching { executiveDao.getConversationSession(sessionId) }.getOrNull()
+            } else null
+            val meetingParticipants = if (summaryType == SummaryType.MEETING && sessionId != null) {
+                runCatching { speakerMeetingDao.getParticipantsForSession(sessionId) }.getOrDefault(emptyList())
+            } else emptyList()
+            val meetingTurnsByTranscript = if (summaryType == SummaryType.MEETING && sessionId != null) {
+                runCatching { speakerMeetingDao.getTurnsForSession(sessionId) }
+                    .getOrDefault(emptyList())
+                    .filter { it.transcriptId != null }
+                    .groupBy { it.transcriptId!! }
+            } else emptyMap()
+
             val sources = buildList {
                 var idx = 1
+                if (meetingConv != null) {
+                    val participantLine = meetingParticipants.joinToString(", ") {
+                        if (it.organization.isNotBlank()) "${it.displayName} (${it.organization})" else it.displayName
+                    }.ifBlank { meetingConv.participantsCsv }
+                    val meta = buildString {
+                        if (meetingConv.title.isNotBlank()) append("Meeting: ${meetingConv.title}. ")
+                        if (meetingConv.category.isNotBlank()) append("Category: ${meetingConv.category}. ")
+                        if (participantLine.isNotBlank()) append("Participants: $participantLine.")
+                    }.trim()
+                    if (meta.isNotEmpty()) {
+                        add(
+                            GroundedSourceSnippet(
+                                citationTag = "S${idx++}",
+                                transcriptId = spokenTranscripts.first().transcriptId,
+                                timestampMs = startMs,
+                                formattedTime = searchEngine.formatTimestamp(startMs),
+                                text = meta
+                            )
+                        )
+                    }
+                }
                 for (ch in chunks.take(12)) {
                     add(
                         GroundedSourceSnippet(
@@ -335,14 +416,25 @@ class MemoryCoordinator @Inject constructor(
                         )
                     )
                 }
-                for (tr in spokenTranscripts.take(20)) {
+                for (tr in spokenTranscripts.take(24)) {
+                    val turns = meetingTurnsByTranscript[tr.transcriptId].orEmpty()
+                    val attributedText = if (turns.isNotEmpty()) {
+                        turns.joinToString(" | ") { turn ->
+                            val who = turn.matchedDisplayName ?: turn.clusterSpeakerId
+                            "[$who]: ${turn.text}"
+                        }
+                    } else if (!tr.speakerLabel.isNullOrBlank()) {
+                        "[${tr.speakerLabel}]: ${tr.text}"
+                    } else {
+                        tr.text
+                    }
                     add(
                         GroundedSourceSnippet(
                             citationTag = "S${idx++}",
                             transcriptId = tr.transcriptId,
                             timestampMs = tr.startTimeMs,
                             formattedTime = searchEngine.formatTimestamp(tr.startTimeMs),
-                            text = tr.text
+                            text = attributedText
                         )
                     )
                 }
@@ -427,16 +519,19 @@ class MemoryCoordinator @Inject constructor(
             if (settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM) {
                 deviceTierManager.ensureEmbeddingReady()
             }
-            val sources = searchEngine.retrieveGroundedContextForQuestion(
+            val retrievalResult = hybridRetriever.retrieve(
                 question = cleaned,
                 nowMs = nowMs,
-                maxSources = 8,
+                maxSources = 10,
                 priorTurns = priorTurns
             )
+            val sources = retrievalResult.sources
+            val detectedIntentLabel = retrievalResult.classified.primaryIntent.displayLabel
+            val channelsUsed = retrievalResult.channelsWithHits.map { it.displayLabel }
             val queryId = UUID.randomUUID().toString()
 
             if (sources.isEmpty()) {
-                val refusal = "I couldn't find any recorded conversations, memories, or open tasks matching \"$cleaned\". No facts were invented."
+                val refusal = "I couldn't find any recorded conversations, structured memories, or evidence matching \"$cleaned\". No facts were invented."
                 memoryDao.insertAskAiAudit(
                     AskAiAuditEntity(
                         queryId = queryId,
@@ -457,10 +552,12 @@ class MemoryCoordinator @Inject constructor(
                     providerUsed = "Grounding Guard",
                     grounded = true,
                     followUpSuggestions = listOf(
-                        "Summarize my open action items",
-                        "What decisions did I make this week?",
-                        "Who did I talk to recently?"
-                    )
+                        "What am I supposed to do today?",
+                        "Which commitments are pending?",
+                        "What happened in my previous meeting?"
+                    ),
+                    detectedIntentLabel = detectedIntentLabel,
+                    retrievalChannelsUsed = emptyList()
                 )
             }
 
@@ -505,7 +602,13 @@ class MemoryCoordinator @Inject constructor(
             }
 
             val precisionSources = filterPrecisionCitedSources(answerText, sources)
-            val followUps = buildContextualFollowUps(cleaned, answerText, precisionSources)
+            val followUps = buildContextualFollowUps(
+                question = cleaned,
+                answerText = answerText,
+                cited = precisionSources,
+                primaryIntent = retrievalResult.classified.primaryIntent,
+                resolvedEntities = retrievalResult.resolvedEntityNames
+            )
             val citedTranscriptIds = precisionSources.map { it.transcriptId }.distinct()
             val citedMemoryIds = precisionSources.mapNotNull { it.memoryId }.distinct()
             memoryDao.insertAskAiAudit(
@@ -528,7 +631,9 @@ class MemoryCoordinator @Inject constructor(
                 citedSources = precisionSources,
                 providerUsed = usedProviderName,
                 grounded = true,
-                followUpSuggestions = followUps
+                followUpSuggestions = followUps,
+                detectedIntentLabel = detectedIntentLabel,
+                retrievalChannelsUsed = channelsUsed
             )
         } finally {
             _status.value = _status.value.copy(isAnswering = false)
@@ -546,7 +651,9 @@ class MemoryCoordinator @Inject constructor(
             "could not find any recorded",
             "do not answer the question",
             "does not contain information",
-            "no relevant memories"
+            "no relevant memories",
+            "no evidence available",
+            "not supported by stored evidence"
         ).any { lower.contains(it) } && !Regex("""\[S\d+]""").containsMatchIn(answerText)
         if (isNoMatch) return emptyList()
 
@@ -558,37 +665,52 @@ class MemoryCoordinator @Inject constructor(
             val matched = candidates.filter { it.citationTag.uppercase() in citedTags }
             if (matched.isNotEmpty()) return matched
         }
-        return candidates.take(3)
+        return candidates.take(4)
     }
 
     private fun buildContextualFollowUps(
         question: String,
         answerText: String,
-        cited: List<GroundedSourceSnippet>
+        cited: List<GroundedSourceSnippet>,
+        primaryIntent: ExecutiveQueryIntent = ExecutiveQueryIntent.GENERAL_MEMORY,
+        resolvedEntities: List<String> = emptyList()
     ): List<String> {
         val suggestions = mutableListOf<String>()
         val qLower = question.lowercase()
         val entityRegex = Regex("""\(Entities:\s*([^)]+)\)""")
-        val firstEntity = cited.firstNotNullOfOrNull { src ->
-            entityRegex.find(src.text)?.groupValues?.getOrNull(1)
-                ?.split(",")
-                ?.map { it.trim() }
-                ?.firstOrNull { it.isNotEmpty() }
+        val firstEntity = resolvedEntities.firstOrNull()
+            ?: cited.firstNotNullOfOrNull { src ->
+                entityRegex.find(src.text)?.groupValues?.getOrNull(1)
+                    ?.split(",")
+                    ?.map { it.trim() }
+                    ?.firstOrNull { it.isNotEmpty() }
+            }
+        if (firstEntity != null && !qLower.contains("commitment") && !qLower.contains("promise")) {
+            suggestions.add("What did I promise $firstEntity?")
         }
-        if (firstEntity != null && !qLower.contains("open task") && !qLower.contains("action item")) {
-            suggestions.add("What open commitments involve $firstEntity?")
+        when (primaryIntent) {
+            ExecutiveQueryIntent.FINANCIAL_NUMERIC, ExecutiveQueryIntent.INVESTMENT_PIPELINE -> {
+                if (!qLower.contains("risk")) suggestions.add("What risks or due diligence items were discussed?")
+                if (!qLower.contains("valuation")) suggestions.add("What valuations were mentioned?")
+            }
+            ExecutiveQueryIntent.EXECUTION_COMMITMENTS -> {
+                if (!qLower.contains("overdue")) suggestions.add("Which commitments or tasks are overdue?")
+                if (!qLower.contains("waiting")) suggestions.add("Who is waiting for my response?")
+            }
+            ExecutiveQueryIntent.STRATEGIC_DECISIONS -> {
+                if (!qLower.contains("postponed")) suggestions.add("What decisions have I postponed?")
+                if (!qLower.contains("recurring")) suggestions.add("What problems keep recurring?")
+            }
+            else -> Unit
         }
         if (!qLower.contains("action item") && !qLower.contains("next step")) {
-            suggestions.add("Extract concrete next steps from this")
+            suggestions.add("What am I supposed to do today?")
         }
-        if (!qLower.contains("decision") && cited.any { it.category == MemoryCategory.DECISION || it.category == MemoryCategory.MEETING_NOTE }) {
+        if (suggestions.size < 3 && !qLower.contains("decision")) {
             suggestions.add("What key decisions or risks were mentioned?")
         }
         if (suggestions.size < 3 && !qLower.contains("draft")) {
             suggestions.add("Draft a concise follow-up message based on this")
-        }
-        if (suggestions.size < 3) {
-            suggestions.add("Summarize my highest-priority open tasks")
         }
         return suggestions.distinct().take(3)
     }

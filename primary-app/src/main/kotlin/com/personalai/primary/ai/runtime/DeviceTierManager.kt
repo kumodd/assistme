@@ -19,6 +19,7 @@ import com.personalai.primary.ai.models.LocalModelRegistry
 import com.personalai.primary.data.prefs.DeviceTierOverride
 import com.personalai.primary.data.prefs.PrimaryAppSettings
 import com.personalai.primary.data.prefs.PrimarySettingsRepository
+import com.personalai.primary.speaker.SpeakerEmbeddingService
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -88,6 +89,7 @@ data class RuntimeResidencySnapshot(
     val activeLlmModelId: String? = null,
     val embeddingResident: Boolean = false,
     val activeEmbeddingModelId: String? = null,
+    val speakerResident: Boolean = false,
     val nightBriefActive: Boolean = false,
     val lastTrimReason: String? = null,
     val statusLabel: String = "Standby"
@@ -172,7 +174,8 @@ class DeviceTierManager @Inject constructor(
     private val modelRegistry: LocalModelRegistry,
     private val asrEngine: AsrEngine,
     private val llmEngine: LlmEngine,
-    private val embeddingEngine: EmbeddingEngine
+    private val embeddingEngine: EmbeddingEngine,
+    private val speakerEmbeddingService: SpeakerEmbeddingService
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val residencyMutex = Mutex()
@@ -211,6 +214,7 @@ class DeviceTierManager @Inject constructor(
             activeLlmModelId = llmEngine.activeModelId(),
             embeddingResident = embeddingEngine.isLoaded() && embeddingEngine.activeBackendId != EmbeddingBackendId.LOCAL_HASH_FALLBACK,
             activeEmbeddingModelId = embeddingEngine.activeModelId,
+            speakerResident = speakerEmbeddingService.isLoaded(),
             nightBriefActive = _snapshot.value.nightBriefActive,
             lastTrimReason = _snapshot.value.lastTrimReason,
             statusLabel = buildStatusLabel(profile)
@@ -306,6 +310,9 @@ class DeviceTierManager @Inject constructor(
         }
         if (embeddingEngine.activeBackendId != EmbeddingBackendId.LOCAL_HASH_FALLBACK) {
             embeddingEngine.unload()
+        }
+        if (speakerEmbeddingService.isLoaded()) {
+            speakerEmbeddingService.unload()
         }
         _snapshot.value = _snapshot.value.copy(lastTrimReason = reason)
         refreshTelemetry()

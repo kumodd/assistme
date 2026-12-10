@@ -3,7 +3,7 @@ package com.personalai.primary
 import android.content.Intent
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
-import androidx.activity.ComponentActivity
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -15,10 +15,13 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -27,6 +30,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -35,6 +39,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
@@ -44,14 +49,21 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.personalai.primary.data.prefs.AppDeviceRole
 import com.personalai.primary.remote.RemoteSovereignShell
 import com.personalai.primary.remote.RemoteSovereignViewModel
+import com.personalai.primary.security.BiometricAppLockManager
 import com.personalai.primary.sovereign.SovereignVaultShell
 import com.personalai.primary.sovereign.SovereignVaultViewModel
 import com.personalai.primary.ui.AppRoleViewModel
 import com.personalai.primary.ui.PrimaryViewModel
 import com.personalai.primary.ui.screens.AiBenchmarkScreen
+import com.personalai.primary.ui.screens.DailyBriefingScreen
+import com.personalai.primary.ui.screens.ExecutiveDirectoryScreen
+import com.personalai.primary.ui.screens.ExecutiveIntelligenceHubScreen
 import com.personalai.primary.ui.screens.LocalModelManagerScreen
+import com.personalai.primary.ui.screens.MeetingDetailScreen
 import com.personalai.primary.ui.screens.PrimaryAppShell
+import com.personalai.primary.ui.screens.PrivacySecurityScreen
 import com.personalai.primary.ui.screens.RoleSelectionScreen
+import com.personalai.primary.ui.screens.VoiceProfilesScreen
 import com.personalai.primary.ui.theme.PrimaryTheme
 import com.personalai.primary.ui.theme.SecondMindColors
 import com.personalai.protocol.PeerRoleType
@@ -61,7 +73,7 @@ import com.personalai.recorder.ui.screens.RecorderOperationalShell
 import dagger.hilt.android.AndroidEntryPoint
 
 @AndroidEntryPoint
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
 
     private val roleViewModel: AppRoleViewModel by viewModels()
     private var pendingArmSovereignMic by mutableStateOf(false)
@@ -85,81 +97,144 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             val role by roleViewModel.selectedRole.collectAsStateWithLifecycle()
+            val lockConfig by roleViewModel.appLockConfig.collectAsStateWithLifecycle()
+            var isVaultLocked by rememberSaveable { mutableStateOf(false) }
+            var lockBootstrapped by rememberSaveable { mutableStateOf(false) }
+            var backgroundedAtMs by rememberSaveable { mutableLongStateOf(0L) }
+            var lockError by rememberSaveable { mutableStateOf<String?>(null) }
+
+            val triggerUnlock = {
+                lockError = null
+                BiometricAppLockManager.authenticate(
+                    activity = this@MainActivity,
+                    onSuccess = {
+                        isVaultLocked = false
+                        lockError = null
+                    },
+                    onError = { err -> lockError = err }
+                )
+            }
+
+            LaunchedEffect(lockConfig) {
+                val cfg = lockConfig ?: return@LaunchedEffect
+                if (!lockBootstrapped) {
+                    lockBootstrapped = true
+                    if (cfg.first) {
+                        isVaultLocked = true
+                    }
+                } else if (!cfg.first) {
+                    isVaultLocked = false
+                }
+            }
+
+            val lifecycleOwner = LocalLifecycleOwner.current
+            DisposableEffect(lifecycleOwner, lockConfig) {
+                val observer = LifecycleEventObserver { _, event ->
+                    when (event) {
+                        Lifecycle.Event.ON_STOP -> {
+                            backgroundedAtMs = System.currentTimeMillis()
+                        }
+                        Lifecycle.Event.ON_START -> {
+                            val cfg = lockConfig
+                            if (cfg?.first == true && backgroundedAtMs > 0L) {
+                                val elapsedSec = (System.currentTimeMillis() - backgroundedAtMs) / 1_000L
+                                if (elapsedSec >= cfg.second.toLong()) {
+                                    isVaultLocked = true
+                                }
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+            }
 
             PrimaryTheme {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = SecondMindColors.Canvas
                 ) {
-                    when (role) {
-                        null -> Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(SecondMindColors.Canvas),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                    if (isVaultLocked && lockConfig?.first == true) {
+                        VaultLockShieldScreen(
+                            errorMessage = lockError,
+                            onUnlockClick = triggerUnlock
+                        )
+                    } else {
+                        when (role) {
+                            null -> Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(SecondMindColors.Canvas),
+                                contentAlignment = Alignment.Center
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(64.dp)
-                                        .clip(CircleShape)
-                                        .background(SecondMindColors.HeroCoral),
-                                    contentAlignment = Alignment.Center
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Psychology,
-                                        contentDescription = "Sunbo",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(34.dp)
+                                    Box(
+                                        modifier = Modifier
+                                            .size(64.dp)
+                                            .clip(CircleShape)
+                                            .background(SecondMindColors.HeroCoral),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Psychology,
+                                            contentDescription = "Sunbo",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(34.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = "Sunbo",
+                                        style = MaterialTheme.typography.headlineSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = SecondMindColors.PrimaryInk
+                                    )
+                                    Text(
+                                        text = "Your 2nd Mind",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = SecondMindColors.SecondaryInk
                                     )
                                 }
-                                Text(
-                                    text = "Sunbo",
-                                    style = MaterialTheme.typography.headlineSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = SecondMindColors.PrimaryInk
-                                )
-                                Text(
-                                    text = "Your 2nd Mind",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = SecondMindColors.SecondaryInk
-                                )
                             }
+                            AppDeviceRole.UNSELECTED -> RoleSelectionScreen(
+                                onSelectPrimary = { roleViewModel.selectRole(AppDeviceRole.PRIMARY) },
+                                onSelectSecondary = { roleViewModel.selectRole(AppDeviceRole.SECONDARY) },
+                                onSelectSovereignVault = { roleViewModel.selectRole(AppDeviceRole.SOVEREIGN_VAULT) }
+                            )
+                            AppDeviceRole.PRIMARY -> PrimaryModeHost(
+                                onStartActivity = { intent -> runCatching { startActivity(intent) } },
+                                onSwitchToSecondary = {
+                                    roleViewModel.selectRole(AppDeviceRole.SECONDARY)
+                                },
+                                onOpenRolePicker = {
+                                    roleViewModel.selectRole(AppDeviceRole.UNSELECTED)
+                                }
+                            )
+                            AppDeviceRole.SECONDARY -> SecondaryModeHost(
+                                onStartActivity = { intent -> runCatching { startActivity(intent) } },
+                                onSwitchToPrimary = {
+                                    roleViewModel.selectRole(AppDeviceRole.PRIMARY)
+                                },
+                                onOpenRolePicker = {
+                                    roleViewModel.selectRole(AppDeviceRole.UNSELECTED)
+                                }
+                            )
+                            AppDeviceRole.SOVEREIGN_VAULT -> SovereignVaultHost(
+                                autoArmMicRequested = pendingArmSovereignMic,
+                                onConsumeAutoArmMic = { pendingArmSovereignMic = false },
+                                onStartActivity = { intent -> runCatching { startActivity(intent) } },
+                                onOpenRolePicker = {
+                                    roleViewModel.selectRole(AppDeviceRole.UNSELECTED)
+                                },
+                                onLockVaultNow = {
+                                    isVaultLocked = true
+                                    lockError = null
+                                }
+                            )
                         }
-                        AppDeviceRole.UNSELECTED -> RoleSelectionScreen(
-                            onSelectPrimary = { roleViewModel.selectRole(AppDeviceRole.PRIMARY) },
-                            onSelectSecondary = { roleViewModel.selectRole(AppDeviceRole.SECONDARY) },
-                            onSelectSovereignVault = { roleViewModel.selectRole(AppDeviceRole.SOVEREIGN_VAULT) }
-                        )
-                        AppDeviceRole.PRIMARY -> PrimaryModeHost(
-                            onStartActivity = { intent -> runCatching { startActivity(intent) } },
-                            onSwitchToSecondary = {
-                                roleViewModel.selectRole(AppDeviceRole.SECONDARY)
-                            },
-                            onOpenRolePicker = {
-                                roleViewModel.selectRole(AppDeviceRole.UNSELECTED)
-                            }
-                        )
-                        AppDeviceRole.SECONDARY -> SecondaryModeHost(
-                            onStartActivity = { intent -> runCatching { startActivity(intent) } },
-                            onSwitchToPrimary = {
-                                roleViewModel.selectRole(AppDeviceRole.PRIMARY)
-                            },
-                            onOpenRolePicker = {
-                                roleViewModel.selectRole(AppDeviceRole.UNSELECTED)
-                            }
-                        )
-                        AppDeviceRole.SOVEREIGN_VAULT -> SovereignVaultHost(
-                            autoArmMicRequested = pendingArmSovereignMic,
-                            onConsumeAutoArmMic = { pendingArmSovereignMic = false },
-                            onStartActivity = { intent -> runCatching { startActivity(intent) } },
-                            onOpenRolePicker = {
-                                roleViewModel.selectRole(AppDeviceRole.UNSELECTED)
-                            }
-                        )
                     }
                 }
             }
@@ -168,6 +243,66 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_ARM_SOVEREIGN_MIC = "com.personalai.primary.EXTRA_ARM_SOVEREIGN_MIC"
+    }
+}
+
+@Composable
+private fun VaultLockShieldScreen(
+    errorMessage: String?,
+    onUnlockClick: () -> Unit
+) {
+    LaunchedEffect(Unit) {
+        onUnlockClick()
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(SecondMindColors.Canvas)
+            .padding(24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(72.dp)
+                    .clip(CircleShape)
+                    .background(SecondMindColors.PrimaryInk),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Lock,
+                    contentDescription = "Vault Locked",
+                    tint = Color.White,
+                    modifier = Modifier.size(34.dp)
+                )
+            }
+            Text(
+                text = "Sunbo Vault Locked",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+                color = SecondMindColors.PrimaryInk
+            )
+            Text(
+                text = "Your executive transcripts, memories, commitments, and SQLCipher database are encrypted.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = SecondMindColors.SecondaryInk,
+                textAlign = TextAlign.Center
+            )
+            errorMessage?.let { err ->
+                Text(
+                    text = err,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = SecondMindColors.CoralAlert,
+                    textAlign = TextAlign.Center
+                )
+            }
+            Button(onClick = onUnlockClick) {
+                Text("Unlock with Biometrics / PIN")
+            }
+        }
     }
 }
 
@@ -437,6 +572,7 @@ private fun SovereignVaultHost(
     onConsumeAutoArmMic: () -> Unit,
     onStartActivity: (Intent) -> Unit,
     onOpenRolePicker: () -> Unit,
+    onLockVaultNow: () -> Unit = {},
     viewModel: SovereignVaultViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -483,6 +619,66 @@ private fun SovereignVaultHost(
         AiBenchmarkScreen(onBack = { activeToolOverlay = null })
         return
     }
+    if (activeToolOverlay == "VOICE_PROFILES") {
+        VoiceProfilesScreen(
+            onBack = { activeToolOverlay = null },
+            onOpenModelManager = { activeToolOverlay = "MODEL_MANAGER" }
+        )
+        return
+    }
+    if (activeToolOverlay?.startsWith("MEETING_DETAIL:") == true) {
+        val sid = activeToolOverlay!!.removePrefix("MEETING_DETAIL:")
+        MeetingDetailScreen(
+            sessionId = sid,
+            onBack = { activeToolOverlay = null },
+            onOpenModelManager = { activeToolOverlay = "MODEL_MANAGER" },
+            onOpenVoiceProfiles = { activeToolOverlay = "VOICE_PROFILES" }
+        )
+        return
+    }
+    if (activeToolOverlay == "EXECUTIVE_DIRECTORY") {
+        ExecutiveDirectoryScreen(
+            onBack = { activeToolOverlay = null },
+            onOpenMeetingDetail = { sid -> activeToolOverlay = "MEETING_DETAIL:$sid" },
+            onOpenVoiceProfiles = { activeToolOverlay = "VOICE_PROFILES" }
+        )
+        return
+    }
+    var pendingExecutiveAsk by rememberSaveable { mutableStateOf<String?>(null) }
+    if (activeToolOverlay?.startsWith("EXECUTIVE_HUB:") == true) {
+        val tabIdx = activeToolOverlay!!.removePrefix("EXECUTIVE_HUB:").toIntOrNull() ?: 0
+        ExecutiveIntelligenceHubScreen(
+            initialTab = tabIdx,
+            onBack = { activeToolOverlay = null },
+            onOpenMeetingDetail = { sid -> activeToolOverlay = "MEETING_DETAIL:$sid" },
+            onOpenExecutiveDirectory = { activeToolOverlay = "EXECUTIVE_DIRECTORY" },
+            onAskAboutContext = { prompt ->
+                pendingExecutiveAsk = prompt
+                activeToolOverlay = null
+            }
+        )
+        return
+    }
+    if (activeToolOverlay == "DAILY_BRIEFING") {
+        DailyBriefingScreen(
+            onBack = { activeToolOverlay = null },
+            onOpenExecutiveHub = { tabIdx -> activeToolOverlay = "EXECUTIVE_HUB:$tabIdx" },
+            onOpenExecutiveDirectory = { activeToolOverlay = "EXECUTIVE_DIRECTORY" },
+            onOpenMeetingDetail = { sid -> activeToolOverlay = "MEETING_DETAIL:$sid" },
+            onAskAboutContext = { prompt ->
+                pendingExecutiveAsk = prompt
+                activeToolOverlay = null
+            }
+        )
+        return
+    }
+    if (activeToolOverlay == "PRIVACY_SECURITY") {
+        PrivacySecurityScreen(
+            onBack = { activeToolOverlay = null },
+            onLockVaultNow = onLockVaultNow
+        )
+        return
+    }
 
     SovereignVaultShell(
         uiState = uiState,
@@ -498,7 +694,22 @@ private fun SovereignVaultHost(
         onOpenAppSettings = {
             onStartActivity(viewModel.createAppDetailsIntent())
         },
-        onStartListening = viewModel::startListening,
+        onStartListening = { viewModel.startListening() },
+        onSelectCaptureMode = viewModel::setSelectedCaptureMode,
+        onStartListeningWithMode = { mode, title, category, participantsCsv, consentConfirmed ->
+            viewModel.startListening(mode, title, category, participantsCsv, consentConfirmed)
+        },
+        onReclassifyQuickCapture = viewModel::reclassifyQuickCaptureSession,
+        onDismissQuickCapturePrompt = viewModel::dismissQuickCaptureClassification,
+        onDismissCompletedMeeting = viewModel::dismissCompletedMeetingBanner,
+        onOpenMeetingDetail = { sid -> activeToolOverlay = "MEETING_DETAIL:$sid" },
+        onOpenVoiceProfiles = { activeToolOverlay = "VOICE_PROFILES" },
+        onOpenExecutiveDirectory = { activeToolOverlay = "EXECUTIVE_DIRECTORY" },
+        onOpenExecutiveHub = { tabIdx -> activeToolOverlay = "EXECUTIVE_HUB:$tabIdx" },
+        onOpenDailyBriefing = { activeToolOverlay = "DAILY_BRIEFING" },
+        onOpenPrivacySecurity = { activeToolOverlay = "PRIVACY_SECURITY" },
+        externalAskPrefill = pendingExecutiveAsk,
+        onConsumeExternalAskPrefill = { pendingExecutiveAsk = null },
         onPauseStandby = viewModel::pauseStandby,
         onResumeStandby = viewModel::resumeStandby,
         onStopListening = viewModel::stopListening,

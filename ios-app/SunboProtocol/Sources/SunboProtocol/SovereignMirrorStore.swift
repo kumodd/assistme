@@ -38,6 +38,69 @@ public struct MirrorDatabaseSnapshot: Sendable, Equatable {
     public let failedAsrCount: Int
     public let activeAudioChunkCount: Int
     public let activeAudioBytes: Int64
+    public let conversationSessions: [RemoteConversationSessionDto]
+    public let commitments: [RemoteCommitmentDto]
+    public let decisions: [RemoteDecisionDto]
+    public let opportunities: [RemoteOpportunityDto]
+    public let risks: [RemoteRiskDto]
+    public let financials: [RemoteFinancialDto]
+    public let openQuestions: [RemoteOpenQuestionDto]
+    public let people: [RemotePersonDto]
+    public let companies: [RemoteCompanyDto]
+    public let relationships: [RemoteRelationshipDto]
+    public let dailyBriefing: RemoteDailyBriefingDto?
+
+    public init(
+        segmentsWithTranscripts: [MirroredSegmentWithTranscript],
+        activeMemories: [RemoteMemoryDto],
+        archivedMemories: [RemoteMemoryDto],
+        topEntities: [RemoteEntityDto],
+        tasks: [RemoteTaskDto],
+        summaries: [RemoteSummaryDto],
+        askHistory: [RemoteAskAuditDto],
+        pendingOutboxCount: Int,
+        totalClipsCount: Int,
+        pendingAsrCount: Int,
+        failedAsrCount: Int,
+        activeAudioChunkCount: Int,
+        activeAudioBytes: Int64,
+        conversationSessions: [RemoteConversationSessionDto] = [],
+        commitments: [RemoteCommitmentDto] = [],
+        decisions: [RemoteDecisionDto] = [],
+        opportunities: [RemoteOpportunityDto] = [],
+        risks: [RemoteRiskDto] = [],
+        financials: [RemoteFinancialDto] = [],
+        openQuestions: [RemoteOpenQuestionDto] = [],
+        people: [RemotePersonDto] = [],
+        companies: [RemoteCompanyDto] = [],
+        relationships: [RemoteRelationshipDto] = [],
+        dailyBriefing: RemoteDailyBriefingDto? = nil
+    ) {
+        self.segmentsWithTranscripts = segmentsWithTranscripts
+        self.activeMemories = activeMemories
+        self.archivedMemories = archivedMemories
+        self.topEntities = topEntities
+        self.tasks = tasks
+        self.summaries = summaries
+        self.askHistory = askHistory
+        self.pendingOutboxCount = pendingOutboxCount
+        self.totalClipsCount = totalClipsCount
+        self.pendingAsrCount = pendingAsrCount
+        self.failedAsrCount = failedAsrCount
+        self.activeAudioChunkCount = activeAudioChunkCount
+        self.activeAudioBytes = activeAudioBytes
+        self.conversationSessions = conversationSessions
+        self.commitments = commitments
+        self.decisions = decisions
+        self.opportunities = opportunities
+        self.risks = risks
+        self.financials = financials
+        self.openQuestions = openQuestions
+        self.people = people
+        self.companies = companies
+        self.relationships = relationships
+        self.dailyBriefing = dailyBriefing
+    }
 
     public static let empty = MirrorDatabaseSnapshot(
         segmentsWithTranscripts: [],
@@ -54,6 +117,11 @@ public struct MirrorDatabaseSnapshot: Sendable, Equatable {
         activeAudioChunkCount: 0,
         activeAudioBytes: 0
     )
+}
+
+public enum DeltaApplyOutcome: Sendable, Equatable {
+    case applied
+    case skippedDuplicate
 }
 
 public enum MirrorStoreError: Error, LocalizedError {
@@ -106,8 +174,25 @@ public actor SovereignMirrorStore {
 
     // MARK: - Transactional Delta Sync Application
 
-    public func applyDeltaBundle(_ bundle: SovereignSyncDeltaBundle) throws {
+    @discardableResult
+    public func applyDeltaBundle(_ bundle: SovereignSyncDeltaBundle, payloadSha256: String? = nil) throws -> DeltaApplyOutcome {
         guard let db else { throw MirrorStoreError.sqlError("DB closed") }
+
+        // Duplicate synchronization prevention: if an identical incremental revision & digest was already committed, skip cleanly.
+        if !bundle.fullSnapshot && bundle.latestRevision > 0 {
+            let lastRevStr = try loadSyncMetadataValue(db, key: "last_applied_revision")
+            let lastDigest = try loadSyncMetadataValue(db, key: "last_applied_digest")
+            if let lastRevStr, Int64(lastRevStr) == bundle.latestRevision {
+                if let sha = payloadSha256, !sha.isEmpty {
+                    if lastDigest == sha {
+                        return .skippedDuplicate
+                    }
+                } else {
+                    return .skippedDuplicate
+                }
+            }
+        }
+
         try Self.execRaw(db, "BEGIN IMMEDIATE;")
         do {
             if bundle.fullSnapshot {
@@ -325,12 +410,30 @@ public actor SovereignMirrorStore {
                     try runStatement(db, "DELETE FROM ask_ai_audit WHERE queryId = ?;") { Self.bindText($0, 1, tomb.entityId) }
                 case "ASK_AUDIT_ALL":
                     try Self.execRaw(db, "DELETE FROM ask_ai_audit;")
+                case "COMMITMENT":
+                    try runStatement(db, "DELETE FROM commitments WHERE commitmentId = ?;") { Self.bindText($0, 1, tomb.entityId) }
+                case "DECISION":
+                    try runStatement(db, "DELETE FROM decisions WHERE decisionId = ?;") { Self.bindText($0, 1, tomb.entityId) }
+                case "OPPORTUNITY":
+                    try runStatement(db, "DELETE FROM opportunities WHERE opportunityId = ?;") { Self.bindText($0, 1, tomb.entityId) }
+                case "RISK":
+                    try runStatement(db, "DELETE FROM risks WHERE riskId = ?;") { Self.bindText($0, 1, tomb.entityId) }
+                case "PERSON":
+                    try runStatement(db, "DELETE FROM people WHERE personId = ?;") { Self.bindText($0, 1, tomb.entityId) }
+                case "COMPANY":
+                    try runStatement(db, "DELETE FROM companies WHERE companyId = ?;") { Self.bindText($0, 1, tomb.entityId) }
                 default:
                     break
                 }
             }
 
+            try applyExecutiveBundleLocked(db, bundle: bundle)
+            try saveSyncMetadataValue(db, key: "last_applied_revision", value: String(bundle.latestRevision))
+            try saveSyncMetadataValue(db, key: "last_applied_digest", value: payloadSha256 ?? "")
+            try saveSyncMetadataValue(db, key: "last_protocol_version", value: String(bundle.protocolVersion))
+
             try Self.execRaw(db, "COMMIT;")
+            return .applied
         } catch {
             try? Self.execRaw(db, "ROLLBACK;")
             throw error
@@ -351,6 +454,17 @@ public actor SovereignMirrorStore {
         let tasks = try loadTasks(db)
         let summaries = try loadSummaries(db, limit: 60)
         let askHistory = try loadAskHistory(db, limit: 40)
+        let conversationSessions = try loadConversationSessions(db, limit: 120)
+        let commitments = try loadCommitments(db, limit: 300)
+        let decisions = try loadDecisions(db, limit: 300)
+        let opportunities = try loadOpportunities(db, limit: 200)
+        let risks = try loadRisks(db, limit: 200)
+        let financials = try loadFinancials(db, limit: 200)
+        let openQuestions = try loadOpenQuestions(db, limit: 200)
+        let people = try loadPeople(db, limit: 300)
+        let companies = try loadCompanies(db, limit: 200)
+        let relationships = try loadRelationships(db, limit: 300)
+        let dailyBriefing = try loadDailyBriefing(db)
         let outboxCount = try queryScalarInt(db, "SELECT COUNT(*) FROM remote_mutation_outbox;")
         let totalClips = try queryScalarInt(db, "SELECT COUNT(*) FROM synced_segments;")
         let pendingAsr = try queryScalarInt(db, "SELECT COUNT(*) FROM synced_segments WHERE asrStatusName IN ('PENDING', 'PROCESSING');")
@@ -371,7 +485,18 @@ public actor SovereignMirrorStore {
             pendingAsrCount: pendingAsr,
             failedAsrCount: failedAsr,
             activeAudioChunkCount: activeChunks,
-            activeAudioBytes: activeBytes
+            activeAudioBytes: activeBytes,
+            conversationSessions: conversationSessions,
+            commitments: commitments,
+            decisions: decisions,
+            opportunities: opportunities,
+            risks: risks,
+            financials: financials,
+            openQuestions: openQuestions,
+            people: people,
+            companies: companies,
+            relationships: relationships,
+            dailyBriefing: dailyBriefing
         )
     }
 
@@ -549,6 +674,48 @@ public actor SovereignMirrorStore {
             try runStatement(db, "DELETE FROM ask_ai_audit WHERE queryId = ?;") { Self.bindText($0, 1, id) }
         case .clearAskHistory:
             try Self.execRaw(db, "DELETE FROM ask_ai_audit;")
+        case .updateCommitmentStatus:
+            guard let id = payload.entityId ?? payload.taskId else { return }
+            let status = payload.statusName ?? "COMPLETED"
+            let verification = payload.verificationStatusName ?? "USER_VERIFIED"
+            try runStatement(db, "UPDATE commitments SET statusName = ?, verificationStatusName = ?, updatedAtMs = ? WHERE commitmentId = ?;") {
+                Self.bindText($0, 1, status)
+                Self.bindText($0, 2, verification)
+                sqlite3_bind_int64($0, 3, now)
+                Self.bindText($0, 4, id)
+            }
+        case .updateDecisionStatus:
+            guard let id = payload.entityId else { return }
+            let status = payload.statusName ?? "DECIDED"
+            let attr = payload.attributionName ?? "DECISION"
+            let verification = payload.verificationStatusName ?? "USER_VERIFIED"
+            try runStatement(db, "UPDATE decisions SET statusName = ?, attributionTypeName = ?, verificationStatusName = ?, updatedAtMs = ? WHERE decisionId = ?;") {
+                Self.bindText($0, 1, status)
+                Self.bindText($0, 2, attr)
+                Self.bindText($0, 3, verification)
+                sqlite3_bind_int64($0, 4, now)
+                Self.bindText($0, 5, id)
+            }
+        case .updateOpportunityStage:
+            guard let id = payload.entityId else { return }
+            let stage = payload.stageName ?? "EXPLORING"
+            let verification = payload.verificationStatusName ?? "USER_VERIFIED"
+            try runStatement(db, "UPDATE opportunities SET stageName = ?, nextStep = COALESCE(?, nextStep), verificationStatusName = ?, updatedAtMs = ? WHERE opportunityId = ?;") {
+                Self.bindText($0, 1, stage)
+                Self.bindOptionalText($0, 2, payload.nextStep)
+                Self.bindText($0, 3, verification)
+                sqlite3_bind_int64($0, 4, now)
+                Self.bindText($0, 5, id)
+            }
+        case .markQuestionAnswered:
+            guard let id = payload.entityId else { return }
+            let answered: Int32 = (payload.statusName?.uppercased() == "OPEN") ? 0 : 1
+            try runStatement(db, "UPDATE open_questions SET isAnswered = ?, answerSummary = COALESCE(?, answerSummary), updatedAtMs = ? WHERE questionId = ?;") {
+                sqlite3_bind_int($0, 1, answered)
+                Self.bindOptionalText($0, 2, payload.content)
+                sqlite3_bind_int64($0, 3, now)
+                Self.bindText($0, 4, id)
+            }
         default:
             break
         }
@@ -634,6 +801,18 @@ public actor SovereignMirrorStore {
         try Self.execRaw(db, "DELETE FROM transcripts;")
         try Self.execRaw(db, "DELETE FROM synced_segments;")
         try Self.execRaw(db, "DELETE FROM synced_sessions;")
+        try Self.execRaw(db, "DELETE FROM conversation_sessions;")
+        try Self.execRaw(db, "DELETE FROM commitments;")
+        try Self.execRaw(db, "DELETE FROM decisions;")
+        try Self.execRaw(db, "DELETE FROM opportunities;")
+        try Self.execRaw(db, "DELETE FROM risks;")
+        try Self.execRaw(db, "DELETE FROM financial_records;")
+        try Self.execRaw(db, "DELETE FROM open_questions;")
+        try Self.execRaw(db, "DELETE FROM people;")
+        try Self.execRaw(db, "DELETE FROM companies;")
+        try Self.execRaw(db, "DELETE FROM relationships;")
+        try Self.execRaw(db, "DELETE FROM daily_briefing_cache;")
+        try Self.execRaw(db, "DELETE FROM sync_metadata;")
     }
 
     private func syncTranscriptFtsLocked(_ db: OpaquePointer, transcriptId: String, text: String, language: String) throws {
@@ -1023,8 +1202,753 @@ public actor SovereignMirrorStore {
             retryCount INTEGER NOT NULL DEFAULT 0,
             lastError TEXT
         );
+        CREATE TABLE IF NOT EXISTS conversation_sessions (
+            sessionId TEXT PRIMARY KEY NOT NULL,
+            captureModeName TEXT NOT NULL,
+            title TEXT NOT NULL,
+            category TEXT NOT NULL,
+            participantsCsv TEXT NOT NULL,
+            consentConfirmed INTEGER NOT NULL DEFAULT 1,
+            preserveAudio INTEGER NOT NULL DEFAULT 0,
+            summaryId TEXT,
+            diarizationStatusName TEXT NOT NULL,
+            diarizationNote TEXT NOT NULL,
+            createdAtMs INTEGER NOT NULL,
+            updatedAtMs INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS commitments (
+            commitmentId TEXT PRIMARY KEY NOT NULL,
+            ownerRoleName TEXT NOT NULL,
+            ownerName TEXT NOT NULL,
+            recipientName TEXT,
+            actionText TEXT NOT NULL,
+            dueAtMs INTEGER,
+            dueLabel TEXT,
+            statusName TEXT NOT NULL,
+            linkedTaskId TEXT,
+            sessionId TEXT NOT NULL,
+            sourceTranscriptId TEXT NOT NULL,
+            confidence REAL NOT NULL,
+            verificationStatusName TEXT NOT NULL,
+            createdAtMs INTEGER NOT NULL,
+            updatedAtMs INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS decisions (
+            decisionId TEXT PRIMARY KEY NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL,
+            ownerName TEXT,
+            participantsCsv TEXT NOT NULL,
+            supportingContext TEXT NOT NULL,
+            attributionTypeName TEXT NOT NULL,
+            statusName TEXT NOT NULL,
+            sessionId TEXT NOT NULL,
+            sourceTranscriptId TEXT NOT NULL,
+            decidedAtMs INTEGER NOT NULL,
+            confidence REAL NOT NULL,
+            verificationStatusName TEXT NOT NULL,
+            createdAtMs INTEGER NOT NULL,
+            updatedAtMs INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS opportunities (
+            opportunityId TEXT PRIMARY KEY NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL,
+            opportunityTypeName TEXT NOT NULL,
+            relatedEntityName TEXT,
+            potentialValueText TEXT,
+            nextStep TEXT,
+            stageName TEXT NOT NULL,
+            sessionId TEXT NOT NULL,
+            sourceTranscriptId TEXT NOT NULL,
+            confidence REAL NOT NULL,
+            verificationStatusName TEXT NOT NULL,
+            createdAtMs INTEGER NOT NULL,
+            updatedAtMs INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS risks (
+            riskId TEXT PRIMARY KEY NOT NULL,
+            description TEXT NOT NULL,
+            relatedEntityName TEXT,
+            severityName TEXT NOT NULL,
+            sessionId TEXT NOT NULL,
+            sourceTranscriptId TEXT NOT NULL,
+            confidence REAL NOT NULL,
+            verificationStatusName TEXT NOT NULL,
+            createdAtMs INTEGER NOT NULL,
+            updatedAtMs INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS financial_records (
+            financialId TEXT PRIMARY KEY NOT NULL,
+            metricTypeName TEXT NOT NULL,
+            amountValue REAL,
+            currency TEXT NOT NULL,
+            rawAmountText TEXT NOT NULL,
+            periodLabel TEXT,
+            relatedEntityName TEXT,
+            statementKindName TEXT NOT NULL,
+            originalStatement TEXT NOT NULL,
+            sessionId TEXT NOT NULL,
+            sourceTranscriptId TEXT NOT NULL,
+            confidence REAL NOT NULL,
+            verificationStatusName TEXT NOT NULL,
+            createdAtMs INTEGER NOT NULL,
+            updatedAtMs INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS open_questions (
+            questionId TEXT PRIMARY KEY NOT NULL,
+            questionText TEXT NOT NULL,
+            isAnswered INTEGER NOT NULL DEFAULT 0,
+            answerSummary TEXT,
+            responsibleName TEXT,
+            sessionId TEXT NOT NULL,
+            sourceTranscriptId TEXT NOT NULL,
+            confidence REAL NOT NULL,
+            verificationStatusName TEXT NOT NULL,
+            createdAtMs INTEGER NOT NULL,
+            updatedAtMs INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS people (
+            personId TEXT PRIMARY KEY NOT NULL,
+            canonicalName TEXT NOT NULL,
+            organization TEXT NOT NULL,
+            designation TEXT NOT NULL,
+            roleLabel TEXT NOT NULL,
+            relationshipToPrincipal TEXT NOT NULL,
+            isPrincipal INTEGER NOT NULL DEFAULT 0,
+            hasEnrolledVoice INTEGER NOT NULL DEFAULT 0,
+            mentionCount INTEGER NOT NULL,
+            lastInteractionAtMs INTEGER NOT NULL,
+            verificationStatusName TEXT NOT NULL,
+            updatedAtMs INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS companies (
+            companyId TEXT PRIMARY KEY NOT NULL,
+            canonicalName TEXT NOT NULL,
+            industry TEXT NOT NULL,
+            businessModel TEXT NOT NULL,
+            revenueSummary TEXT NOT NULL,
+            valuationSummary TEXT NOT NULL,
+            mentionCount INTEGER NOT NULL,
+            lastMentionedAtMs INTEGER NOT NULL,
+            verificationStatusName TEXT NOT NULL,
+            updatedAtMs INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS relationships (
+            relationshipId TEXT PRIMARY KEY NOT NULL,
+            fromEntityTypeName TEXT NOT NULL,
+            fromEntityId TEXT NOT NULL,
+            fromEntityName TEXT NOT NULL,
+            toEntityTypeName TEXT NOT NULL,
+            toEntityId TEXT NOT NULL,
+            toEntityName TEXT NOT NULL,
+            relationshipTypeName TEXT NOT NULL,
+            description TEXT NOT NULL,
+            confidence REAL NOT NULL,
+            updatedAtMs INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS daily_briefing_cache (
+            id TEXT PRIMARY KEY NOT NULL,
+            payloadJson TEXT NOT NULL,
+            generatedAtMs INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sync_metadata (
+            metaKey TEXT PRIMARY KEY NOT NULL,
+            metaValue TEXT NOT NULL
+        );
         """
         try execRaw(db, ddl)
+    }
+
+    // MARK: - Executive Intelligence Mirror Helpers
+
+    private func loadSyncMetadataValue(_ db: OpaquePointer, key: String) throws -> String? {
+        var val: String?
+        try queryRows(db, "SELECT metaValue FROM sync_metadata WHERE metaKey = ? LIMIT 1;") {
+            Self.bindText($0, 1, key)
+        } onRow: { stmt in
+            val = Self.colText(stmt, 0)
+        }
+        return val
+    }
+
+    private func saveSyncMetadataValue(_ db: OpaquePointer, key: String, value: String) throws {
+        try runStatement(db, "INSERT OR REPLACE INTO sync_metadata (metaKey, metaValue) VALUES (?, ?);") {
+            Self.bindText($0, 1, key)
+            Self.bindText($0, 2, value)
+        }
+    }
+
+    private func applyExecutiveBundleLocked(_ db: OpaquePointer, bundle: SovereignSyncDeltaBundle) throws {
+        for cs in bundle.conversationSessions {
+            try runStatement(
+                db,
+                """
+                INSERT OR REPLACE INTO conversation_sessions
+                (sessionId, captureModeName, title, category, participantsCsv, consentConfirmed,
+                 preserveAudio, summaryId, diarizationStatusName, diarizationNote, createdAtMs, updatedAtMs)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """
+            ) { stmt in
+                Self.bindText(stmt, 1, cs.sessionId)
+                Self.bindText(stmt, 2, cs.captureModeName)
+                Self.bindText(stmt, 3, cs.title)
+                Self.bindText(stmt, 4, cs.category)
+                Self.bindText(stmt, 5, cs.participantsCsv)
+                sqlite3_bind_int(stmt, 6, cs.consentConfirmed ? 1 : 0)
+                sqlite3_bind_int(stmt, 7, cs.preserveAudio ? 1 : 0)
+                Self.bindOptionalText(stmt, 8, cs.summaryId)
+                Self.bindText(stmt, 9, cs.diarizationStatusName)
+                Self.bindText(stmt, 10, cs.diarizationNote)
+                sqlite3_bind_int64(stmt, 11, cs.createdAtMs)
+                sqlite3_bind_int64(stmt, 12, cs.updatedAtMs)
+            }
+        }
+        for c in bundle.commitments {
+            try runStatement(
+                db,
+                """
+                INSERT OR REPLACE INTO commitments
+                (commitmentId, ownerRoleName, ownerName, recipientName, actionText, dueAtMs, dueLabel,
+                 statusName, linkedTaskId, sessionId, sourceTranscriptId, confidence, verificationStatusName, createdAtMs, updatedAtMs)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """
+            ) { stmt in
+                Self.bindText(stmt, 1, c.commitmentId)
+                Self.bindText(stmt, 2, c.ownerRoleName)
+                Self.bindText(stmt, 3, c.ownerName)
+                Self.bindOptionalText(stmt, 4, c.recipientName)
+                Self.bindText(stmt, 5, c.actionText)
+                Self.bindOptionalInt64(stmt, 6, c.dueAtMs)
+                Self.bindOptionalText(stmt, 7, c.dueLabel)
+                Self.bindText(stmt, 8, c.statusName)
+                Self.bindOptionalText(stmt, 9, c.linkedTaskId)
+                Self.bindText(stmt, 10, c.sessionId)
+                Self.bindText(stmt, 11, c.sourceTranscriptId)
+                sqlite3_bind_double(stmt, 12, Double(c.confidence))
+                Self.bindText(stmt, 13, c.verificationStatusName)
+                sqlite3_bind_int64(stmt, 14, c.createdAtMs)
+                sqlite3_bind_int64(stmt, 15, c.updatedAtMs)
+            }
+        }
+        for d in bundle.decisions {
+            try runStatement(
+                db,
+                """
+                INSERT OR REPLACE INTO decisions
+                (decisionId, title, description, ownerName, participantsCsv, supportingContext, attributionTypeName,
+                 statusName, sessionId, sourceTranscriptId, decidedAtMs, confidence, verificationStatusName, createdAtMs, updatedAtMs)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """
+            ) { stmt in
+                Self.bindText(stmt, 1, d.decisionId)
+                Self.bindText(stmt, 2, d.title)
+                Self.bindText(stmt, 3, d.description)
+                Self.bindOptionalText(stmt, 4, d.ownerName)
+                Self.bindText(stmt, 5, d.participantsCsv)
+                Self.bindText(stmt, 6, d.supportingContext)
+                Self.bindText(stmt, 7, d.attributionTypeName)
+                Self.bindText(stmt, 8, d.statusName)
+                Self.bindText(stmt, 9, d.sessionId)
+                Self.bindText(stmt, 10, d.sourceTranscriptId)
+                sqlite3_bind_int64(stmt, 11, d.decidedAtMs)
+                sqlite3_bind_double(stmt, 12, Double(d.confidence))
+                Self.bindText(stmt, 13, d.verificationStatusName)
+                sqlite3_bind_int64(stmt, 14, d.createdAtMs)
+                sqlite3_bind_int64(stmt, 15, d.updatedAtMs)
+            }
+        }
+        for o in bundle.opportunities {
+            try runStatement(
+                db,
+                """
+                INSERT OR REPLACE INTO opportunities
+                (opportunityId, title, description, opportunityTypeName, relatedEntityName, potentialValueText,
+                 nextStep, stageName, sessionId, sourceTranscriptId, confidence, verificationStatusName, createdAtMs, updatedAtMs)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """
+            ) { stmt in
+                Self.bindText(stmt, 1, o.opportunityId)
+                Self.bindText(stmt, 2, o.title)
+                Self.bindText(stmt, 3, o.description)
+                Self.bindText(stmt, 4, o.opportunityTypeName)
+                Self.bindOptionalText(stmt, 5, o.relatedEntityName)
+                Self.bindOptionalText(stmt, 6, o.potentialValueText)
+                Self.bindOptionalText(stmt, 7, o.nextStep)
+                Self.bindText(stmt, 8, o.stageName)
+                Self.bindText(stmt, 9, o.sessionId)
+                Self.bindText(stmt, 10, o.sourceTranscriptId)
+                sqlite3_bind_double(stmt, 11, Double(o.confidence))
+                Self.bindText(stmt, 12, o.verificationStatusName)
+                sqlite3_bind_int64(stmt, 13, o.createdAtMs)
+                sqlite3_bind_int64(stmt, 14, o.updatedAtMs)
+            }
+        }
+        for r in bundle.risks {
+            try runStatement(
+                db,
+                """
+                INSERT OR REPLACE INTO risks
+                (riskId, description, relatedEntityName, severityName, sessionId, sourceTranscriptId,
+                 confidence, verificationStatusName, createdAtMs, updatedAtMs)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """
+            ) { stmt in
+                Self.bindText(stmt, 1, r.riskId)
+                Self.bindText(stmt, 2, r.description)
+                Self.bindOptionalText(stmt, 3, r.relatedEntityName)
+                Self.bindText(stmt, 4, r.severityName)
+                Self.bindText(stmt, 5, r.sessionId)
+                Self.bindText(stmt, 6, r.sourceTranscriptId)
+                sqlite3_bind_double(stmt, 7, Double(r.confidence))
+                Self.bindText(stmt, 8, r.verificationStatusName)
+                sqlite3_bind_int64(stmt, 9, r.createdAtMs)
+                sqlite3_bind_int64(stmt, 10, r.updatedAtMs)
+            }
+        }
+        for f in bundle.financials {
+            try runStatement(
+                db,
+                """
+                INSERT OR REPLACE INTO financial_records
+                (financialId, metricTypeName, amountValue, currency, rawAmountText, periodLabel, relatedEntityName,
+                 statementKindName, originalStatement, sessionId, sourceTranscriptId, confidence, verificationStatusName, createdAtMs, updatedAtMs)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """
+            ) { stmt in
+                Self.bindText(stmt, 1, f.financialId)
+                Self.bindText(stmt, 2, f.metricTypeName)
+                if let av = f.amountValue { sqlite3_bind_double(stmt, 3, av) } else { sqlite3_bind_null(stmt, 3) }
+                Self.bindText(stmt, 4, f.currency)
+                Self.bindText(stmt, 5, f.rawAmountText)
+                Self.bindOptionalText(stmt, 6, f.periodLabel)
+                Self.bindOptionalText(stmt, 7, f.relatedEntityName)
+                Self.bindText(stmt, 8, f.statementKindName)
+                Self.bindText(stmt, 9, f.originalStatement)
+                Self.bindText(stmt, 10, f.sessionId)
+                Self.bindText(stmt, 11, f.sourceTranscriptId)
+                sqlite3_bind_double(stmt, 12, Double(f.confidence))
+                Self.bindText(stmt, 13, f.verificationStatusName)
+                sqlite3_bind_int64(stmt, 14, f.createdAtMs)
+                sqlite3_bind_int64(stmt, 15, f.updatedAtMs)
+            }
+        }
+        for q in bundle.openQuestions {
+            try runStatement(
+                db,
+                """
+                INSERT OR REPLACE INTO open_questions
+                (questionId, questionText, isAnswered, answerSummary, responsibleName, sessionId,
+                 sourceTranscriptId, confidence, verificationStatusName, createdAtMs, updatedAtMs)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """
+            ) { stmt in
+                Self.bindText(stmt, 1, q.questionId)
+                Self.bindText(stmt, 2, q.questionText)
+                sqlite3_bind_int(stmt, 3, q.isAnswered ? 1 : 0)
+                Self.bindOptionalText(stmt, 4, q.answerSummary)
+                Self.bindOptionalText(stmt, 5, q.responsibleName)
+                Self.bindText(stmt, 6, q.sessionId)
+                Self.bindText(stmt, 7, q.sourceTranscriptId)
+                sqlite3_bind_double(stmt, 8, Double(q.confidence))
+                Self.bindText(stmt, 9, q.verificationStatusName)
+                sqlite3_bind_int64(stmt, 10, q.createdAtMs)
+                sqlite3_bind_int64(stmt, 11, q.updatedAtMs)
+            }
+        }
+        for p in bundle.people {
+            try runStatement(
+                db,
+                """
+                INSERT OR REPLACE INTO people
+                (personId, canonicalName, organization, designation, roleLabel, relationshipToPrincipal,
+                 isPrincipal, hasEnrolledVoice, mentionCount, lastInteractionAtMs, verificationStatusName, updatedAtMs)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """
+            ) { stmt in
+                Self.bindText(stmt, 1, p.personId)
+                Self.bindText(stmt, 2, p.canonicalName)
+                Self.bindText(stmt, 3, p.organization)
+                Self.bindText(stmt, 4, p.designation)
+                Self.bindText(stmt, 5, p.roleLabel)
+                Self.bindText(stmt, 6, p.relationshipToPrincipal)
+                sqlite3_bind_int(stmt, 7, p.isPrincipal ? 1 : 0)
+                sqlite3_bind_int(stmt, 8, p.hasEnrolledVoice ? 1 : 0)
+                sqlite3_bind_int(stmt, 9, Int32(p.mentionCount))
+                sqlite3_bind_int64(stmt, 10, p.lastInteractionAtMs)
+                Self.bindText(stmt, 11, p.verificationStatusName)
+                sqlite3_bind_int64(stmt, 12, p.updatedAtMs)
+            }
+        }
+        for c in bundle.companies {
+            try runStatement(
+                db,
+                """
+                INSERT OR REPLACE INTO companies
+                (companyId, canonicalName, industry, businessModel, revenueSummary, valuationSummary,
+                 mentionCount, lastMentionedAtMs, verificationStatusName, updatedAtMs)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """
+            ) { stmt in
+                Self.bindText(stmt, 1, c.companyId)
+                Self.bindText(stmt, 2, c.canonicalName)
+                Self.bindText(stmt, 3, c.industry)
+                Self.bindText(stmt, 4, c.businessModel)
+                Self.bindText(stmt, 5, c.revenueSummary)
+                Self.bindText(stmt, 6, c.valuationSummary)
+                sqlite3_bind_int(stmt, 7, Int32(c.mentionCount))
+                sqlite3_bind_int64(stmt, 8, c.lastMentionedAtMs)
+                Self.bindText(stmt, 9, c.verificationStatusName)
+                sqlite3_bind_int64(stmt, 10, c.updatedAtMs)
+            }
+        }
+        for r in bundle.relationships {
+            try runStatement(
+                db,
+                """
+                INSERT OR REPLACE INTO relationships
+                (relationshipId, fromEntityTypeName, fromEntityId, fromEntityName, toEntityTypeName,
+                 toEntityId, toEntityName, relationshipTypeName, description, confidence, updatedAtMs)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """
+            ) { stmt in
+                Self.bindText(stmt, 1, r.relationshipId)
+                Self.bindText(stmt, 2, r.fromEntityTypeName)
+                Self.bindText(stmt, 3, r.fromEntityId)
+                Self.bindText(stmt, 4, r.fromEntityName)
+                Self.bindText(stmt, 5, r.toEntityTypeName)
+                Self.bindText(stmt, 6, r.toEntityId)
+                Self.bindText(stmt, 7, r.toEntityName)
+                Self.bindText(stmt, 8, r.relationshipTypeName)
+                Self.bindText(stmt, 9, r.description)
+                sqlite3_bind_double(stmt, 10, Double(r.confidence))
+                sqlite3_bind_int64(stmt, 11, r.updatedAtMs)
+            }
+        }
+        if let brief = bundle.dailyBriefing, let data = try? JSONEncoder().encode(brief),
+           let jsonStr = String(data: data, encoding: .utf8) {
+            try runStatement(
+                db,
+                "INSERT OR REPLACE INTO daily_briefing_cache (id, payloadJson, generatedAtMs) VALUES ('latest', ?, ?);"
+            ) { stmt in
+                Self.bindText(stmt, 1, jsonStr)
+                sqlite3_bind_int64(stmt, 2, brief.generatedAtMs)
+            }
+        }
+    }
+
+    private func loadConversationSessions(_ db: OpaquePointer, limit: Int) throws -> [RemoteConversationSessionDto] {
+        var list: [RemoteConversationSessionDto] = []
+        try queryRows(
+            db,
+            """
+            SELECT sessionId, captureModeName, title, category, participantsCsv, consentConfirmed,
+                   preserveAudio, summaryId, diarizationStatusName, diarizationNote, createdAtMs, updatedAtMs
+            FROM conversation_sessions ORDER BY updatedAtMs DESC LIMIT ?;
+            """
+        ) { sqlite3_bind_int($0, 1, Int32(limit)) } onRow: { stmt in
+            list.append(
+                RemoteConversationSessionDto(
+                    sessionId: Self.colText(stmt, 0),
+                    captureModeName: Self.colText(stmt, 1),
+                    title: Self.colText(stmt, 2),
+                    category: Self.colText(stmt, 3),
+                    participantsCsv: Self.colText(stmt, 4),
+                    consentConfirmed: sqlite3_column_int(stmt, 5) != 0,
+                    preserveAudio: sqlite3_column_int(stmt, 6) != 0,
+                    summaryId: Self.colOptionalText(stmt, 7),
+                    diarizationStatusName: Self.colText(stmt, 8),
+                    diarizationNote: Self.colText(stmt, 9),
+                    createdAtMs: sqlite3_column_int64(stmt, 10),
+                    updatedAtMs: sqlite3_column_int64(stmt, 11)
+                )
+            )
+        }
+        return list
+    }
+
+    private func loadCommitments(_ db: OpaquePointer, limit: Int) throws -> [RemoteCommitmentDto] {
+        var list: [RemoteCommitmentDto] = []
+        try queryRows(
+            db,
+            """
+            SELECT commitmentId, ownerRoleName, ownerName, recipientName, actionText, dueAtMs, dueLabel,
+                   statusName, linkedTaskId, sessionId, sourceTranscriptId, confidence, verificationStatusName, createdAtMs, updatedAtMs
+            FROM commitments ORDER BY CASE statusName WHEN 'OVERDUE' THEN 0 WHEN 'PENDING' THEN 1 ELSE 2 END, COALESCE(dueAtMs, 9223372036854775807) ASC, updatedAtMs DESC LIMIT ?;
+            """
+        ) { sqlite3_bind_int($0, 1, Int32(limit)) } onRow: { stmt in
+            list.append(
+                RemoteCommitmentDto(
+                    commitmentId: Self.colText(stmt, 0),
+                    ownerRoleName: Self.colText(stmt, 1),
+                    ownerName: Self.colText(stmt, 2),
+                    recipientName: Self.colOptionalText(stmt, 3),
+                    actionText: Self.colText(stmt, 4),
+                    dueAtMs: Self.colOptionalInt64(stmt, 5),
+                    dueLabel: Self.colOptionalText(stmt, 6),
+                    statusName: Self.colText(stmt, 7),
+                    linkedTaskId: Self.colOptionalText(stmt, 8),
+                    sessionId: Self.colText(stmt, 9),
+                    sourceTranscriptId: Self.colText(stmt, 10),
+                    confidence: Float(sqlite3_column_double(stmt, 11)),
+                    verificationStatusName: Self.colText(stmt, 12),
+                    createdAtMs: sqlite3_column_int64(stmt, 13),
+                    updatedAtMs: sqlite3_column_int64(stmt, 14)
+                )
+            )
+        }
+        return list
+    }
+
+    private func loadDecisions(_ db: OpaquePointer, limit: Int) throws -> [RemoteDecisionDto] {
+        var list: [RemoteDecisionDto] = []
+        try queryRows(
+            db,
+            """
+            SELECT decisionId, title, description, ownerName, participantsCsv, supportingContext, attributionTypeName,
+                   statusName, sessionId, sourceTranscriptId, decidedAtMs, confidence, verificationStatusName, createdAtMs, updatedAtMs
+            FROM decisions ORDER BY decidedAtMs DESC LIMIT ?;
+            """
+        ) { sqlite3_bind_int($0, 1, Int32(limit)) } onRow: { stmt in
+            list.append(
+                RemoteDecisionDto(
+                    decisionId: Self.colText(stmt, 0),
+                    title: Self.colText(stmt, 1),
+                    description: Self.colText(stmt, 2),
+                    ownerName: Self.colOptionalText(stmt, 3),
+                    participantsCsv: Self.colText(stmt, 4),
+                    supportingContext: Self.colText(stmt, 5),
+                    attributionTypeName: Self.colText(stmt, 6),
+                    statusName: Self.colText(stmt, 7),
+                    sessionId: Self.colText(stmt, 8),
+                    sourceTranscriptId: Self.colText(stmt, 9),
+                    decidedAtMs: sqlite3_column_int64(stmt, 10),
+                    confidence: Float(sqlite3_column_double(stmt, 11)),
+                    verificationStatusName: Self.colText(stmt, 12),
+                    createdAtMs: sqlite3_column_int64(stmt, 13),
+                    updatedAtMs: sqlite3_column_int64(stmt, 14)
+                )
+            )
+        }
+        return list
+    }
+
+    private func loadOpportunities(_ db: OpaquePointer, limit: Int) throws -> [RemoteOpportunityDto] {
+        var list: [RemoteOpportunityDto] = []
+        try queryRows(
+            db,
+            """
+            SELECT opportunityId, title, description, opportunityTypeName, relatedEntityName, potentialValueText,
+                   nextStep, stageName, sessionId, sourceTranscriptId, confidence, verificationStatusName, createdAtMs, updatedAtMs
+            FROM opportunities ORDER BY updatedAtMs DESC LIMIT ?;
+            """
+        ) { sqlite3_bind_int($0, 1, Int32(limit)) } onRow: { stmt in
+            list.append(
+                RemoteOpportunityDto(
+                    opportunityId: Self.colText(stmt, 0),
+                    title: Self.colText(stmt, 1),
+                    description: Self.colText(stmt, 2),
+                    opportunityTypeName: Self.colText(stmt, 3),
+                    relatedEntityName: Self.colOptionalText(stmt, 4),
+                    potentialValueText: Self.colOptionalText(stmt, 5),
+                    nextStep: Self.colOptionalText(stmt, 6),
+                    stageName: Self.colText(stmt, 7),
+                    sessionId: Self.colText(stmt, 8),
+                    sourceTranscriptId: Self.colText(stmt, 9),
+                    confidence: Float(sqlite3_column_double(stmt, 10)),
+                    verificationStatusName: Self.colText(stmt, 11),
+                    createdAtMs: sqlite3_column_int64(stmt, 12),
+                    updatedAtMs: sqlite3_column_int64(stmt, 13)
+                )
+            )
+        }
+        return list
+    }
+
+    private func loadRisks(_ db: OpaquePointer, limit: Int) throws -> [RemoteRiskDto] {
+        var list: [RemoteRiskDto] = []
+        try queryRows(
+            db,
+            """
+            SELECT riskId, description, relatedEntityName, severityName, sessionId, sourceTranscriptId,
+                   confidence, verificationStatusName, createdAtMs, updatedAtMs
+            FROM risks ORDER BY updatedAtMs DESC LIMIT ?;
+            """
+        ) { sqlite3_bind_int($0, 1, Int32(limit)) } onRow: { stmt in
+            list.append(
+                RemoteRiskDto(
+                    riskId: Self.colText(stmt, 0),
+                    description: Self.colText(stmt, 1),
+                    relatedEntityName: Self.colOptionalText(stmt, 2),
+                    severityName: Self.colText(stmt, 3),
+                    sessionId: Self.colText(stmt, 4),
+                    sourceTranscriptId: Self.colText(stmt, 5),
+                    confidence: Float(sqlite3_column_double(stmt, 6)),
+                    verificationStatusName: Self.colText(stmt, 7),
+                    createdAtMs: sqlite3_column_int64(stmt, 8),
+                    updatedAtMs: sqlite3_column_int64(stmt, 9)
+                )
+            )
+        }
+        return list
+    }
+
+    private func loadFinancials(_ db: OpaquePointer, limit: Int) throws -> [RemoteFinancialDto] {
+        var list: [RemoteFinancialDto] = []
+        try queryRows(
+            db,
+            """
+            SELECT financialId, metricTypeName, amountValue, currency, rawAmountText, periodLabel, relatedEntityName,
+                   statementKindName, originalStatement, sessionId, sourceTranscriptId, confidence, verificationStatusName, createdAtMs, updatedAtMs
+            FROM financial_records ORDER BY updatedAtMs DESC LIMIT ?;
+            """
+        ) { sqlite3_bind_int($0, 1, Int32(limit)) } onRow: { stmt in
+            list.append(
+                RemoteFinancialDto(
+                    financialId: Self.colText(stmt, 0),
+                    metricTypeName: Self.colText(stmt, 1),
+                    amountValue: sqlite3_column_type(stmt, 2) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 2),
+                    currency: Self.colText(stmt, 3),
+                    rawAmountText: Self.colText(stmt, 4),
+                    periodLabel: Self.colOptionalText(stmt, 5),
+                    relatedEntityName: Self.colOptionalText(stmt, 6),
+                    statementKindName: Self.colText(stmt, 7),
+                    originalStatement: Self.colText(stmt, 8),
+                    sessionId: Self.colText(stmt, 9),
+                    sourceTranscriptId: Self.colText(stmt, 10),
+                    confidence: Float(sqlite3_column_double(stmt, 11)),
+                    verificationStatusName: Self.colText(stmt, 12),
+                    createdAtMs: sqlite3_column_int64(stmt, 13),
+                    updatedAtMs: sqlite3_column_int64(stmt, 14)
+                )
+            )
+        }
+        return list
+    }
+
+    private func loadOpenQuestions(_ db: OpaquePointer, limit: Int) throws -> [RemoteOpenQuestionDto] {
+        var list: [RemoteOpenQuestionDto] = []
+        try queryRows(
+            db,
+            """
+            SELECT questionId, questionText, isAnswered, answerSummary, responsibleName, sessionId,
+                   sourceTranscriptId, confidence, verificationStatusName, createdAtMs, updatedAtMs
+            FROM open_questions ORDER BY isAnswered ASC, updatedAtMs DESC LIMIT ?;
+            """
+        ) { sqlite3_bind_int($0, 1, Int32(limit)) } onRow: { stmt in
+            list.append(
+                RemoteOpenQuestionDto(
+                    questionId: Self.colText(stmt, 0),
+                    questionText: Self.colText(stmt, 1),
+                    isAnswered: sqlite3_column_int(stmt, 2) != 0,
+                    answerSummary: Self.colOptionalText(stmt, 3),
+                    responsibleName: Self.colOptionalText(stmt, 4),
+                    sessionId: Self.colText(stmt, 5),
+                    sourceTranscriptId: Self.colText(stmt, 6),
+                    confidence: Float(sqlite3_column_double(stmt, 7)),
+                    verificationStatusName: Self.colText(stmt, 8),
+                    createdAtMs: sqlite3_column_int64(stmt, 9),
+                    updatedAtMs: sqlite3_column_int64(stmt, 10)
+                )
+            )
+        }
+        return list
+    }
+
+    private func loadPeople(_ db: OpaquePointer, limit: Int) throws -> [RemotePersonDto] {
+        var list: [RemotePersonDto] = []
+        try queryRows(
+            db,
+            """
+            SELECT personId, canonicalName, organization, designation, roleLabel, relationshipToPrincipal,
+                   isPrincipal, hasEnrolledVoice, mentionCount, lastInteractionAtMs, verificationStatusName, updatedAtMs
+            FROM people ORDER BY isPrincipal DESC, mentionCount DESC, lastInteractionAtMs DESC LIMIT ?;
+            """
+        ) { sqlite3_bind_int($0, 1, Int32(limit)) } onRow: { stmt in
+            list.append(
+                RemotePersonDto(
+                    personId: Self.colText(stmt, 0),
+                    canonicalName: Self.colText(stmt, 1),
+                    organization: Self.colText(stmt, 2),
+                    designation: Self.colText(stmt, 3),
+                    roleLabel: Self.colText(stmt, 4),
+                    relationshipToPrincipal: Self.colText(stmt, 5),
+                    isPrincipal: sqlite3_column_int(stmt, 6) != 0,
+                    hasEnrolledVoice: sqlite3_column_int(stmt, 7) != 0,
+                    mentionCount: Int(sqlite3_column_int(stmt, 8)),
+                    lastInteractionAtMs: sqlite3_column_int64(stmt, 9),
+                    verificationStatusName: Self.colText(stmt, 10),
+                    updatedAtMs: sqlite3_column_int64(stmt, 11)
+                )
+            )
+        }
+        return list
+    }
+
+    private func loadCompanies(_ db: OpaquePointer, limit: Int) throws -> [RemoteCompanyDto] {
+        var list: [RemoteCompanyDto] = []
+        try queryRows(
+            db,
+            """
+            SELECT companyId, canonicalName, industry, businessModel, revenueSummary, valuationSummary,
+                   mentionCount, lastMentionedAtMs, verificationStatusName, updatedAtMs
+            FROM companies ORDER BY mentionCount DESC, lastMentionedAtMs DESC LIMIT ?;
+            """
+        ) { sqlite3_bind_int($0, 1, Int32(limit)) } onRow: { stmt in
+            list.append(
+                RemoteCompanyDto(
+                    companyId: Self.colText(stmt, 0),
+                    canonicalName: Self.colText(stmt, 1),
+                    industry: Self.colText(stmt, 2),
+                    businessModel: Self.colText(stmt, 3),
+                    revenueSummary: Self.colText(stmt, 4),
+                    valuationSummary: Self.colText(stmt, 5),
+                    mentionCount: Int(sqlite3_column_int(stmt, 6)),
+                    lastMentionedAtMs: sqlite3_column_int64(stmt, 7),
+                    verificationStatusName: Self.colText(stmt, 8),
+                    updatedAtMs: sqlite3_column_int64(stmt, 9)
+                )
+            )
+        }
+        return list
+    }
+
+    private func loadRelationships(_ db: OpaquePointer, limit: Int) throws -> [RemoteRelationshipDto] {
+        var list: [RemoteRelationshipDto] = []
+        try queryRows(
+            db,
+            """
+            SELECT relationshipId, fromEntityTypeName, fromEntityId, fromEntityName, toEntityTypeName,
+                   toEntityId, toEntityName, relationshipTypeName, description, confidence, updatedAtMs
+            FROM relationships ORDER BY updatedAtMs DESC LIMIT ?;
+            """
+        ) { sqlite3_bind_int($0, 1, Int32(limit)) } onRow: { stmt in
+            list.append(
+                RemoteRelationshipDto(
+                    relationshipId: Self.colText(stmt, 0),
+                    fromEntityTypeName: Self.colText(stmt, 1),
+                    fromEntityId: Self.colText(stmt, 2),
+                    fromEntityName: Self.colText(stmt, 3),
+                    toEntityTypeName: Self.colText(stmt, 4),
+                    toEntityId: Self.colText(stmt, 5),
+                    toEntityName: Self.colText(stmt, 6),
+                    relationshipTypeName: Self.colText(stmt, 7),
+                    description: Self.colText(stmt, 8),
+                    confidence: Float(sqlite3_column_double(stmt, 9)),
+                    updatedAtMs: sqlite3_column_int64(stmt, 10)
+                )
+            )
+        }
+        return list
+    }
+
+    private func loadDailyBriefing(_ db: OpaquePointer) throws -> RemoteDailyBriefingDto? {
+        var rawJson: String?
+        try queryRows(db, "SELECT payloadJson FROM daily_briefing_cache WHERE id = 'latest' LIMIT 1;") { _ in } onRow: { stmt in
+            rawJson = Self.colText(stmt, 0)
+        }
+        guard let rawJson, let data = rawJson.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(RemoteDailyBriefingDto.self, from: data)
     }
 
     private static func buildFts5PrefixQuery(_ raw: String) -> String {

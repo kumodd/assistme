@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -63,7 +64,12 @@ data class PrimaryAppSettings(
     val autoExtractMemory: Boolean = true,
     val lastSyncedSequence: Long = 0L,
     val cachedProductivityBrief: String? = null,
-    val cachedProductivityBriefAtMs: Long = 0L
+    val cachedProductivityBriefAtMs: Long = 0L,
+    val speakerIdentifiedThreshold: Float = 0.72f,
+    val speakerSuggestedThreshold: Float = 0.58f,
+    val speakerClusterThreshold: Float = 0.50f,
+    val appLockEnabled: Boolean = false,
+    val appLockTimeoutSeconds: Int = 60
 )
 
 @Singleton
@@ -90,6 +96,11 @@ class PrimarySettingsRepository @Inject constructor(
         val LAST_SYNCED_SEQ = longPreferencesKey("last_synced_seq")
         val CACHED_BRIEF_TEXT = stringPreferencesKey("cached_productivity_brief_text")
         val CACHED_BRIEF_AT_MS = longPreferencesKey("cached_productivity_brief_at_ms")
+        val SPEAKER_IDENTIFIED_THRESHOLD = floatPreferencesKey("speaker_identified_threshold")
+        val SPEAKER_SUGGESTED_THRESHOLD = floatPreferencesKey("speaker_suggested_threshold")
+        val SPEAKER_CLUSTER_THRESHOLD = floatPreferencesKey("speaker_cluster_threshold")
+        val APP_LOCK_ENABLED = booleanPreferencesKey("app_lock_enabled")
+        val APP_LOCK_TIMEOUT_SECONDS = intPreferencesKey("app_lock_timeout_seconds")
     }
 
     val settingsFlow: Flow<PrimaryAppSettings> = context.primaryDataStore.data.map { prefs ->
@@ -130,7 +141,12 @@ class PrimarySettingsRepository @Inject constructor(
             autoExtractMemory = prefs[Keys.AUTO_EXTRACT_MEMORY] ?: true,
             lastSyncedSequence = prefs[Keys.LAST_SYNCED_SEQ] ?: 0L,
             cachedProductivityBrief = prefs[Keys.CACHED_BRIEF_TEXT]?.takeIf { it.isNotBlank() },
-            cachedProductivityBriefAtMs = prefs[Keys.CACHED_BRIEF_AT_MS] ?: 0L
+            cachedProductivityBriefAtMs = prefs[Keys.CACHED_BRIEF_AT_MS] ?: 0L,
+            speakerIdentifiedThreshold = (prefs[Keys.SPEAKER_IDENTIFIED_THRESHOLD] ?: 0.72f).coerceIn(0.55f, 0.95f),
+            speakerSuggestedThreshold = (prefs[Keys.SPEAKER_SUGGESTED_THRESHOLD] ?: 0.58f).coerceIn(0.40f, 0.85f),
+            speakerClusterThreshold = (prefs[Keys.SPEAKER_CLUSTER_THRESHOLD] ?: 0.50f).coerceIn(0.30f, 0.80f),
+            appLockEnabled = prefs[Keys.APP_LOCK_ENABLED] ?: false,
+            appLockTimeoutSeconds = (prefs[Keys.APP_LOCK_TIMEOUT_SECONDS] ?: 60).coerceIn(0, 3600)
         )
     }
 
@@ -225,5 +241,28 @@ class PrimarySettingsRepository @Inject constructor(
                 prefs[Keys.CACHED_BRIEF_AT_MS] = System.currentTimeMillis()
             }
         }
+    }
+
+    suspend fun setSpeakerMatchThresholds(identified: Float, suggested: Float) {
+        val safeIdent = identified.coerceIn(0.55f, 0.95f)
+        val safeSugg = suggested.coerceIn(0.40f, minOf(0.85f, safeIdent - 0.04f))
+        context.primaryDataStore.edit { prefs ->
+            prefs[Keys.SPEAKER_IDENTIFIED_THRESHOLD] = safeIdent
+            prefs[Keys.SPEAKER_SUGGESTED_THRESHOLD] = safeSugg
+        }
+    }
+
+    suspend fun setSpeakerClusterThreshold(threshold: Float) {
+        context.primaryDataStore.edit { prefs ->
+            prefs[Keys.SPEAKER_CLUSTER_THRESHOLD] = threshold.coerceIn(0.30f, 0.80f)
+        }
+    }
+
+    suspend fun setAppLockEnabled(enabled: Boolean) {
+        context.primaryDataStore.edit { it[Keys.APP_LOCK_ENABLED] = enabled }
+    }
+
+    suspend fun setAppLockTimeoutSeconds(seconds: Int) {
+        context.primaryDataStore.edit { it[Keys.APP_LOCK_TIMEOUT_SECONDS] = seconds.coerceIn(0, 3600) }
     }
 }

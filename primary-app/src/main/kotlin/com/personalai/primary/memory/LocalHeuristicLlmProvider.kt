@@ -176,24 +176,35 @@ class LocalHeuristicLlmProvider @Inject constructor() : LlmProvider {
     ): Result<String> {
         if (sources.isEmpty()) {
             return Result.success(
-                "I couldn't find any recorded conversations or saved memories matching \"$question\". No facts were invented."
+                "I couldn't find any recorded conversations or structured evidence matching \"$question\". No facts were invented."
             )
         }
 
         val answer = buildString {
-            appendLine("Based on your recorded conversations and memories:")
+            appendLine("Based on your stored executive evidence and recordings:")
             appendLine()
-            sources.take(6).forEach { src ->
-                val certaintySuffix = when (src.certaintyLevel) {
-                    CertaintyLevel.UNCERTAIN -> " *(uncertain extraction)*"
-                    CertaintyLevel.INFERRED_MEDIUM -> " *(inferred)*"
-                    else -> ""
+            sources.take(7).forEach { src ->
+                val qualifier = src.verificationLabel?.takeIf { it.isNotBlank() }?.let { " *($it)*" }
+                    ?: when (src.certaintyLevel) {
+                        CertaintyLevel.UNCERTAIN -> " *(uncertain extraction)*"
+                        CertaintyLevel.INFERRED_MEDIUM -> " *(inferred)*"
+                        else -> ""
+                    }
+                val typePrefix = src.recordType?.takeIf { it.isNotBlank() }?.let { "[$it] " }
+                    ?: src.category?.let { "[${it.name}] " }
+                    ?: ""
+                appendLine("- **[${src.citationTag} | ${src.formattedTime}]** $typePrefix${src.text}$qualifier")
+                val provenanceParts = buildList {
+                    src.sourceLabel?.takeIf { it.isNotBlank() }?.let { add("Source: $it") }
+                    src.speakerLabel?.takeIf { it.isNotBlank() }?.let { add("Speaker: $it") }
+                    src.relativeTimestampLabel?.takeIf { it.isNotBlank() }?.let { add("At: $it") }
                 }
-                val catPrefix = src.category?.let { "[${it.name}] " } ?: ""
-                appendLine("- **[${src.citationTag} | ${src.formattedTime}]** $catPrefix${src.text}$certaintySuffix")
+                if (provenanceParts.isNotEmpty()) {
+                    appendLine("  *${provenanceParts.joinToString(" • ")}*")
+                }
             }
             appendLine()
-            append("Tap any cited source below to inspect the original transcript and audio.")
+            append("Tap any cited source below to inspect the original meeting, transcript, or Vault record.")
         }
         return Result.success(answer)
     }

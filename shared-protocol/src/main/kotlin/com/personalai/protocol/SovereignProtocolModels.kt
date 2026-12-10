@@ -12,7 +12,11 @@ enum class SovereignCaptureAction {
 
 @Serializable
 data class SovereignCaptureControlPayload(
-    val action: SovereignCaptureAction
+    val action: SovereignCaptureAction,
+    val captureModeName: String? = null,
+    val meetingTitle: String? = null,
+    val meetingCategory: String? = null,
+    val participantsCsv: String? = null
 )
 
 @Serializable
@@ -76,7 +80,9 @@ data class SovereignLiveStatusPayload(
     val activeAudioChunkCount: Int = 0,
     val activeAudioBytes: Long = 0L,
     val vaultRevision: Long = 0L,
-    val timestampMs: Long = 0L
+    val timestampMs: Long = 0L,
+    val activeCaptureModeName: String? = null,
+    val activeCaptureTitle: String? = null
 )
 
 @Serializable
@@ -132,7 +138,13 @@ data class SovereignCitedSourceDto(
     val title: String,
     val snippet: String,
     val timestampMs: Long,
-    val certainty: String = "EXPLICIT"
+    val certainty: String = "EXPLICIT",
+    val sessionId: String? = null,
+    val sourceLabel: String? = null,
+    val speakerLabel: String? = null,
+    val relativeTimestampLabel: String? = null,
+    val recordType: String? = null,
+    val verificationLabel: String? = null
 )
 
 @Serializable
@@ -147,7 +159,9 @@ data class SovereignAskStreamEventPayload(
     val providerUsed: String? = null,
     val grounded: Boolean = true,
     val errorMessage: String? = null,
-    val vaultRevision: Long = 0L
+    val vaultRevision: Long = 0L,
+    val detectedIntentLabel: String? = null,
+    val retrievalChannelsUsed: List<String> = emptyList()
 )
 
 @Serializable
@@ -172,7 +186,12 @@ enum class SovereignMutationType {
     UPDATE_TASK_PRIORITY,
     DELETE_SUMMARY,
     DELETE_ASK_HISTORY_ITEM,
-    CLEAR_ASK_HISTORY
+    CLEAR_ASK_HISTORY,
+    UPDATE_COMMITMENT_STATUS,
+    UPDATE_DECISION_STATUS,
+    UPDATE_OPPORTUNITY_STAGE,
+    MARK_QUESTION_ANSWERED,
+    BACKFILL_EXECUTIVE_RECORDS
 }
 
 @Serializable
@@ -192,7 +211,13 @@ data class SovereignVaultMutationPayload(
     val dueLabel: String? = null,
     val priority: Int? = null,
     val taskStatusName: String? = null,
-    val clientTimestampMs: Long = 0L
+    val clientTimestampMs: Long = 0L,
+    val entityId: String? = null,
+    val statusName: String? = null,
+    val attributionName: String? = null,
+    val stageName: String? = null,
+    val verificationStatusName: String? = null,
+    val nextStep: String? = null
 )
 
 @Serializable
@@ -208,7 +233,8 @@ enum class SovereignReportType {
     WEEKLY_DIGEST,
     CONVERSATION_DIGEST,
     MEETING_DIGEST,
-    PRODUCTIVITY_BRIEF
+    PRODUCTIVITY_BRIEF,
+    DAILY_EXECUTIVE_BRIEFING
 }
 
 @Serializable
@@ -238,7 +264,9 @@ data class SovereignSyncDeltaResponsePayload(
     val l2capPsm: Int? = null,
     val inlineGzipBase64: String? = null,
     val totalItemCount: Int = 0,
-    val message: String = "OK"
+    val message: String = "OK",
+    val protocolVersion: Int = 2,
+    val payloadSha256: String? = null
 )
 
 @Serializable
@@ -384,6 +412,196 @@ data class RemoteTombstoneDto(
 )
 
 @Serializable
+data class RemoteConversationSessionDto(
+    val sessionId: String,
+    val captureModeName: String,
+    val title: String = "",
+    val category: String = "",
+    val participantsCsv: String = "",
+    val consentConfirmed: Boolean = true,
+    val preserveAudio: Boolean = false,
+    val summaryId: String? = null,
+    val diarizationStatusName: String = "PENDING",
+    val diarizationNote: String = "",
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L
+)
+
+@Serializable
+data class RemoteCommitmentDto(
+    val commitmentId: String,
+    val ownerRoleName: String = "UNKNOWN",
+    val ownerName: String = "",
+    val recipientName: String? = null,
+    val actionText: String = "",
+    val dueAtMs: Long? = null,
+    val dueLabel: String? = null,
+    val statusName: String = "PENDING",
+    val linkedTaskId: String? = null,
+    val sessionId: String = "",
+    val sourceTranscriptId: String = "",
+    val confidence: Float = 0.7f,
+    val verificationStatusName: String = "EXTRACTED",
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L
+)
+
+@Serializable
+data class RemoteDecisionDto(
+    val decisionId: String,
+    val title: String = "",
+    val description: String = "",
+    val ownerName: String? = null,
+    val participantsCsv: String = "",
+    val supportingContext: String = "",
+    val attributionTypeName: String = "DECISION",
+    val statusName: String = "DECIDED",
+    val sessionId: String = "",
+    val sourceTranscriptId: String = "",
+    val decidedAtMs: Long = 0L,
+    val confidence: Float = 0.7f,
+    val verificationStatusName: String = "EXTRACTED",
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L
+)
+
+@Serializable
+data class RemoteOpportunityDto(
+    val opportunityId: String,
+    val title: String = "",
+    val description: String = "",
+    val opportunityTypeName: String = "INVESTMENT",
+    val relatedEntityName: String? = null,
+    val potentialValueText: String? = null,
+    val nextStep: String? = null,
+    val stageName: String = "MENTIONED",
+    val sessionId: String = "",
+    val sourceTranscriptId: String = "",
+    val confidence: Float = 0.7f,
+    val verificationStatusName: String = "UNVERIFIED",
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L
+)
+
+@Serializable
+data class RemoteRiskDto(
+    val riskId: String,
+    val description: String = "",
+    val relatedEntityName: String? = null,
+    val severityName: String = "MEDIUM",
+    val sessionId: String = "",
+    val sourceTranscriptId: String = "",
+    val confidence: Float = 0.7f,
+    val verificationStatusName: String = "UNVERIFIED",
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L
+)
+
+@Serializable
+data class RemoteFinancialDto(
+    val financialId: String,
+    val metricTypeName: String = "OTHER",
+    val amountValue: Double? = null,
+    val currency: String = "",
+    val rawAmountText: String = "",
+    val periodLabel: String? = null,
+    val relatedEntityName: String? = null,
+    val statementKindName: String = "TENTATIVE",
+    val originalStatement: String = "",
+    val sessionId: String = "",
+    val sourceTranscriptId: String = "",
+    val confidence: Float = 0.7f,
+    val verificationStatusName: String = "UNVERIFIED",
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L
+)
+
+@Serializable
+data class RemoteOpenQuestionDto(
+    val questionId: String,
+    val questionText: String = "",
+    val isAnswered: Boolean = false,
+    val answerSummary: String? = null,
+    val responsibleName: String? = null,
+    val sessionId: String = "",
+    val sourceTranscriptId: String = "",
+    val confidence: Float = 0.7f,
+    val verificationStatusName: String = "EXTRACTED",
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L
+)
+
+@Serializable
+data class RemotePersonDto(
+    val personId: String,
+    val canonicalName: String = "",
+    val organization: String = "",
+    val designation: String = "",
+    val roleLabel: String = "",
+    val relationshipToPrincipal: String = "",
+    val isPrincipal: Boolean = false,
+    val hasEnrolledVoice: Boolean = false,
+    val mentionCount: Int = 1,
+    val lastInteractionAtMs: Long = 0L,
+    val verificationStatusName: String = "EXTRACTED",
+    val updatedAtMs: Long = 0L
+)
+
+@Serializable
+data class RemoteCompanyDto(
+    val companyId: String,
+    val canonicalName: String = "",
+    val industry: String = "",
+    val businessModel: String = "",
+    val revenueSummary: String = "",
+    val valuationSummary: String = "",
+    val mentionCount: Int = 1,
+    val lastMentionedAtMs: Long = 0L,
+    val verificationStatusName: String = "EXTRACTED",
+    val updatedAtMs: Long = 0L
+)
+
+@Serializable
+data class RemoteRelationshipDto(
+    val relationshipId: String,
+    val fromEntityTypeName: String = "PERSON",
+    val fromEntityId: String = "",
+    val fromEntityName: String = "",
+    val toEntityTypeName: String = "COMPANY",
+    val toEntityId: String = "",
+    val toEntityName: String = "",
+    val relationshipTypeName: String = "OTHER",
+    val description: String = "",
+    val confidence: Float = 0.75f,
+    val updatedAtMs: Long = 0L
+)
+
+@Serializable
+data class RemoteDailyBriefingPriorityDto(
+    val title: String,
+    val detail: String,
+    val categoryLabel: String,
+    val sessionId: String? = null,
+    val isUrgent: Boolean = false
+)
+
+@Serializable
+data class RemoteDailyBriefingDto(
+    val generatedAtMs: Long = 0L,
+    val dateLabel: String = "",
+    val topPriorities: List<RemoteDailyBriefingPriorityDto> = emptyList(),
+    val overdueCount: Int = 0,
+    val pendingCommitmentsCount: Int = 0,
+    val upcomingDeadlinesCount: Int = 0,
+    val unresolvedDecisionsCount: Int = 0,
+    val followUpPeopleCount: Int = 0,
+    val activeOpportunitiesCount: Int = 0,
+    val emergingRisksCount: Int = 0,
+    val recentMeetingsCount: Int = 0,
+    val markdownBody: String = ""
+)
+
+@Serializable
 data class SovereignSyncDeltaBundle(
     val latestRevision: Long,
     val fullSnapshot: Boolean = false,
@@ -397,7 +615,19 @@ data class SovereignSyncDeltaBundle(
     val tasks: List<RemoteTaskDto> = emptyList(),
     val summaries: List<RemoteSummaryDto> = emptyList(),
     val askHistory: List<RemoteAskAuditDto> = emptyList(),
-    val tombstones: List<RemoteTombstoneDto> = emptyList()
+    val tombstones: List<RemoteTombstoneDto> = emptyList(),
+    val protocolVersion: Int = 2,
+    val conversationSessions: List<RemoteConversationSessionDto> = emptyList(),
+    val commitments: List<RemoteCommitmentDto> = emptyList(),
+    val decisions: List<RemoteDecisionDto> = emptyList(),
+    val opportunities: List<RemoteOpportunityDto> = emptyList(),
+    val risks: List<RemoteRiskDto> = emptyList(),
+    val financials: List<RemoteFinancialDto> = emptyList(),
+    val openQuestions: List<RemoteOpenQuestionDto> = emptyList(),
+    val people: List<RemotePersonDto> = emptyList(),
+    val companies: List<RemoteCompanyDto> = emptyList(),
+    val relationships: List<RemoteRelationshipDto> = emptyList(),
+    val dailyBriefing: RemoteDailyBriefingDto? = null
 )
 
 @Serializable

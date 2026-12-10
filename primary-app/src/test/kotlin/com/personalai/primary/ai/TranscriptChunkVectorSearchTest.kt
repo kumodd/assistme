@@ -189,6 +189,9 @@ class TranscriptChunkVectorSearchTest {
         override suspend fun getRecent(limit: Int): List<TranscriptChunkEntity> =
             chunks.sortedByDescending { it.endTimeMs }.take(limit)
 
+        override suspend fun getUnsummarizedChunks(limit: Int): List<TranscriptChunkEntity> =
+            chunks.filter { it.rollingSummary == null }.sortedByDescending { it.endTimeMs }.take(limit)
+
         override suspend fun getByIds(ids: List<String>): List<TranscriptChunkEntity> =
             chunks.filter { it.chunkId in ids }
 
@@ -213,6 +216,8 @@ class TranscriptChunkVectorSearchTest {
         override suspend fun getRecentTranscripts(limit: Int) = items.take(limit)
         override suspend fun getByDateRange(startMs: Long, endMs: Long) = items.filter { it.startTimeMs in startMs..endMs }
         override suspend fun getBySession(sessionId: String) = items.filter { it.sessionId == sessionId }
+        override fun observeBySession(sessionId: String): Flow<List<TranscriptEntity>> = flowOf(items.filter { it.sessionId == sessionId })
+        override suspend fun updateSpeakerLabel(transcriptId: String, speakerLabel: String?) {}
         override suspend fun getPendingMemoryExtraction() = items.filter { it.memoryExtractionStatus == MemoryExtractionStatus.PENDING }
         override suspend fun updateMemoryExtractionStatus(transcriptId: String, status: MemoryExtractionStatus) {}
         override suspend fun resetFailedExtractionToPending() {}
@@ -257,6 +262,8 @@ class TranscriptChunkVectorSearchTest {
         override suspend fun deleteAllTasks() {}
         override suspend fun upsertSummary(summary: SummaryEntity) {}
         override fun observeSummaries(limit: Int): Flow<List<SummaryEntity>> = flowOf(emptyList())
+        override suspend fun getSummaryById(summaryId: String): SummaryEntity? = null
+        override fun observeSummaryBySession(sessionId: String): Flow<SummaryEntity?> = flowOf(null)
         override suspend fun findRecentSummaryByType(type: SummaryType, sinceStartMs: Long): SummaryEntity? = null
         override suspend fun deleteSummaryById(summaryId: String) {}
         override suspend fun deleteAllSummaries() {}

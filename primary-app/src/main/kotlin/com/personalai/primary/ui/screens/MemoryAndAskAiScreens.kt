@@ -289,10 +289,12 @@ fun AskAiTab(
     onDeleteAskHistoryItem: (String) -> Unit = {},
     onClearAskHistory: () -> Unit = {},
     prefillQuestion: String? = null,
-    onConsumePrefillQuestion: () -> Unit = {}
+    onConsumePrefillQuestion: () -> Unit = {},
+    onOpenMeetingDetail: ((String) -> Unit)? = null
 ) {
     var questionText by rememberSaveable { mutableStateOf("") }
     var historySearchQuery by rememberSaveable { mutableStateOf("") }
+    var selectedPromptCategory by rememberSaveable { mutableStateOf("Execution") }
     var expandedHistoryId by rememberSaveable { mutableStateOf<String?>(null) }
     var confirmClearHistory by remember { mutableStateOf(false) }
     var feedbackToast by remember { mutableStateOf<String?>(null) }
@@ -327,13 +329,32 @@ fun AskAiTab(
         }
     }
 
-    val quickPrompts = remember {
-        listOf(
-            "Summarize my open action items",
-            "What decisions did I make today?",
-            "What did I promise to do this week?",
-            "What deadlines are coming up?",
-            "Who did I talk to this week?"
+    val categorizedPrompts = remember {
+        linkedMapOf(
+            "Execution" to listOf(
+                "What am I supposed to do today?",
+                "Which commitments are pending?",
+                "Which commitments or tasks are overdue?",
+                "Who is waiting for my response?"
+            ),
+            "Memory" to listOf(
+                "What happened in my previous meeting?",
+                "Who did I talk to this week?",
+                "What valuation was mentioned?",
+                "Summarize my decisions from this week"
+            ),
+            "Investment" to listOf(
+                "Which investment opportunities are pending?",
+                "Which companies have discussed fundraising?",
+                "Which deals require due diligence?",
+                "What risks were discussed?"
+            ),
+            "Strategic" to listOf(
+                "What decisions have I postponed?",
+                "What problems keep recurring?",
+                "What important issues need attention?",
+                "Which projects have unresolved blockers?"
+            )
         )
     }
 
@@ -544,6 +565,7 @@ fun AskAiTab(
                         spokenTranscriptIds = uiState.spokenTranscriptIds,
                         onInspectSourceTranscript = onInspectSourceTranscript,
                         onInspectMemoryInVault = onInspectMemoryInVault,
+                        onOpenMeetingDetail = onOpenMeetingDetail,
                         onFollowUpClick = { followUp ->
                             if (!uiState.memoryStatus.isAnswering) onAskQuestion(followUp)
                         },
@@ -568,14 +590,33 @@ fun AskAiTab(
 
             if (!hasActiveThread && uiState.streamingAskText.isBlank()) {
                 item {
+                    val promptChipColors = galleryFilterChipColors(onWhiteCard = true, useCoralSelection = true)
+                    val activePrompts = categorizedPrompts[selectedPromptCategory] ?: categorizedPrompts.values.first()
                     MindSurfaceCard {
                         Text(
-                            "Quick Executive Prompts",
+                            "Executive Assistant Prompts",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             color = SecondMindColors.PrimaryInk
                         )
-                        quickPrompts.forEach { prompt ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            categorizedPrompts.keys.forEach { category ->
+                                FilterChip(
+                                    selected = selectedPromptCategory == category,
+                                    onClick = { selectedPromptCategory = category },
+                                    colors = promptChipColors,
+                                    border = null,
+                                    shape = RoundedCornerShape(50),
+                                    label = { Text(category) }
+                                )
+                            }
+                        }
+                        activePrompts.forEach { prompt ->
                             Surface(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -869,6 +910,7 @@ private fun AskAnswerExecutiveCard(
     spokenTranscriptIds: Set<String>,
     onInspectSourceTranscript: (String) -> Unit,
     onInspectMemoryInVault: (String) -> Unit,
+    onOpenMeetingDetail: ((String) -> Unit)? = null,
     onFollowUpClick: (String) -> Unit,
     onCopy: () -> Unit,
     onShare: () -> Unit,
@@ -885,7 +927,7 @@ private fun AskAnswerExecutiveCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             StatusPill(
-                label = "Grounded Answer",
+                label = latest.detectedIntentLabel?.let { "Grounded • $it" } ?: "Grounded Answer",
                 dotColor = SecondMindColors.EmeraldPrivacy,
                 containerColor = SecondMindColors.EmeraldContainer
             )
@@ -896,6 +938,13 @@ private fun AskAnswerExecutiveCard(
                     color = SecondMindColors.MutedText
                 )
             }
+        }
+        if (latest.retrievalChannelsUsed.isNotEmpty()) {
+            Text(
+                text = "Hybrid route: ${latest.retrievalChannelsUsed.joinToString(" + ")}",
+                style = MaterialTheme.typography.labelSmall,
+                color = SecondMindColors.MutedText
+            )
         }
         Text(
             text = latest.question,
@@ -947,7 +996,7 @@ private fun AskAnswerExecutiveCard(
         if (latest.citedSources.isNotEmpty()) {
             HorizontalDivider(thickness = 0.5.dp, color = SecondMindColors.HairlineBorder)
             Text(
-                "Verified Sources",
+                "Verified Evidence",
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = SecondMindColors.MutedText
@@ -955,23 +1004,25 @@ private fun AskAnswerExecutiveCard(
             latest.citedSources.forEach { src ->
                 val isSpokenClip = src.transcriptId in spokenTranscriptIds
                 val canOpenVaultMem = !isSpokenClip && !src.memoryId.isNullOrBlank()
-                val canOpen = isSpokenClip || canOpenVaultMem
+                val validSessionId = src.sessionId?.takeIf { it.isNotBlank() && it != "manual_notes" }
+                val canOpenMeeting = validSessionId != null && onOpenMeetingDetail != null
+                val canOpen = isSpokenClip || canOpenVaultMem || canOpenMeeting
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(14.dp))
                         .clickable(enabled = canOpen) {
-                            if (isSpokenClip) {
-                                onInspectSourceTranscript(src.transcriptId)
-                            } else if (!src.memoryId.isNullOrBlank()) {
-                                onInspectMemoryInVault(src.memoryId)
+                            when {
+                                isSpokenClip -> onInspectSourceTranscript(src.transcriptId)
+                                canOpenVaultMem -> src.memoryId.let(onInspectMemoryInVault)
+                                canOpenMeeting -> validSessionId.let { sid -> onOpenMeetingDetail.invoke(sid) }
                             }
                         },
                     shape = RoundedCornerShape(14.dp),
                     color = SecondMindColors.CardElevated
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.Top
                     ) {
@@ -987,25 +1038,71 @@ private fun AskAnswerExecutiveCard(
                                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                             )
                         }
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            val typeTag = when {
-                                isSpokenClip -> "Audio Transcript • ${src.formattedTime}"
-                                canOpenVaultMem -> "${src.category?.name?.let(::formatHumanEnum) ?: "Vault Note"} • ${src.formattedTime}"
-                                else -> "${src.category?.name?.let(::formatHumanEnum) ?: "Task"} • ${src.formattedTime}"
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            val typeLabel = src.recordType?.takeIf { it.isNotBlank() } ?: when {
+                                isSpokenClip -> "Audio Transcript"
+                                canOpenVaultMem -> src.category?.name?.let(::formatHumanEnum) ?: "Vault Note"
+                                else -> src.category?.name?.let(::formatHumanEnum) ?: "Executive Record"
                             }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = typeLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (canOpen) SecondMindColors.CyanAccent else SecondMindColors.PrimaryInk
+                                )
+                                src.verificationLabel?.takeIf { it.isNotBlank() }?.let { badge ->
+                                    val isCaution = badge.contains("Tentative", ignoreCase = true) ||
+                                        badge.contains("Overdue", ignoreCase = true) ||
+                                        badge.contains("Unverified", ignoreCase = true) ||
+                                        badge.contains("High", ignoreCase = true) ||
+                                        badge.contains("Critical", ignoreCase = true)
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        color = if (isCaution) SecondMindColors.HeroCoralSoft else SecondMindColors.EmeraldContainer
+                                    ) {
+                                        Text(
+                                            text = badge,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (isCaution) SecondMindColors.HeroCoral else SecondMindColors.EmeraldPrivacy,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            val provenanceLine = buildList {
+                                src.sourceLabel?.takeIf { it.isNotBlank() }?.let { add(it) }
+                                add(src.formattedTime)
+                                src.speakerLabel?.takeIf { it.isNotBlank() }?.let { add("Speaker: $it") }
+                                src.relativeTimestampLabel?.takeIf { it.isNotBlank() }?.let { add(it) }
+                            }.joinToString(" • ")
                             Text(
-                                text = typeTag,
+                                text = provenanceLine,
                                 style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (canOpen) SecondMindColors.CyanAccent else SecondMindColors.MutedText
+                                color = SecondMindColors.MutedText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                             Text(
                                 text = src.text,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = SecondMindColors.SecondaryInk,
-                                maxLines = 2,
+                                maxLines = 3,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            if (canOpenMeeting && (isSpokenClip || canOpenVaultMem)) {
+                                Text(
+                                    text = "Open session details →",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = SecondMindColors.CyanAccent,
+                                    modifier = Modifier.clickable { onOpenMeetingDetail.invoke(validSessionId) }
+                                )
+                            }
                         }
                     }
                 }

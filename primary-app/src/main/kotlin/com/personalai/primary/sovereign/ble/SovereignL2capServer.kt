@@ -16,6 +16,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.security.GeneralSecurityException
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -43,6 +44,9 @@ class SovereignL2capServer @Inject constructor(
     fun openChannelForSession(
         adapter: BluetoothAdapter,
         sessionEncryptionKey: ByteArray,
+        sessionHmacKey: ByteArray? = null,
+        sessionContext: ByteArray = ByteArray(0),
+        requireAuth: Boolean = sessionHmacKey != null,
         precomputedDeltaKey: String? = null,
         precomputedDeltaGzip: ByteArray? = null
     ): Int? {
@@ -57,7 +61,7 @@ class SovereignL2capServer @Inject constructor(
             .onFailure { Log.w(TAG, "listenUsingInsecureL2capChannel failed: ${it.message}") }
             .getOrNull() ?: return null
         val psm = socket.psm
-        Log.d(TAG, "Opened Sovereign L2CAP CoC server on PSM=$psm")
+        Log.d(TAG, "Opened Sovereign L2CAP CoC server on PSM=$psm (requireAuth=$requireAuth)")
         synchronized(lock) {
             serverSocket = socket
         }
@@ -69,8 +73,26 @@ class SovereignL2capServer @Inject constructor(
                     val input = sock.inputStream
                     val output = sock.outputStream
                     while (isActive) {
-                        val req = runCatching { SovereignL2capFraming.readRequest(input) }.getOrNull()
-                            ?: break
+                        val req = try {
+                            SovereignL2capFraming.readRequest(
+                                input = input,
+                                sessionHmacKey = sessionHmacKey,
+                                sessionContext = sessionContext,
+                                requireAuth = requireAuth
+                            )
+                        } catch (sec: GeneralSecurityException) {
+                            Log.w(TAG, "Rejected unauthorized L2CAP request: ${sec.message}")
+                            runCatching {
+                                SovereignL2capFraming.writeErrorStatus(
+                                    output,
+                                    SovereignL2capFraming.STATUS_UNAUTHORIZED
+                                )
+                            }
+                            break
+                        } catch (_: Throwable) {
+                            break
+                        } ?: break
+
                         when (req) {
                             is SovereignL2capFraming.Request.VaultDelta -> {
                                 val gzipRes = runCatching {
@@ -84,7 +106,7 @@ class SovereignL2capServer @Inject constructor(
                                     out = output,
                                     aadContext = "sv_delta|${req.sinceRevision}",
                                     payloadBytes = gzipRes.getOrThrow(),
-                                    resumeOffsetBytes = 0L,
+                                    resumeOffsetBytes = req.resumeOffsetBytes,
                                     sessionEncryptionKey = sessionEncryptionKey
                                 )
                             }

@@ -23,6 +23,10 @@ import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.personalai.primary.MainActivity
 import com.personalai.primary.audio.AudioPlaybackHelper
+import com.personalai.primary.data.db.CaptureMode
+import com.personalai.primary.data.db.ConversationSessionEntity
+import com.personalai.primary.data.db.ExecutiveIntelligenceDao
+import com.personalai.primary.speaker.MeetingIntelligenceCoordinator
 import com.personalai.protocol.RecorderConfigPayload
 import com.personalai.recorder.audio.CompletedSpeechSegment
 import com.personalai.recorder.audio.SegmentCloseReason
@@ -56,6 +60,8 @@ class SovereignVaultService : LifecycleService() {
     @Inject lateinit var pipelineCoordinator: SovereignPipelineCoordinator
     @Inject lateinit var sovereignSettingsRepo: SovereignSettingsRepository
     @Inject lateinit var audioPlaybackHelper: AudioPlaybackHelper
+    @Inject lateinit var executiveDao: ExecutiveIntelligenceDao
+    @Inject lateinit var meetingCoordinator: MeetingIntelligenceCoordinator
 
     private var activeSessionId: String? = null
     private var speechSegmenter: SpeechSegmenter? = null
@@ -91,13 +97,25 @@ class SovereignVaultService : LifecycleService() {
                 lifecycleScope.launch { resumeFromStandby() }
             }
             ACTION_START, null -> {
-                startSovereignCapture()
+                val modeName = intent?.getStringExtra(EXTRA_CAPTURE_MODE)
+                val mode = runCatching { CaptureMode.valueOf(modeName.orEmpty()) }.getOrDefault(CaptureMode.AMBIENT)
+                val title = intent?.getStringExtra(EXTRA_CAPTURE_TITLE).orEmpty().trim()
+                val category = intent?.getStringExtra(EXTRA_MEETING_CATEGORY).orEmpty().trim()
+                val participantsCsv = intent?.getStringExtra(EXTRA_MEETING_PARTICIPANTS_CSV).orEmpty().trim()
+                val consent = intent?.getBooleanExtra(EXTRA_CONSENT_CONFIRMED, true) ?: true
+                startSovereignCapture(mode, title, category, participantsCsv, consent)
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun startSovereignCapture() {
+    private fun startSovereignCapture(
+        captureMode: CaptureMode = CaptureMode.AMBIENT,
+        captureTitle: String = "",
+        meetingCategory: String = "",
+        participantsCsv: String = "",
+        consentConfirmed: Boolean = true
+    ) {
         val curState = stateMachine.captureSnapshot.value.state
         if (activeSessionId != null && curState.isActiveSession) {
             if (curState == SovereignCaptureState.PAUSED_STANDBY) {
@@ -114,7 +132,16 @@ class SovereignVaultService : LifecycleService() {
         }
 
         val sessionId = "sv_${UUID.randomUUID()}"
-        stateMachine.dispatch(SovereignCaptureEvent.SessionStarting(sessionId))
+        stateMachine.dispatch(
+            SovereignCaptureEvent.SessionStarting(
+                sessionId = sessionId,
+                captureMode = captureMode,
+                captureTitle = captureTitle,
+                meetingCategory = meetingCategory,
+                participantsCsv = participantsCsv,
+                consentConfirmed = consentConfirmed
+            )
+        )
 
         try {
             val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -179,6 +206,32 @@ class SovereignVaultService : LifecycleService() {
 
             currentConfig = svSettings.toRecorderConfig()
             activeSessionId = sessionId
+            val nowMs = System.currentTimeMillis()
+            runCatching {
+                if (captureMode == CaptureMode.MEETING) {
+                    meetingCoordinator.ensureSessionCreatedForMeeting(
+                        sessionId = sessionId,
+                        title = captureTitle.ifBlank { "Meeting" },
+                        category = meetingCategory,
+                        participantsCsv = participantsCsv,
+                        consentConfirmed = consentConfirmed
+                    )
+                } else {
+                    executiveDao.upsertConversationSession(
+                        ConversationSessionEntity(
+                            sessionId = sessionId,
+                            captureMode = captureMode,
+                            title = captureTitle,
+                            category = meetingCategory,
+                            participantsCsv = participantsCsv,
+                            consentConfirmed = consentConfirmed,
+                            preserveAudio = false,
+                            createdAtMs = nowMs,
+                            updatedAtMs = nowMs
+                        )
+                    )
+                }
+            }
             speechSegmenter = SpeechSegmenter(sessionId = sessionId, config = currentConfig)
             segmentChannel = Channel(capacity = 32)
 
@@ -507,13 +560,14 @@ class SovereignVaultService : LifecycleService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
+        val modePrefix = if (cap.captureMode == CaptureMode.AMBIENT) "" else "${cap.captureMode.displayName} • "
         val title = when {
-            cap.state == SovereignCaptureState.SPEECH_DETECTED -> "Sunbo Sovereign • Capturing Speech"
-            cap.state == SovereignCaptureState.PAUSED_STANDBY -> "Sunbo Sovereign • Mic Paused"
-            cap.state == SovereignCaptureState.AUDIO_SILENCED -> "Sunbo Sovereign • Mic Silenced"
-            cap.state == SovereignCaptureState.PLAYBACK_GATED -> "Sunbo Sovereign • Playback Active"
-            pipe.isTranscribing -> "Sunbo Sovereign • Listening & Transcribing"
-            else -> "Sunbo Sovereign • Listening (Silero VAD)"
+            cap.state == SovereignCaptureState.SPEECH_DETECTED -> "Sunbo • ${modePrefix}Capturing Speech"
+            cap.state == SovereignCaptureState.PAUSED_STANDBY -> "Sunbo • ${modePrefix}Mic Paused"
+            cap.state == SovereignCaptureState.AUDIO_SILENCED -> "Sunbo • Mic Silenced"
+            cap.state == SovereignCaptureState.PLAYBACK_GATED -> "Sunbo • Playback Active"
+            pipe.isTranscribing -> "Sunbo • ${modePrefix}Listening & Transcribing"
+            else -> "Sunbo • ${modePrefix}Listening (Silero VAD)"
         }
 
         val detail = when {
@@ -570,13 +624,32 @@ class SovereignVaultService : LifecycleService() {
         const val ACTION_PAUSE_STANDBY = "com.personalai.primary.sovereign.ACTION_PAUSE_STANDBY"
         const val ACTION_RESUME = "com.personalai.primary.sovereign.ACTION_RESUME"
         const val ACTION_STOP = "com.personalai.primary.sovereign.ACTION_STOP"
+        const val EXTRA_CAPTURE_MODE = "extra_capture_mode"
+        const val EXTRA_CAPTURE_TITLE = "extra_capture_title"
+        const val EXTRA_MEETING_CATEGORY = "extra_meeting_category"
+        const val EXTRA_MEETING_PARTICIPANTS_CSV = "extra_meeting_participants_csv"
+        const val EXTRA_CONSENT_CONFIRMED = "extra_consent_confirmed"
 
         @Volatile
         var isServiceRunning: Boolean = false
             private set
 
-        fun start(context: Context) {
-            val intent = Intent(context, SovereignVaultService::class.java).apply { action = ACTION_START }
+        fun start(
+            context: Context,
+            captureMode: CaptureMode = CaptureMode.AMBIENT,
+            captureTitle: String = "",
+            meetingCategory: String = "",
+            participantsCsv: String = "",
+            consentConfirmed: Boolean = true
+        ) {
+            val intent = Intent(context, SovereignVaultService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_CAPTURE_MODE, captureMode.name)
+                putExtra(EXTRA_CAPTURE_TITLE, captureTitle)
+                putExtra(EXTRA_MEETING_CATEGORY, meetingCategory)
+                putExtra(EXTRA_MEETING_PARTICIPANTS_CSV, participantsCsv)
+                putExtra(EXTRA_CONSENT_CONFIRMED, consentConfirmed)
+            }
             context.startForegroundService(intent)
         }
 

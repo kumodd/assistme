@@ -116,6 +116,14 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
         queue.sync { sessionKeys?.encryptionKey }
     }
 
+    public func getSessionHmacKey() -> Data? {
+        queue.sync { sessionKeys?.hmacKey }
+    }
+
+    public func getSessionContext() -> Data {
+        queue.sync { sessionContext }
+    }
+
     // MARK: - Discovery & Pairing
 
     public func startScan(timeoutSeconds: TimeInterval = 20) {

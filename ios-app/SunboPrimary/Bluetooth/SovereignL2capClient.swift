@@ -26,20 +26,28 @@ public final class SovereignL2capClient: @unchecked Sendable {
         channel: CBL2CAPChannel,
         sinceRevision: Int64,
         sinceTimestampMs: Int64,
+        resumeOffsetBytes: Int64 = 0,
         sessionEncryptionKey: Data,
-        timeoutSeconds: TimeInterval = 35
+        sessionHmacKey: Data,
+        sessionContext: Data,
+        timeoutSeconds: TimeInterval = 35,
+        onChunk: (@Sendable (Data) -> Void)? = nil
     ) async throws -> Data {
         try await runOnStreamThread(channel: channel, timeoutSeconds: timeoutSeconds) { input, output, deadline in
-            let reqBytes = SovereignL2capFraming.buildVaultDeltaRequest(
+            let reqBytes = SovereignL2capFraming.buildAuthenticatedVaultDeltaRequest(
                 sinceRevision: sinceRevision,
-                sinceTimestampMs: sinceTimestampMs
+                sinceTimestampMs: sinceTimestampMs,
+                resumeOffsetBytes: resumeOffsetBytes,
+                sessionHmacKey: sessionHmacKey,
+                sessionContext: sessionContext
             )
             try writeAll(output, data: reqBytes, deadline: deadline)
             let gzipBytes = try SovereignL2capFraming.receiveEncryptedPayload(
                 readExact: { count in try readExact(input, count: count, deadline: deadline) },
                 aadContext: "sv_delta|\(sinceRevision)",
-                resumeOffsetBytes: 0,
-                sessionEncryptionKey: sessionEncryptionKey
+                resumeOffsetBytes: resumeOffsetBytes,
+                sessionEncryptionKey: sessionEncryptionKey,
+                onChunk: onChunk
             )
             try? writeAll(output, data: SovereignL2capFraming.buildEndOfSession(), deadline: Date().addingTimeInterval(2))
             return gzipBytes
@@ -49,18 +57,28 @@ public final class SovereignL2capClient: @unchecked Sendable {
     public static func fetchAudioClip(
         channel: CBL2CAPChannel,
         segmentId: String,
+        resumeOffsetBytes: Int64 = 0,
         sessionEncryptionKey: Data,
+        sessionHmacKey: Data,
+        sessionContext: Data,
         timeoutSeconds: TimeInterval = 60,
+        onChunk: (@Sendable (Data) -> Void)? = nil,
         onProgress: @Sendable @escaping (Float) -> Void
     ) async throws -> Data {
         try await runOnStreamThread(channel: channel, timeoutSeconds: timeoutSeconds) { input, output, deadline in
-            let reqBytes = SovereignL2capFraming.buildAudioClipRequest(segmentId: segmentId, resumeOffsetBytes: 0)
+            let reqBytes = SovereignL2capFraming.buildAuthenticatedAudioClipRequest(
+                segmentId: segmentId,
+                resumeOffsetBytes: resumeOffsetBytes,
+                sessionHmacKey: sessionHmacKey,
+                sessionContext: sessionContext
+            )
             try writeAll(output, data: reqBytes, deadline: deadline)
             let wavBytes = try SovereignL2capFraming.receiveEncryptedPayload(
                 readExact: { count in try readExact(input, count: count, deadline: deadline) },
                 aadContext: "sv_audio|\(segmentId)",
-                resumeOffsetBytes: 0,
+                resumeOffsetBytes: resumeOffsetBytes,
                 sessionEncryptionKey: sessionEncryptionKey,
+                onChunk: onChunk,
                 onProgress: { got, total in
                     if total > 0 {
                         onProgress(min(1, max(0, Float(got) / Float(total))))

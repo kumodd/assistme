@@ -40,6 +40,7 @@ class RollingBatchExtractionWorker(
                 val settings = ep.settingsRepository().getSettings()
                 if (settings.autoExtractMemory) {
                     ep.memoryCoordinator().extractPendingTranscripts()
+                    ep.memoryCoordinator().summarizeUnsummarizedChunks(maxChunks = 2)
                 }
                 ep.deviceTierManager().onUserInteractionFinished()
             }

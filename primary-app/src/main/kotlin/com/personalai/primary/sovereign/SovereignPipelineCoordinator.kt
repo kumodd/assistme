@@ -12,6 +12,8 @@ import com.personalai.primary.asr.AsrLanguageMode
 import com.personalai.primary.asr.TranscriptionCoordinator
 import com.personalai.primary.audio.AudioRetentionManager
 import com.personalai.primary.data.db.AsrProcessingStatus
+import com.personalai.primary.data.db.CaptureMode
+import com.personalai.primary.data.db.ExecutiveIntelligenceDao
 import com.personalai.primary.data.db.SyncedContentDao
 import com.personalai.primary.data.db.SyncedSegmentEntity
 import com.personalai.primary.data.db.SyncedSessionEntity
@@ -95,6 +97,7 @@ class SovereignPipelineCoordinator @Inject constructor(
     @ApplicationContext private val context: Context,
     private val syncedContentDao: SyncedContentDao,
     private val transcriptDao: TranscriptDao,
+    private val executiveDao: ExecutiveIntelligenceDao,
     private val audioStorage: PrimaryEncryptedAudioStorage,
     private val primarySettingsRepo: PrimarySettingsRepository,
     private val sovereignSettingsRepo: SovereignSettingsRepository,
@@ -384,6 +387,10 @@ class SovereignPipelineCoordinator @Inject constructor(
                 val now = System.currentTimeMillis()
 
                 val existing = transcriptDao.getBySegmentId(segment.segmentId)
+                val resolvedSpeakerLabel = existing?.speakerLabel ?: runCatching {
+                    val conv = executiveDao.getConversationSession(segment.sessionId)
+                    if (conv?.captureMode == CaptureMode.VOICE_JOURNAL) "Principal" else null
+                }.getOrNull()
                 val saved = if (existing != null) {
                     transcriptDao.updateInPlace(
                         transcriptId = existing.transcriptId,
@@ -397,6 +404,7 @@ class SovereignPipelineCoordinator @Inject constructor(
                         text = finalText,
                         language = output.detectedLanguage,
                         confidence = output.confidence,
+                        speakerLabel = resolvedSpeakerLabel,
                         asrProvider = output.providerLabel,
                         createdAtMs = now
                     )
@@ -410,7 +418,7 @@ class SovereignPipelineCoordinator @Inject constructor(
                         startTimeMs = segment.startTimestampMs,
                         endTimeMs = segment.endTimestampMs,
                         confidence = output.confidence,
-                        speakerLabel = null,
+                        speakerLabel = resolvedSpeakerLabel,
                         asrProvider = output.providerLabel,
                         createdAtMs = now
                     ).also { transcriptDao.upsert(it) }

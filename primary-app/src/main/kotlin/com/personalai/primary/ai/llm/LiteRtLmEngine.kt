@@ -26,8 +26,10 @@ import com.personalai.primary.ai.contracts.LlmStreamChunk
 import com.personalai.primary.ai.contracts.LlmThinkingConfig
 import com.personalai.primary.ai.contracts.StructuredExtractionBenchmarkResult
 import com.personalai.primary.asr.AsrLanguageMode
+import com.personalai.primary.data.db.CaptureMode
 import com.personalai.primary.data.db.CertaintyLevel
 import com.personalai.primary.data.db.SummaryType
+import com.personalai.primary.executive.ExecutiveExtractionBundle
 import com.personalai.primary.memory.AskConversationTurn
 import com.personalai.primary.memory.ExtractedMemoryDraft
 import com.personalai.primary.memory.GeneratedSummaryDraft
@@ -287,6 +289,39 @@ class LiteRtLmEngine @Inject constructor(
         LlmJsonHelper.parseExtractedMemories(rawText, timestampMs)
     }
 
+    override suspend fun extractExecutiveIntelligence(
+        transcriptText: String,
+        language: String,
+        captureMode: CaptureMode,
+        speakerLabel: String?,
+        timestampMs: Long
+    ): Result<ExecutiveExtractionBundle> = runCatching {
+        val speakerHint = speakerLabel ?: "Unknown"
+        val systemPrompt = """
+            You are a private offline AI Executive Chief of Staff analyzing a spoken transcript (English, Hindi, or Hinglish).
+            Extract ONLY explicitly supported facts cleanly, preserving exact quotes. NEVER invent people, amounts, deadlines, decisions, or commitments.
+            Distinguish tentative ideas/possibilities ("might invest ₹5 crore", "thinking of") from confirmed decisions or commitments.
+            Respond ONLY with valid JSON:
+            {"decisions":[{"title":"...","description":"...","owner":null,"participants":[],"context":"","attributionType":"IDEA|SUGGESTION|DECISION","status":"PROPOSED|DECIDED|DEFERRED","quote":"verbatim snippet","confidence":0.8}],"commitments":[{"ownerRole":"PRINCIPAL|OTHER|UNKNOWN","owner":"Principal or name","recipient":"name or null","action":"...","dueLabel":"Tomorrow 5 PM or null","quote":"verbatim snippet","confidence":0.8}],"opportunities":[{"title":"...","description":"...","type":"INVESTMENT|BUSINESS|PARTNERSHIP|OTHER","relatedEntity":"Company or person or null","potentialValue":"raw amount or null","nextStep":"... or null","stage":"MENTIONED|EXPLORING|DUE_DILIGENCE","quote":"verbatim snippet","confidence":0.75}],"risks":[{"description":"...","relatedEntity":null,"severity":"LOW|MEDIUM|HIGH|CRITICAL","quote":"verbatim snippet","confidence":0.75}],"financials":[{"metricType":"REVENUE|VALUATION|FUNDING_ASK|INVESTMENT_AMOUNT|COST|OWNERSHIP_PCT|OTHER","amountValue":null,"currency":"INR|USD|EUR|PCT|","rawAmount":"exact figure from text","period":"FY26 or Annual or null","relatedEntity":null,"statementKind":"TENTATIVE|CLAIMED|CONFIRMED|HISTORICAL","quote":"verbatim snippet","confidence":0.75}],"questions":[{"question":"...","responsiblePerson":null,"quote":"verbatim snippet","confidence":0.75}],"people":[{"name":"Exact Name","organization":"","designation":"","role":"","relationship":"","contact":"","quote":"verbatim snippet","confidence":0.8}],"companies":[{"name":"Exact Company","industry":"","businessModel":"","products":"","revenue":"","valuation":"","quote":"verbatim snippet","confidence":0.8}],"relationships":[{"from":"Name","fromType":"PERSON|COMPANY","to":"Target Name","toType":"COMPANY|PERSON","type":"FOUNDER_OF|WORKS_AT|INVESTOR_IN|ADVISOR_TO|CLIENT_OF|PARTNER_OF|CO_FOUNDER|INTRODUCED_BY|DISCUSSED_WITH|OTHER","description":"","quote":"verbatim snippet","confidence":0.75}]}
+            Return empty arrays [] for categories with nothing in the transcript.
+        """.trimIndent()
+
+        val (rawText, _) = generateSingleTurn(
+            systemPrompt = systemPrompt,
+            userContent = Contents.of("CaptureMode=${captureMode.name}, Speaker=$speakerHint, Language=$language\nTranscript:\n${transcriptText.take(5_500)}"),
+            temperature = 0.1f,
+            maxOutputTokens = 1_280,
+            thinkingConfig = LlmThinkingConfig(enableThinking = false, thinkingTokenBudget = 0)
+        )
+        LlmJsonHelper.parseExecutiveExtraction(
+            rawText = rawText,
+            transcriptText = transcriptText,
+            timestampMs = timestampMs,
+            captureMode = captureMode,
+            speakerLabel = speakerLabel
+        )
+    }
+
     override suspend fun extractStructuredBenchmark(
         transcriptText: String
     ): Result<StructuredExtractionBenchmarkResult> = runCatching {
@@ -437,14 +472,14 @@ class LiteRtLmEngine @Inject constructor(
         thinkingConfig: LlmThinkingConfig
     ): Flow<LlmStreamChunk> = callbackFlow {
         val systemPrompt = """
-            You are Sunbo, an executive Chief-of-Staff and 100% offline Personal AI Memory Assistant.
-            Answer the user's question concisely, directly, and actionably ONLY using the numbered transcript, memory, and task sources below (plus prior turns in this conversation if resolving follow-up references).
+            You are Sunbo, an executive Chief-of-Staff and 100% offline Personal AI Executive Intelligence Assistant.
+            Answer the user's question concisely, directly, and accurately ONLY using the numbered structured executive records, entity profiles, summaries, and transcript sources below (plus prior turns in this conversation if resolving follow-up references).
             Rules:
-            1. Lead with the direct answer or bulleted executive takeaways — skip filler introductions.
-            2. NEVER fabricate memories, names, numbers, dates, or commitments not present in the sources.
-            3. Cite source tags like [S1], [S2] inline when referencing facts, decisions, or tasks.
-            4. If a source is marked [UNCERTAIN], explicitly note that it is uncertain.
-            5. If the sources do not answer the question, state clearly in one sentence that no matching memory was found.
+            1. Lead with the direct factual answer or structured bulleted takeaways — skip filler introductions.
+            2. NEVER fabricate people, companies, speaker identities, numbers, valuations, deadlines, decisions, or commitments not present in the sources.
+            3. STRICT ATTRIBUTION: NEVER turn [Tentative], [Claimed], [IDEA], [SUGGESTION], or [UNCERTAIN] items into confirmed decisions or confirmed investments. Always preserve tentative wording (e.g. "tentatively mentioned", "claimed", "suggested", "deferred").
+            4. Cite source tags like [S1], [S2] inline, and include source context (meeting/source, date, speaker, timestamp) when provided.
+            5. If the sources do not answer the question, state clearly in one sentence that no evidence was found in your records.
             6. Respond naturally in the user's language (English, Hindi, or Hinglish).
         """.trimIndent()
 
@@ -692,9 +727,17 @@ class LiteRtLmEngine @Inject constructor(
     ): String {
         val sb = StringBuilder()
         for (s in sources) {
+            val provenanceParts = buildList {
+                s.sourceLabel?.takeIf { it.isNotBlank() }?.let { add(it) }
+                add(s.formattedTime)
+                s.speakerLabel?.takeIf { it.isNotBlank() }?.let { add("Speaker: $it") }
+                s.relativeTimestampLabel?.takeIf { it.isNotBlank() }?.let { add(it) }
+            }.joinToString(" | ")
+            val typeTag = s.recordType?.takeIf { it.isNotBlank() }?.let { "[$it]" }
+                ?: s.category?.let { "(${it.name})" }.orEmpty()
+            val verifTag = s.verificationLabel?.takeIf { it.isNotBlank() }?.let { " [$it]" }.orEmpty()
             val certNote = if (s.certaintyLevel == CertaintyLevel.UNCERTAIN) " [UNCERTAIN]" else ""
-            val catNote = s.category?.let { "(${it.name}) " } ?: ""
-            val line = "[${s.citationTag} | ${s.formattedTime}]$certNote $catNote${s.text}\n"
+            val line = "[${s.citationTag} | $provenanceParts] $typeTag$verifTag$certNote ${s.text}\n"
             if (sb.length + line.length > maxChars) break
             sb.append(line)
         }

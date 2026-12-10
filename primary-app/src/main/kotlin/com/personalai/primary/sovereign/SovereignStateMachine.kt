@@ -1,5 +1,6 @@
 package com.personalai.primary.sovereign
 
+import com.personalai.primary.data.db.CaptureMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -34,6 +35,11 @@ enum class SovereignCaptureState {
 data class SovereignCaptureSnapshot(
     val state: SovereignCaptureState = SovereignCaptureState.IDLE,
     val sessionId: String? = null,
+    val captureMode: CaptureMode = CaptureMode.AMBIENT,
+    val captureTitle: String = "",
+    val meetingCategory: String = "",
+    val participantsCsv: String = "",
+    val consentConfirmed: Boolean = true,
     val sessionClipsCount: Int = 0,
     val inputDeviceName: String = "Built-in Mic",
     val vadBackendLabel: String = "Silero ONNX",
@@ -60,7 +66,14 @@ data class SovereignPipelineSnapshot(
 )
 
 sealed interface SovereignCaptureEvent {
-    data class SessionStarting(val sessionId: String) : SovereignCaptureEvent
+    data class SessionStarting(
+        val sessionId: String,
+        val captureMode: CaptureMode = CaptureMode.AMBIENT,
+        val captureTitle: String = "",
+        val meetingCategory: String = "",
+        val participantsCsv: String = "",
+        val consentConfirmed: Boolean = true
+    ) : SovereignCaptureEvent
     data object ListeningActive : SovereignCaptureEvent
     data object SpeechStarted : SovereignCaptureEvent
     data object TrailingSilenceStarted : SovereignCaptureEvent
@@ -90,6 +103,11 @@ class SovereignStateMachine @Inject constructor() {
             is SovereignCaptureEvent.SessionStarting -> cur.copy(
                 state = SovereignCaptureState.STARTING,
                 sessionId = event.sessionId,
+                captureMode = event.captureMode,
+                captureTitle = event.captureTitle,
+                meetingCategory = event.meetingCategory,
+                participantsCsv = event.participantsCsv,
+                consentConfirmed = event.consentConfirmed,
                 sessionClipsCount = 0,
                 interruptionReason = null,
                 lastError = null

@@ -37,6 +37,8 @@
 -keep class ai.onnxruntime.** { *; }
 -keep class com.k2fsa.sherpa.onnx.** { *; }
 -keep class dev.ffmpegkit.whisper.** { *; }
+-keep class net.zetetic.** { *; }
+-dontwarn net.zetetic.**
 -dontwarn com.google.ai.edge.litertlm.**
 -dontwarn javax.annotation.**
 -dontwarn org.conscrypt.**

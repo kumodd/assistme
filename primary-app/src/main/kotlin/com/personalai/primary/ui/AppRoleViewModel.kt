@@ -29,6 +29,16 @@ class AppRoleViewModel @Inject constructor(
             initialValue = null
         )
 
+    val appLockConfig: StateFlow<Pair<Boolean, Int>?> = settingsRepository.settingsFlow
+        .map<com.personalai.primary.data.prefs.PrimaryAppSettings, Pair<Boolean, Int>?> {
+            it.appLockEnabled to it.appLockTimeoutSeconds
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000L),
+            initialValue = null
+        )
+
     fun selectRole(role: AppDeviceRole) {
         viewModelScope.launch {
             settingsRepository.setDeviceRole(role)

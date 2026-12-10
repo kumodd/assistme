@@ -28,21 +28,81 @@ public enum SovereignL2capFraming {
     public static let reqEnd: UInt8 = 0
     public static let reqVaultDelta: UInt8 = 1
     public static let reqAudioClip: UInt8 = 2
+    public static let reqVaultDeltaAuth: UInt8 = 11
+    public static let reqAudioClipAuth: UInt8 = 12
 
     public static let statusOk: UInt8 = 0
     public static let statusNotFound: UInt8 = 1
     public static let statusError: UInt8 = 2
+    public static let statusUnauthorized: UInt8 = 3
 
     public static let chunkSize = 16_384
     public static let ivSize = 12
     public static let gcmTagSize = 16
+    public static let macSize = 32
     public static let maxDecompressedBytes = 16 * 1024 * 1024 // 16 MiB zip-bomb safety ceiling
+
+    public static func computeDeltaRequestMac(
+        sinceRevision: Int64,
+        sinceTimestampMs: Int64,
+        resumeOffsetBytes: Int64,
+        sessionHmacKey: Data,
+        sessionContext: Data
+    ) -> Data {
+        var msg = Data("L2CAP-DELTA-V2|".utf8)
+        msg.appendBigEndian(max(0, sinceRevision))
+        msg.appendBigEndian(max(0, sinceTimestampMs))
+        msg.appendBigEndian(max(0, resumeOffsetBytes))
+        msg.append(sessionContext)
+        return ProtocolCrypto.hmacSha256(key: sessionHmacKey, data: msg)
+    }
+
+    public static func computeAudioRequestMac(
+        segmentId: String,
+        resumeOffsetBytes: Int64,
+        sessionHmacKey: Data,
+        sessionContext: Data
+    ) -> Data {
+        let idBytes = Data(segmentId.utf8)
+        var msg = Data("L2CAP-AUDIO-V2|".utf8)
+        msg.appendBigEndian(UInt16(idBytes.count))
+        msg.append(idBytes)
+        msg.appendBigEndian(max(0, resumeOffsetBytes))
+        msg.append(sessionContext)
+        return ProtocolCrypto.hmacSha256(key: sessionHmacKey, data: msg)
+    }
 
     public static func buildVaultDeltaRequest(sinceRevision: Int64, sinceTimestampMs: Int64) -> Data {
         var out = Data(capacity: 17)
         out.append(reqVaultDelta)
         out.appendBigEndian(max(0, sinceRevision))
         out.appendBigEndian(max(0, sinceTimestampMs))
+        return out
+    }
+
+    public static func buildAuthenticatedVaultDeltaRequest(
+        sinceRevision: Int64,
+        sinceTimestampMs: Int64,
+        resumeOffsetBytes: Int64 = 0,
+        sessionHmacKey: Data,
+        sessionContext: Data
+    ) -> Data {
+        let safeRev = max(0, sinceRevision)
+        let safeTs = max(0, sinceTimestampMs)
+        let safeOff = max(0, resumeOffsetBytes)
+        let mac = computeDeltaRequestMac(
+            sinceRevision: safeRev,
+            sinceTimestampMs: safeTs,
+            resumeOffsetBytes: safeOff,
+            sessionHmacKey: sessionHmacKey,
+            sessionContext: sessionContext
+        )
+        var out = Data(capacity: 1 + 24 + macSize)
+        out.append(reqVaultDeltaAuth)
+        out.appendBigEndian(safeRev)
+        out.appendBigEndian(safeTs)
+        out.appendBigEndian(safeOff)
+        out.append(mac)
         return out
     }
 
@@ -56,8 +116,38 @@ public enum SovereignL2capFraming {
         return out
     }
 
+    public static func buildAuthenticatedAudioClipRequest(
+        segmentId: String,
+        resumeOffsetBytes: Int64 = 0,
+        sessionHmacKey: Data,
+        sessionContext: Data
+    ) -> Data {
+        let idBytes = Data(segmentId.utf8)
+        let safeOff = max(0, resumeOffsetBytes)
+        let mac = computeAudioRequestMac(
+            segmentId: segmentId,
+            resumeOffsetBytes: safeOff,
+            sessionHmacKey: sessionHmacKey,
+            sessionContext: sessionContext
+        )
+        var out = Data(capacity: 1 + 2 + idBytes.count + 8 + macSize)
+        out.append(reqAudioClipAuth)
+        out.appendBigEndian(UInt16(idBytes.count))
+        out.append(idBytes)
+        out.appendBigEndian(safeOff)
+        out.append(mac)
+        return out
+    }
+
     public static func buildEndOfSession() -> Data {
         Data([reqEnd])
+    }
+
+    public static func verifyDeltaBundleSha256(plainJsonData: Data, expectedSha256Hex: String) -> Bool {
+        let cleanExpected = expectedSha256Hex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard cleanExpected.count == 64 else { return false }
+        let actual = ProtocolCrypto.sha256Hex(plainJsonData)
+        return ProtocolCrypto.constantTimeEquals(Data(actual.utf8), Data(cleanExpected.utf8))
     }
 
     /// Encodes an AES-256-GCM chunked L2CAP response (matching Android's `streamEncryptedPayload`).
@@ -100,6 +190,7 @@ public enum SovereignL2capFraming {
         aadContext: String,
         resumeOffsetBytes: Int64 = 0,
         sessionEncryptionKey: Data,
+        onChunk: ((Data) -> Void)? = nil,
         onProgress: ((_ received: Int64, _ total: Int64) -> Void)? = nil
     ) throws -> Data {
         let status = try readExact(1)[0]
@@ -133,6 +224,7 @@ public enum SovereignL2capFraming {
             let box = try AES.GCM.SealedBox(nonce: AES.GCM.Nonce(data: iv), ciphertext: ct, tag: tag)
             let plain = try AES.GCM.open(box, using: symKey, authenticating: aad)
             result.append(plain)
+            onChunk?(plain)
             currentOffset += Int64(plain.count)
             onProgress?(currentOffset, totalLen)
         }

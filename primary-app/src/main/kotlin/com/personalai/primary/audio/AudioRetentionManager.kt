@@ -8,6 +8,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.personalai.primary.data.db.AsrProcessingStatus
+import com.personalai.primary.data.db.ExecutiveIntelligenceDao
 import com.personalai.primary.data.db.SyncedContentDao
 import com.personalai.primary.data.prefs.PrimarySettingsRepository
 import com.personalai.primary.security.PrimaryEncryptedAudioStorage
@@ -71,6 +72,7 @@ data class AudioCleanupReport(
 class AudioRetentionManager @Inject constructor(
     @ApplicationContext private val context: Context,
     private val syncedContentDao: SyncedContentDao,
+    private val executiveDao: ExecutiveIntelligenceDao,
     private val audioStorage: PrimaryEncryptedAudioStorage,
     private val settingsRepo: PrimarySettingsRepository,
     private val playbackHelper: AudioPlaybackHelper,
@@ -91,9 +93,10 @@ class AudioRetentionManager @Inject constructor(
                 val policy = settingsRepo.getSettings().audioRetentionPolicy
                 if (!policy.isHard60SecondShred) return@withLock
                 val seg = syncedContentDao.getSegment(segmentId) ?: return@withLock
-                if (!shouldAllowAutoShred(seg.asrStatus, seg.audioDeleted)) {
+                val preserveAudio = runCatching { executiveDao.isSessionAudioPreserved(seg.sessionId) }.getOrDefault(false)
+                if (!shouldAllowAutoShred(seg.asrStatus, seg.audioDeleted, preserveAudio)) {
                     if (!seg.audioDeleted) {
-                        Log.d(TAG, "Deferred 60s shred for seg #${seg.sequenceNumber} (${seg.asrStatus}); will shred after ASR completes")
+                        Log.d(TAG, "Deferred 60s shred for seg #${seg.sequenceNumber} (${seg.asrStatus}, preserveAudio=$preserveAudio)")
                     }
                     return@withLock
                 }
@@ -122,7 +125,8 @@ class AudioRetentionManager @Inject constructor(
                 if (exportManager.isExporting(segmentId)) return@withLock false
 
                 val seg = syncedContentDao.getSegment(segmentId) ?: return@withLock false
-                if (seg.audioDeleted) return@withLock false
+                val preserveAudio = runCatching { executiveDao.isSessionAudioPreserved(seg.sessionId) }.getOrDefault(false)
+                if (preserveAudio || seg.audioDeleted) return@withLock false
                 if (playbackHelper.playingSegmentId.value == segmentId) {
                     // Defer deletion until next cleanup sweep while user is actively listening.
                     return@withLock false
@@ -158,10 +162,14 @@ class AudioRetentionManager @Inject constructor(
                     }
                 }
 
+                val preservedSessions = mutableMapOf<String, Boolean>()
                 var deleted = 0
                 var freed = 0L
                 for (seg in eligible) {
-                    if (!shouldAllowAutoShred(seg.asrStatus, seg.audioDeleted)) continue
+                    val preserveAudio = preservedSessions.getOrPut(seg.sessionId) {
+                        runCatching { executiveDao.isSessionAudioPreserved(seg.sessionId) }.getOrDefault(false)
+                    }
+                    if (!shouldAllowAutoShred(seg.asrStatus, seg.audioDeleted, preserveAudio)) continue
                     if (exportManager.isExporting(seg.segmentId)) continue
                     if (playbackHelper.playingSegmentId.value == seg.segmentId) {
                         playbackHelper.stop()
@@ -207,8 +215,13 @@ class AudioRetentionManager @Inject constructor(
         private const val TAG = "AudioRetentionManager"
         private const val WORK_NAME = "second_mind_audio_retention_v2"
 
-        fun shouldAllowAutoShred(asrStatus: AsrProcessingStatus, audioDeleted: Boolean): Boolean {
-            return !audioDeleted &&
+        fun shouldAllowAutoShred(
+            asrStatus: AsrProcessingStatus,
+            audioDeleted: Boolean,
+            sessionPreserveAudio: Boolean = false
+        ): Boolean {
+            return !sessionPreserveAudio &&
+                !audioDeleted &&
                 asrStatus != AsrProcessingStatus.PENDING &&
                 asrStatus != AsrProcessingStatus.PROCESSING
         }

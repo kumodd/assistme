@@ -81,7 +81,8 @@ import kotlinx.coroutines.launch
 private val MODEL_MANAGER_TABS = listOf(
     ModelCategory.LLM to "LLM",
     ModelCategory.ASR to "ASR",
-    ModelCategory.EMBEDDINGS to "Emb"
+    ModelCategory.EMBEDDINGS to "Emb",
+    ModelCategory.SPEAKER to "Speaker"
 )
 
 @Composable
@@ -745,6 +746,7 @@ private fun isModelLoadedInRam(status: LocalModelStatus, res: RuntimeResidencySn
         ModelCategory.LLM -> res.llmResident && res.activeLlmModelId.equals(status.spec.id, ignoreCase = true)
         ModelCategory.ASR -> res.asrResident && res.activeAsrBackend?.wireId.equals(status.spec.id, ignoreCase = true)
         ModelCategory.EMBEDDINGS -> res.embeddingResident && res.activeEmbeddingModelId.equals(status.spec.id, ignoreCase = true)
+        ModelCategory.SPEAKER -> res.speakerResident && status.isPresent
     }
 }
 

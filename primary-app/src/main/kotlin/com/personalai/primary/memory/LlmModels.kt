@@ -42,7 +42,14 @@ data class GroundedSourceSnippet(
     val formattedTime: String,
     val category: MemoryCategory? = null,
     val certaintyLevel: CertaintyLevel? = null,
-    val text: String
+    val text: String,
+    val sessionId: String? = null,
+    val sourceLabel: String? = null,
+    val sourceCaptureMode: String? = null,
+    val speakerLabel: String? = null,
+    val relativeTimestampLabel: String? = null,
+    val recordType: String? = null,
+    val verificationLabel: String? = null
 )
 
 data class AskConversationTurn(
@@ -57,7 +64,9 @@ data class AskAiAnswer(
     val citedSources: List<GroundedSourceSnippet>,
     val providerUsed: String,
     val grounded: Boolean,
-    val followUpSuggestions: List<String> = emptyList()
+    val followUpSuggestions: List<String> = emptyList(),
+    val detectedIntentLabel: String? = null,
+    val retrievalChannelsUsed: List<String> = emptyList()
 )
 
 interface LlmProvider {

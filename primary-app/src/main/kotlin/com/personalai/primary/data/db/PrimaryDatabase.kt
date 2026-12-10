@@ -84,7 +84,12 @@ enum class EmbeddingOwnerType {
     TRANSCRIPT,
     MEMORY,
     TRANSCRIPT_CHUNK,
-    SUMMARY
+    SUMMARY,
+    DECISION,
+    COMMITMENT,
+    OPPORTUNITY,
+    PERSON,
+    COMPANY
 }
 
 @Entity(tableName = "paired_recorders")
@@ -461,6 +466,82 @@ class PrimaryTypeConverters {
 
     @TypeConverter fun fromPeerRole(value: PeerRoleType): String = value.name
     @TypeConverter fun toPeerRole(value: String): PeerRoleType = PeerRoleType.parseOrDefault(value)
+
+    @TypeConverter fun fromCaptureMode(value: CaptureMode): String = value.name
+    @TypeConverter fun toCaptureMode(value: String): CaptureMode =
+        runCatching { CaptureMode.valueOf(value) }.getOrDefault(CaptureMode.AMBIENT)
+
+    @TypeConverter fun fromVerificationStatus(value: VerificationStatus): String = value.name
+    @TypeConverter fun toVerificationStatus(value: String): VerificationStatus =
+        runCatching { VerificationStatus.valueOf(value) }.getOrDefault(VerificationStatus.UNVERIFIED)
+
+    @TypeConverter fun fromStatementKind(value: StatementKind): String = value.name
+    @TypeConverter fun toStatementKind(value: String): StatementKind =
+        runCatching { StatementKind.valueOf(value) }.getOrDefault(StatementKind.TENTATIVE)
+
+    @TypeConverter fun fromDecisionStatus(value: DecisionStatus): String = value.name
+    @TypeConverter fun toDecisionStatus(value: String): DecisionStatus =
+        runCatching { DecisionStatus.valueOf(value) }.getOrDefault(DecisionStatus.PROPOSED)
+
+    @TypeConverter fun fromDecisionAttributionType(value: DecisionAttributionType): String = value.name
+    @TypeConverter fun toDecisionAttributionType(value: String): DecisionAttributionType =
+        runCatching { DecisionAttributionType.valueOf(value) }.getOrDefault(DecisionAttributionType.IDEA)
+
+    @TypeConverter fun fromCommitmentOwnerRole(value: CommitmentOwnerRole): String = value.name
+    @TypeConverter fun toCommitmentOwnerRole(value: String): CommitmentOwnerRole =
+        runCatching { CommitmentOwnerRole.valueOf(value) }.getOrDefault(CommitmentOwnerRole.UNKNOWN)
+
+    @TypeConverter fun fromCommitmentStatus(value: CommitmentStatus): String = value.name
+    @TypeConverter fun toCommitmentStatus(value: String): CommitmentStatus =
+        runCatching { CommitmentStatus.valueOf(value) }.getOrDefault(CommitmentStatus.PENDING)
+
+    @TypeConverter fun fromOpportunityType(value: OpportunityType): String = value.name
+    @TypeConverter fun toOpportunityType(value: String): OpportunityType =
+        runCatching { OpportunityType.valueOf(value) }.getOrDefault(OpportunityType.OTHER)
+
+    @TypeConverter fun fromOpportunityStage(value: OpportunityStage): String = value.name
+    @TypeConverter fun toOpportunityStage(value: String): OpportunityStage =
+        runCatching { OpportunityStage.valueOf(value) }.getOrDefault(OpportunityStage.MENTIONED)
+
+    @TypeConverter fun fromRiskSeverity(value: RiskSeverity): String = value.name
+    @TypeConverter fun toRiskSeverity(value: String): RiskSeverity =
+        runCatching { RiskSeverity.valueOf(value) }.getOrDefault(RiskSeverity.MEDIUM)
+
+    @TypeConverter fun fromFinancialMetricType(value: FinancialMetricType): String = value.name
+    @TypeConverter fun toFinancialMetricType(value: String): FinancialMetricType =
+        runCatching { FinancialMetricType.valueOf(value) }.getOrDefault(FinancialMetricType.OTHER)
+
+    @TypeConverter fun fromEvidenceOwnerType(value: EvidenceOwnerType): String = value.name
+    @TypeConverter fun toEvidenceOwnerType(value: String): EvidenceOwnerType =
+        runCatching { EvidenceOwnerType.valueOf(value) }.getOrDefault(EvidenceOwnerType.MEMORY)
+
+    @TypeConverter fun fromSpeakerMatchState(value: SpeakerMatchState): String = value.name
+    @TypeConverter fun toSpeakerMatchState(value: String): SpeakerMatchState =
+        runCatching { SpeakerMatchState.valueOf(value) }.getOrDefault(SpeakerMatchState.UNKNOWN)
+
+    @TypeConverter fun fromVoiceConsentStatus(value: VoiceConsentStatus): String = value.name
+    @TypeConverter fun toVoiceConsentStatus(value: String): VoiceConsentStatus =
+        runCatching { VoiceConsentStatus.valueOf(value) }.getOrDefault(VoiceConsentStatus.NOT_REQUESTED)
+
+    @TypeConverter fun fromVoiceVerificationStatus(value: VoiceVerificationStatus): String = value.name
+    @TypeConverter fun toVoiceVerificationStatus(value: String): VoiceVerificationStatus =
+        runCatching { VoiceVerificationStatus.valueOf(value) }.getOrDefault(VoiceVerificationStatus.UNVERIFIED)
+
+    @TypeConverter fun fromDiarizationStatus(value: DiarizationStatus): String = value.name
+    @TypeConverter fun toDiarizationStatus(value: String): DiarizationStatus =
+        runCatching { DiarizationStatus.valueOf(value) }.getOrDefault(DiarizationStatus.PENDING)
+
+    @TypeConverter fun fromEntityKind(value: EntityKind): String = value.name
+    @TypeConverter fun toEntityKind(value: String): EntityKind =
+        runCatching { EntityKind.valueOf(value) }.getOrDefault(EntityKind.OTHER)
+
+    @TypeConverter fun fromRelationshipType(value: RelationshipType): String = value.name
+    @TypeConverter fun toRelationshipType(value: String): RelationshipType =
+        runCatching { RelationshipType.valueOf(value) }.getOrDefault(RelationshipType.OTHER)
+
+    @TypeConverter fun fromAliasMatchType(value: AliasMatchType): String = value.name
+    @TypeConverter fun toAliasMatchType(value: String): AliasMatchType =
+        runCatching { AliasMatchType.valueOf(value) }.getOrDefault(AliasMatchType.EXACT)
 }
 
 @Dao
@@ -506,6 +587,9 @@ interface SyncedContentDao {
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertSegment(segment: SyncedSegmentEntity): Long
+
+    @Query("SELECT * FROM synced_segments WHERE sessionId = :sessionId ORDER BY startTimestampMs ASC")
+    suspend fun getSegmentsBySession(sessionId: String): List<SyncedSegmentEntity>
 
     @Query("SELECT * FROM synced_segments WHERE segmentId = :segmentId LIMIT 1")
     suspend fun getSegment(segmentId: String): SyncedSegmentEntity?
@@ -656,6 +740,12 @@ interface TranscriptDao {
     @Query("SELECT * FROM transcripts WHERE sessionId = :sessionId ORDER BY startTimeMs ASC")
     suspend fun getBySession(sessionId: String): List<TranscriptEntity>
 
+    @Query("SELECT * FROM transcripts WHERE sessionId = :sessionId ORDER BY startTimeMs ASC")
+    fun observeBySession(sessionId: String): Flow<List<TranscriptEntity>>
+
+    @Query("UPDATE transcripts SET speakerLabel = :speakerLabel WHERE transcriptId = :transcriptId")
+    suspend fun updateSpeakerLabel(transcriptId: String, speakerLabel: String?)
+
     @Query("SELECT * FROM transcripts WHERE memoryExtractionStatus = 'PENDING' ORDER BY startTimeMs ASC")
     suspend fun getPendingMemoryExtraction(): List<TranscriptEntity>
 
@@ -794,6 +884,12 @@ interface MemoryDao {
     @Query("SELECT * FROM summaries ORDER BY periodEndMs DESC, createdAtMs DESC LIMIT :limit")
     fun observeSummaries(limit: Int = 60): Flow<List<SummaryEntity>>
 
+    @Query("SELECT * FROM summaries WHERE summaryId = :summaryId LIMIT 1")
+    suspend fun getSummaryById(summaryId: String): SummaryEntity?
+
+    @Query("SELECT * FROM summaries WHERE sessionId = :sessionId ORDER BY createdAtMs DESC LIMIT 1")
+    fun observeSummaryBySession(sessionId: String): Flow<SummaryEntity?>
+
     @Query("SELECT * FROM summaries WHERE summaryType = :type AND periodStartMs >= :sinceStartMs ORDER BY createdAtMs DESC LIMIT 1")
     suspend fun findRecentSummaryByType(type: SummaryType, sinceStartMs: Long): SummaryEntity?
 
@@ -908,6 +1004,9 @@ interface TranscriptChunkDao {
     @Query("SELECT * FROM transcript_chunks ORDER BY endTimeMs DESC LIMIT :limit")
     suspend fun getRecent(limit: Int = 120): List<TranscriptChunkEntity>
 
+    @Query("SELECT * FROM transcript_chunks WHERE rollingSummary IS NULL ORDER BY endTimeMs DESC LIMIT :limit")
+    suspend fun getUnsummarizedChunks(limit: Int = 3): List<TranscriptChunkEntity>
+
     @Query("SELECT * FROM transcript_chunks WHERE chunkId IN (:ids)")
     suspend fun getByIds(ids: List<String>): List<TranscriptChunkEntity>
 
@@ -935,9 +1034,26 @@ interface TranscriptChunkDao {
         AskAiAuditEntity::class,
         VaultTombstoneEntity::class,
         SovereignCommandDedupeEntity::class,
-        TranscriptChunkEntity::class
+        TranscriptChunkEntity::class,
+        ConversationSessionEntity::class,
+        EvidenceReferenceEntity::class,
+        DecisionEntity::class,
+        CommitmentEntity::class,
+        OpportunityEntity::class,
+        RiskEntity::class,
+        FinancialRecordEntity::class,
+        OpenQuestionEntity::class,
+        MeetingParticipantEntity::class,
+        VoiceProfileEntity::class,
+        SpeakerTurnEntity::class,
+        SpeakerCorrectionAuditEntity::class,
+        PersonEntity::class,
+        CompanyEntity::class,
+        RelationshipEntity::class,
+        EntityAliasEntity::class,
+        ConversationEntityLinkEntity::class
     ],
-    version = 7,
+    version = 10,
     exportSchema = true
 )
 @TypeConverters(PrimaryTypeConverters::class)
@@ -949,6 +1065,9 @@ abstract class PrimaryDatabase : RoomDatabase() {
     abstract fun memoryDao(): MemoryDao
     abstract fun sovereignSyncDao(): SovereignSyncDao
     abstract fun transcriptChunkDao(): TranscriptChunkDao
+    abstract fun executiveIntelligenceDao(): ExecutiveIntelligenceDao
+    abstract fun speakerMeetingDao(): SpeakerMeetingDao
+    abstract fun executiveGraphDao(): ExecutiveGraphDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -1243,6 +1362,429 @@ abstract class PrimaryDatabase : RoomDatabase() {
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_transcript_chunks_sessionId_startTimeMs` ON `transcript_chunks` (`sessionId`, `startTimeMs`)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_transcript_chunks_startTimeMs` ON `transcript_chunks` (`startTimeMs`)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_transcript_chunks_endTimeMs` ON `transcript_chunks` (`endTimeMs`)")
+            }
+        }
+
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `conversation_sessions` (
+                        `sessionId` TEXT NOT NULL,
+                        `captureMode` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `category` TEXT NOT NULL,
+                        `participantsCsv` TEXT NOT NULL,
+                        `consentConfirmed` INTEGER NOT NULL,
+                        `preserveAudio` INTEGER NOT NULL,
+                        `summaryId` TEXT,
+                        `createdAtMs` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`sessionId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_conversation_sessions_captureMode` ON `conversation_sessions` (`captureMode`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_conversation_sessions_updatedAtMs` ON `conversation_sessions` (`updatedAtMs`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `evidence_references` (
+                        `evidenceId` TEXT NOT NULL,
+                        `ownerType` TEXT NOT NULL,
+                        `ownerId` TEXT NOT NULL,
+                        `sessionId` TEXT NOT NULL,
+                        `segmentId` TEXT,
+                        `transcriptId` TEXT,
+                        `speakerLabel` TEXT,
+                        `timestampStartMs` INTEGER NOT NULL,
+                        `timestampEndMs` INTEGER NOT NULL,
+                        `quoteText` TEXT NOT NULL,
+                        `confidence` REAL NOT NULL,
+                        `verificationStatus` TEXT NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`evidenceId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_evidence_references_ownerType_ownerId` ON `evidence_references` (`ownerType`, `ownerId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_evidence_references_transcriptId` ON `evidence_references` (`transcriptId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_evidence_references_sessionId` ON `evidence_references` (`sessionId`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `decisions` (
+                        `decisionId` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `description` TEXT NOT NULL,
+                        `ownerName` TEXT,
+                        `participantsCsv` TEXT NOT NULL,
+                        `supportingContext` TEXT NOT NULL,
+                        `attributionType` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `sessionId` TEXT NOT NULL,
+                        `sourceTranscriptId` TEXT NOT NULL,
+                        `decidedAtMs` INTEGER NOT NULL,
+                        `confidence` REAL NOT NULL,
+                        `verificationStatus` TEXT NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`decisionId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_decisions_status` ON `decisions` (`status`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_decisions_sessionId` ON `decisions` (`sessionId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_decisions_sourceTranscriptId` ON `decisions` (`sourceTranscriptId`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `commitments` (
+                        `commitmentId` TEXT NOT NULL,
+                        `ownerRole` TEXT NOT NULL,
+                        `ownerName` TEXT NOT NULL,
+                        `recipientName` TEXT,
+                        `actionText` TEXT NOT NULL,
+                        `dueAtMs` INTEGER,
+                        `dueLabel` TEXT,
+                        `status` TEXT NOT NULL,
+                        `linkedTaskId` TEXT,
+                        `sessionId` TEXT NOT NULL,
+                        `sourceTranscriptId` TEXT NOT NULL,
+                        `confidence` REAL NOT NULL,
+                        `verificationStatus` TEXT NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`commitmentId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_commitments_status` ON `commitments` (`status`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_commitments_ownerRole` ON `commitments` (`ownerRole`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_commitments_dueAtMs` ON `commitments` (`dueAtMs`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_commitments_sessionId` ON `commitments` (`sessionId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_commitments_sourceTranscriptId` ON `commitments` (`sourceTranscriptId`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `opportunities` (
+                        `opportunityId` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `description` TEXT NOT NULL,
+                        `opportunityType` TEXT NOT NULL,
+                        `relatedEntityName` TEXT,
+                        `potentialValueText` TEXT,
+                        `nextStep` TEXT,
+                        `stage` TEXT NOT NULL,
+                        `sessionId` TEXT NOT NULL,
+                        `sourceTranscriptId` TEXT NOT NULL,
+                        `confidence` REAL NOT NULL,
+                        `verificationStatus` TEXT NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`opportunityId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_opportunities_opportunityType` ON `opportunities` (`opportunityType`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_opportunities_stage` ON `opportunities` (`stage`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_opportunities_sessionId` ON `opportunities` (`sessionId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_opportunities_sourceTranscriptId` ON `opportunities` (`sourceTranscriptId`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `risks` (
+                        `riskId` TEXT NOT NULL,
+                        `description` TEXT NOT NULL,
+                        `relatedEntityName` TEXT,
+                        `severity` TEXT NOT NULL,
+                        `sessionId` TEXT NOT NULL,
+                        `sourceTranscriptId` TEXT NOT NULL,
+                        `confidence` REAL NOT NULL,
+                        `verificationStatus` TEXT NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`riskId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_risks_severity` ON `risks` (`severity`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_risks_sessionId` ON `risks` (`sessionId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_risks_sourceTranscriptId` ON `risks` (`sourceTranscriptId`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `financial_records` (
+                        `financialId` TEXT NOT NULL,
+                        `metricType` TEXT NOT NULL,
+                        `amountValue` REAL,
+                        `currency` TEXT NOT NULL,
+                        `rawAmountText` TEXT NOT NULL,
+                        `periodLabel` TEXT,
+                        `relatedEntityName` TEXT,
+                        `statementKind` TEXT NOT NULL,
+                        `originalStatement` TEXT NOT NULL,
+                        `sessionId` TEXT NOT NULL,
+                        `sourceTranscriptId` TEXT NOT NULL,
+                        `confidence` REAL NOT NULL,
+                        `verificationStatus` TEXT NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`financialId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_financial_records_metricType` ON `financial_records` (`metricType`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_financial_records_statementKind` ON `financial_records` (`statementKind`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_financial_records_sessionId` ON `financial_records` (`sessionId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_financial_records_sourceTranscriptId` ON `financial_records` (`sourceTranscriptId`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `open_questions` (
+                        `questionId` TEXT NOT NULL,
+                        `questionText` TEXT NOT NULL,
+                        `isAnswered` INTEGER NOT NULL,
+                        `answerSummary` TEXT,
+                        `responsibleName` TEXT,
+                        `sessionId` TEXT NOT NULL,
+                        `sourceTranscriptId` TEXT NOT NULL,
+                        `confidence` REAL NOT NULL,
+                        `verificationStatus` TEXT NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`questionId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_open_questions_isAnswered` ON `open_questions` (`isAnswered`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_open_questions_sessionId` ON `open_questions` (`sessionId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_open_questions_sourceTranscriptId` ON `open_questions` (`sourceTranscriptId`)")
+            }
+        }
+
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `conversation_sessions` ADD COLUMN `diarizationStatus` TEXT NOT NULL DEFAULT 'PENDING'")
+                db.execSQL("ALTER TABLE `conversation_sessions` ADD COLUMN `diarizationNote` TEXT NOT NULL DEFAULT ''")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `meeting_participants` (
+                        `participantId` TEXT NOT NULL,
+                        `sessionId` TEXT NOT NULL,
+                        `displayName` TEXT NOT NULL,
+                        `organization` TEXT NOT NULL,
+                        `designation` TEXT NOT NULL,
+                        `voiceProfileId` TEXT,
+                        `isPrincipal` INTEGER NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`participantId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_meeting_participants_sessionId` ON `meeting_participants` (`sessionId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_meeting_participants_voiceProfileId` ON `meeting_participants` (`voiceProfileId`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `voice_profiles` (
+                        `profileId` TEXT NOT NULL,
+                        `personId` TEXT NOT NULL,
+                        `displayName` TEXT NOT NULL,
+                        `organization` TEXT NOT NULL,
+                        `designation` TEXT NOT NULL,
+                        `isPrincipal` INTEGER NOT NULL,
+                        `encryptedEmbeddingB64` TEXT NOT NULL,
+                        `embeddingModelId` TEXT NOT NULL,
+                        `embeddingDim` INTEGER NOT NULL,
+                        `sampleCount` INTEGER NOT NULL,
+                        `totalEnrollmentAudioMs` INTEGER NOT NULL,
+                        `consentStatus` TEXT NOT NULL,
+                        `consentRecordedAtMs` INTEGER NOT NULL,
+                        `verificationStatus` TEXT NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`profileId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_voice_profiles_personId` ON `voice_profiles` (`personId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_voice_profiles_displayName` ON `voice_profiles` (`displayName`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `speaker_turns` (
+                        `turnId` TEXT NOT NULL,
+                        `sessionId` TEXT NOT NULL,
+                        `segmentId` TEXT,
+                        `transcriptId` TEXT,
+                        `clusterSpeakerId` TEXT NOT NULL,
+                        `startTimeMs` INTEGER NOT NULL,
+                        `endTimeMs` INTEGER NOT NULL,
+                        `relativeStartMs` INTEGER NOT NULL,
+                        `relativeEndMs` INTEGER NOT NULL,
+                        `text` TEXT NOT NULL,
+                        `matchedProfileId` TEXT,
+                        `matchedDisplayName` TEXT,
+                        `matchConfidence` REAL NOT NULL,
+                        `matchState` TEXT NOT NULL,
+                        `isOverlappingSpeech` INTEGER NOT NULL,
+                        `isManuallyCorrected` INTEGER NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`turnId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_speaker_turns_sessionId` ON `speaker_turns` (`sessionId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_speaker_turns_sessionId_startTimeMs` ON `speaker_turns` (`sessionId`, `startTimeMs`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_speaker_turns_transcriptId` ON `speaker_turns` (`transcriptId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_speaker_turns_matchedProfileId` ON `speaker_turns` (`matchedProfileId`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `speaker_correction_audit` (
+                        `auditId` TEXT NOT NULL,
+                        `sessionId` TEXT NOT NULL,
+                        `turnId` TEXT,
+                        `clusterSpeakerId` TEXT NOT NULL,
+                        `previousDisplayName` TEXT,
+                        `previousProfileId` TEXT,
+                        `previousMatchState` TEXT NOT NULL,
+                        `newDisplayName` TEXT NOT NULL,
+                        `newProfileId` TEXT,
+                        `appliedToWholeCluster` INTEGER NOT NULL,
+                        `note` TEXT NOT NULL,
+                        `correctedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`auditId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_speaker_correction_audit_sessionId` ON `speaker_correction_audit` (`sessionId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_speaker_correction_audit_correctedAtMs` ON `speaker_correction_audit` (`correctedAtMs`)")
+            }
+        }
+
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `people` (
+                        `personId` TEXT NOT NULL,
+                        `canonicalName` TEXT NOT NULL,
+                        `normalizedName` TEXT NOT NULL,
+                        `primaryCompanyId` TEXT,
+                        `organization` TEXT NOT NULL,
+                        `designation` TEXT NOT NULL,
+                        `roleLabel` TEXT NOT NULL,
+                        `relationshipToPrincipal` TEXT NOT NULL,
+                        `contactAssociation` TEXT NOT NULL,
+                        `voiceProfileId` TEXT,
+                        `isPrincipal` INTEGER NOT NULL,
+                        `notes` TEXT NOT NULL,
+                        `mentionCount` INTEGER NOT NULL,
+                        `firstSeenAtMs` INTEGER NOT NULL,
+                        `lastInteractionAtMs` INTEGER NOT NULL,
+                        `verificationStatus` TEXT NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`personId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_people_normalizedName` ON `people` (`normalizedName`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_people_primaryCompanyId` ON `people` (`primaryCompanyId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_people_voiceProfileId` ON `people` (`voiceProfileId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_people_lastInteractionAtMs` ON `people` (`lastInteractionAtMs`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `companies` (
+                        `companyId` TEXT NOT NULL,
+                        `canonicalName` TEXT NOT NULL,
+                        `normalizedName` TEXT NOT NULL,
+                        `industry` TEXT NOT NULL,
+                        `businessModel` TEXT NOT NULL,
+                        `productsSummary` TEXT NOT NULL,
+                        `revenueSummary` TEXT NOT NULL,
+                        `valuationSummary` TEXT NOT NULL,
+                        `notes` TEXT NOT NULL,
+                        `mentionCount` INTEGER NOT NULL,
+                        `firstSeenAtMs` INTEGER NOT NULL,
+                        `lastMentionedAtMs` INTEGER NOT NULL,
+                        `verificationStatus` TEXT NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`companyId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_companies_normalizedName` ON `companies` (`normalizedName`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_companies_industry` ON `companies` (`industry`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_companies_lastMentionedAtMs` ON `companies` (`lastMentionedAtMs`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `relationships` (
+                        `relationshipId` TEXT NOT NULL,
+                        `fromEntityType` TEXT NOT NULL,
+                        `fromEntityId` TEXT NOT NULL,
+                        `fromEntityName` TEXT NOT NULL,
+                        `toEntityType` TEXT NOT NULL,
+                        `toEntityId` TEXT NOT NULL,
+                        `toEntityName` TEXT NOT NULL,
+                        `relationshipType` TEXT NOT NULL,
+                        `description` TEXT NOT NULL,
+                        `sessionId` TEXT,
+                        `sourceTranscriptId` TEXT,
+                        `confidence` REAL NOT NULL,
+                        `verificationStatus` TEXT NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`relationshipId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_relationships_fromEntityType_fromEntityId` ON `relationships` (`fromEntityType`, `fromEntityId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_relationships_toEntityType_toEntityId` ON `relationships` (`toEntityType`, `toEntityId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_relationships_relationshipType` ON `relationships` (`relationshipType`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_relationships_sourceTranscriptId` ON `relationships` (`sourceTranscriptId`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `entity_aliases` (
+                        `aliasId` TEXT NOT NULL,
+                        `entityType` TEXT NOT NULL,
+                        `entityId` TEXT NOT NULL,
+                        `aliasText` TEXT NOT NULL,
+                        `normalizedAlias` TEXT NOT NULL,
+                        `matchType` TEXT NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`aliasId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_entity_aliases_entityType_normalizedAlias` ON `entity_aliases` (`entityType`, `normalizedAlias`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_entity_aliases_entityType_entityId` ON `entity_aliases` (`entityType`, `entityId`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `conversation_entity_links` (
+                        `linkId` TEXT NOT NULL,
+                        `sessionId` TEXT NOT NULL,
+                        `transcriptId` TEXT,
+                        `entityType` TEXT NOT NULL,
+                        `entityId` TEXT NOT NULL,
+                        `mentionTimestampMs` INTEGER NOT NULL,
+                        `snippet` TEXT NOT NULL,
+                        PRIMARY KEY(`linkId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_conversation_entity_links_entityType_entityId_mentionTimestampMs` ON `conversation_entity_links` (`entityType`, `entityId`, `mentionTimestampMs`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_conversation_entity_links_sessionId` ON `conversation_entity_links` (`sessionId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_conversation_entity_links_transcriptId` ON `conversation_entity_links` (`transcriptId`)")
             }
         }
     }

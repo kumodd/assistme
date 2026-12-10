@@ -51,11 +51,15 @@ import com.personalai.primary.asr.AsrLanguageMode
 import com.personalai.primary.audio.AudioRetentionManager
 import com.personalai.primary.audio.AudioRetentionPolicy
 import com.personalai.primary.data.db.AsrProcessingStatus
+import com.personalai.primary.data.db.CaptureMode
+import com.personalai.primary.data.db.ExecutiveGraphDao
+import com.personalai.primary.data.db.ExecutiveIntelligenceDao
 import com.personalai.primary.data.db.MemoryDao
 import com.personalai.primary.data.db.SummaryType
 import com.personalai.primary.data.db.SyncedContentDao
 import com.personalai.primary.data.prefs.DeviceTierOverride
 import com.personalai.primary.data.prefs.PrimarySettingsRepository
+import com.personalai.primary.executive.DailyExecutiveBriefingEngine
 import com.personalai.primary.memory.LlmProviderType
 import com.personalai.primary.memory.MemoryCoordinator
 import com.personalai.primary.memory.SecondMindInsightsEngine
@@ -189,7 +193,9 @@ class SovereignBleHostManager @Inject constructor(
     private val syncExporter: SovereignVaultSyncExporter,
     private val credentialsStore: SovereignBleCredentialsStore,
     private val dedupeStore: SovereignRoomCommandDedupeStore,
-    private val l2capServer: SovereignL2capServer
+    private val l2capServer: SovereignL2capServer,
+    private val executiveDao: ExecutiveIntelligenceDao,
+    private val executiveGraphDao: ExecutiveGraphDao
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -898,6 +904,18 @@ class SovereignBleHostManager @Inject constructor(
                 )
             }
             is CommandValidationResult.Execute -> {
+                if (validation.commandType.isSovereignCommand && !validation.envelope.isPayloadEncrypted) {
+                    sendAck(
+                        device = device,
+                        commandId = validation.envelope.commandId,
+                        commandType = validation.commandType,
+                        success = false,
+                        errorCode = ProtocolErrorCode.AUTH_FAILED,
+                        message = "Sovereign commands require encrypted payload",
+                        encryptPayload = currentSessionKeys != null
+                    )
+                    return
+                }
                 val env = if (validation.envelope.isPayloadEncrypted) {
                     val encKey = currentSessionKeys?.encryptionKey
                     if (encKey == null) {
@@ -1184,12 +1202,25 @@ class SovereignBleHostManager @Inject constructor(
                         "Android blocks starting a stopped mic from background. Tap the notification on your Sovereign Vault phone once — then use Pause Mic (Standby) for instant remote resume."
                     )
                 } else {
+                    val requestedMode = req.captureModeName
+                        ?.let { runCatching { CaptureMode.valueOf(it.trim().uppercase()) }.getOrNull() }
+                        ?: CaptureMode.AMBIENT
                     val startIntent = Intent(context, SovereignVaultService::class.java).apply {
                         action = SovereignVaultService.ACTION_START
+                        putExtra(SovereignVaultService.EXTRA_CAPTURE_MODE, requestedMode.name)
+                        putExtra(SovereignVaultService.EXTRA_CAPTURE_TITLE, req.meetingTitle.orEmpty())
+                        putExtra(SovereignVaultService.EXTRA_MEETING_CATEGORY, req.meetingCategory.orEmpty())
+                        putExtra(SovereignVaultService.EXTRA_MEETING_PARTICIPANTS_CSV, req.participantsCsv.orEmpty())
+                        putExtra(SovereignVaultService.EXTRA_CONSENT_CONFIRMED, true)
                     }
                     try {
                         context.startForegroundService(startIntent)
-                        buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, true, message = "Started live listening on Sovereign Vault")
+                        val modeLabel = if (req.meetingTitle.isNullOrBlank()) {
+                            requestedMode.displayName
+                        } else {
+                            "${requestedMode.displayName}: ${req.meetingTitle}"
+                        }
+                        buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, true, message = "Started $modeLabel on Sovereign Vault")
                     } catch (e: Throwable) {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
                             postTapToArmNotification()
@@ -1360,13 +1391,19 @@ class SovereignBleHostManager @Inject constructor(
                     val parsedIdx = src.citationTag.removePrefix("S").removePrefix("s").toIntOrNull() ?: (idx + 1)
                     SovereignCitedSourceDto(
                         sourceIndex = parsedIdx,
-                        ownerType = src.category?.name ?: "TRANSCRIPT",
+                        ownerType = src.category?.name ?: (src.recordType ?: "TRANSCRIPT"),
                         transcriptId = src.transcriptId,
                         memoryId = src.memoryId,
                         title = src.citationTag,
                         snippet = src.text.take(220),
                         timestampMs = src.timestampMs,
-                        certainty = src.certaintyLevel?.name ?: "EXPLICIT"
+                        certainty = src.certaintyLevel?.name ?: "EXPLICIT",
+                        sessionId = src.sessionId,
+                        sourceLabel = src.sourceLabel,
+                        speakerLabel = src.speakerLabel,
+                        relativeTimestampLabel = src.relativeTimestampLabel,
+                        recordType = src.recordType,
+                        verificationLabel = src.verificationLabel
                     )
                 }
                 pushAskStreamEvent(
@@ -1381,7 +1418,9 @@ class SovereignBleHostManager @Inject constructor(
                         followUpSuggestions = answer.followUpSuggestions,
                         providerUsed = answer.providerUsed,
                         grounded = answer.grounded,
-                        vaultRevision = rev
+                        vaultRevision = rev,
+                        detectedIntentLabel = answer.detectedIntentLabel,
+                        retrievalChannelsUsed = answer.retrievalChannelsUsed
                     )
                 )
             } catch (_: CancellationException) {
@@ -1498,6 +1537,28 @@ class SovereignBleHostManager @Inject constructor(
                             vaultRevision = syncExporter.currentRevision()
                         )
                     }
+                    SovereignReportType.DAILY_EXECUTIVE_BRIEFING -> {
+                        val report = DailyExecutiveBriefingEngine.generateReport(
+                            nowMs = System.currentTimeMillis(),
+                            commitments = executiveDao.getAllCommitments(300),
+                            decisions = executiveDao.getAllDecisions(300),
+                            opportunities = executiveDao.getAllOpportunities(200),
+                            risks = executiveDao.getAllRisks(200),
+                            financials = executiveDao.getAllFinancialRecords(200),
+                            openQuestions = executiveDao.getAllOpenQuestions(200),
+                            people = executiveGraphDao.getAllPeople(),
+                            companies = executiveGraphDao.getAllCompanies(),
+                            relationships = executiveGraphDao.getAllRelationships(300),
+                            sessions = executiveDao.getRecentConversations(120),
+                            evidenceReferences = executiveDao.getRecentEvidence(400)
+                        )
+                        val rev = syncExporter.notifyVaultMutated("daily_executive_briefing")
+                        SovereignReportResponsePayload(
+                            reportType = req.reportType,
+                            briefText = report.markdownBody,
+                            vaultRevision = rev
+                        )
+                    }
                 }
             }
         }.fold(
@@ -1516,8 +1577,11 @@ class SovereignBleHostManager @Inject constructor(
         }.getOrDefault(SovereignSyncDeltaRequestPayload())
 
         val bundle = syncExporter.exportDelta(req.sinceRevision, req.sinceTimestampMs)
-        val totalItems = bundle.segments.size + bundle.memories.size + bundle.tasks.size + bundle.summaries.size + bundle.askHistory.size
+        val totalItems = bundle.segments.size + bundle.memories.size + bundle.tasks.size +
+            bundle.summaries.size + bundle.askHistory.size + bundle.commitments.size +
+            bundle.decisions.size + bundle.opportunities.size + bundle.people.size
         val plainBytes = json.encodeToString(bundle).toByteArray(Charsets.UTF_8)
+        val payloadSha256 = ProtocolCrypto.sha256Hex(plainBytes)
         val gzipBytes = SovereignL2capFraming.gzipCompress(plainBytes)
 
         // Small & medium deltas (<= 12 KB GZIP, ~60 KB JSON) ride inline over 2M PHY GATT in <200ms
@@ -1528,7 +1592,9 @@ class SovereignBleHostManager @Inject constructor(
                 transportMode = SyncTransportMode.GATT_CHUNKED,
                 inlineGzipBase64 = Base64.encodeToString(gzipBytes, Base64.NO_WRAP),
                 totalItemCount = totalItems,
-                message = "Inline delta ready (${gzipBytes.size}B)"
+                message = "Inline delta ready (${gzipBytes.size}B)",
+                protocolVersion = 2,
+                payloadSha256 = payloadSha256
             )
             return buildAck(envelope.commandId, CommandType.SV_SYNC_DELTA, true, dataJson = json.encodeToString(resp))
         }
@@ -1536,11 +1602,14 @@ class SovereignBleHostManager @Inject constructor(
         val cacheKey = "delta:${req.sinceRevision}"
         l2capServer.cachePayloadForGattFallback(cacheKey, gzipBytes)
         val adapter = bluetoothAdapter
-        val encKey = currentSessionKeys?.encryptionKey
-        val psm = if (req.preferL2cap && adapter != null && encKey != null) {
+        val keys = currentSessionKeys
+        val psm = if (req.preferL2cap && adapter != null && keys != null) {
             l2capServer.openChannelForSession(
                 adapter = adapter,
-                sessionEncryptionKey = encKey,
+                sessionEncryptionKey = keys.encryptionKey,
+                sessionHmacKey = keys.hmacKey,
+                sessionContext = currentSessionContext,
+                requireAuth = true,
                 precomputedDeltaKey = cacheKey,
                 precomputedDeltaGzip = gzipBytes
             )
@@ -1551,7 +1620,9 @@ class SovereignBleHostManager @Inject constructor(
             transportMode = if (psm != null) SyncTransportMode.L2CAP_COC else SyncTransportMode.GATT_CHUNKED,
             l2capPsm = psm,
             totalItemCount = totalItems,
-            message = if (psm != null) "L2CAP delta ready (${gzipBytes.size}B)" else "GATT fallback delta ready (${gzipBytes.size}B)"
+            message = if (psm != null) "L2CAP delta ready (${gzipBytes.size}B)" else "GATT fallback delta ready (${gzipBytes.size}B)",
+            protocolVersion = 2,
+            payloadSha256 = payloadSha256
         )
         return buildAck(envelope.commandId, CommandType.SV_SYNC_DELTA, true, dataJson = json.encodeToString(resp))
     }
@@ -1581,9 +1652,15 @@ class SovereignBleHostManager @Inject constructor(
         }
         val wavBytes = wavRes.getOrThrow()
         val adapter = bluetoothAdapter
-        val encKey = currentSessionKeys?.encryptionKey
-        val psm = if (req.preferL2cap && adapter != null && encKey != null) {
-            l2capServer.openChannelForSession(adapter = adapter, sessionEncryptionKey = encKey)
+        val keys = currentSessionKeys
+        val psm = if (req.preferL2cap && adapter != null && keys != null) {
+            l2capServer.openChannelForSession(
+                adapter = adapter,
+                sessionEncryptionKey = keys.encryptionKey,
+                sessionHmacKey = keys.hmacKey,
+                sessionContext = currentSessionContext,
+                requireAuth = true
+            )
         } else null
 
         val resp = SovereignFetchAudioResponsePayload(
@@ -1782,7 +1859,9 @@ class SovereignBleHostManager @Inject constructor(
             activeAudioChunkCount = activeChunks,
             activeAudioBytes = activeBytes,
             vaultRevision = syncExporter.currentRevision(),
-            timestampMs = System.currentTimeMillis()
+            timestampMs = System.currentTimeMillis(),
+            activeCaptureModeName = cap.captureMode.name,
+            activeCaptureTitle = cap.captureTitle.ifBlank { null }
         )
     }
 
@@ -1823,6 +1902,7 @@ class SovereignBleHostManager @Inject constructor(
                         primarySettingsRepo.setEmbeddingBackendId(backend)
                         embeddingEngine.load(backend, file)
                     }
+                    ModelCategory.SPEAKER -> Result.success(0L)
                 }
                 if (res.isFailure) {
                     return buildAck(
@@ -1848,6 +1928,7 @@ class SovereignBleHostManager @Inject constructor(
                     }
                     ModelCategory.ASR -> asrEngine.unloadStandbyBackends(except = null)
                     ModelCategory.EMBEDDINGS -> embeddingEngine.unload()
+                    ModelCategory.SPEAKER -> Unit
                     null -> deviceTierManager.releaseTransientModelsImmediately("Remote model unload")
                 }
                 deviceTierManager.refreshTelemetry()
@@ -1901,6 +1982,7 @@ class SovereignBleHostManager @Inject constructor(
                         ModelCategory.LLM -> if (llmEngine.activeModelId().equals(id, ignoreCase = true)) llmEngine.unload()
                         ModelCategory.ASR -> if (asrEngine.activeBackendId()?.wireId == id) asrEngine.unloadStandbyBackends(except = null)
                         ModelCategory.EMBEDDINGS -> if (embeddingEngine.activeBackendId.wireId == id) embeddingEngine.unload()
+                        ModelCategory.SPEAKER -> Unit
                     }
                 }
                 val res = localModelRegistry.deleteModel(id)
@@ -1965,6 +2047,7 @@ class SovereignBleHostManager @Inject constructor(
                 ModelCategory.LLM -> tier.llmResident && tier.activeLlmModelId.equals(spec.id, ignoreCase = true)
                 ModelCategory.ASR -> tier.asrResident && tier.activeAsrBackend?.wireId.equals(spec.id, ignoreCase = true)
                 ModelCategory.EMBEDDINGS -> tier.embeddingResident && tier.activeEmbeddingModelId.equals(spec.id, ignoreCase = true)
+                ModelCategory.SPEAKER -> tier.speakerResident && st.isPresent
             }
             val dl = dlMap[spec.id]
             RemoteModelItemDto(

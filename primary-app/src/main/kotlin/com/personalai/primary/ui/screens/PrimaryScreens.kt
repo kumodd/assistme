@@ -2239,7 +2239,7 @@ private fun SettingsAndHealthTab(
                 )
             }
             Text(
-                "Zero cloud APIs, zero INTERNET permission, and zero external provider apps. Audio, transcripts, embeddings, and LiteRT-LM prompts run strictly in-process inside Sunbo.",
+                "100% on-device inference — HTTPS is used only for opt-in one-time model downloads. Zero cloud APIs or external provider apps; audio, transcripts, embeddings, and LiteRT-LM run strictly in-process.",
                 style = MaterialTheme.typography.bodySmall,
                 color = SecondMindColors.PrimaryInk
             )

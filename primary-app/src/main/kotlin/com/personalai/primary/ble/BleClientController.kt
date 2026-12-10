@@ -693,6 +693,10 @@ class BleClientController @Inject constructor(
 
     fun getSessionEncryptionKey(): ByteArray? = sessionKeys?.encryptionKey?.copyOf()
 
+    fun getSessionHmacKey(): ByteArray? = sessionKeys?.hmacKey?.copyOf()
+
+    fun getSessionContext(): ByteArray = sessionContext.copyOf()
+
     fun updateSyncBleState(state: BleConnectionState) {
         if (state == BleConnectionState.SYNCHRONIZING && _bleState.value == BleConnectionState.READY) {
             _bleState.value = state

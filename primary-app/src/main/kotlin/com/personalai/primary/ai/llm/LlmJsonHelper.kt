@@ -1,9 +1,32 @@
 package com.personalai.primary.ai.llm
 
+import com.personalai.primary.data.db.CaptureMode
 import com.personalai.primary.data.db.CertaintyLevel
+import com.personalai.primary.data.db.CommitmentOwnerRole
+import com.personalai.primary.data.db.DecisionAttributionType
+import com.personalai.primary.data.db.DecisionStatus
+import com.personalai.primary.data.db.EntityKind
 import com.personalai.primary.data.db.EntityNodeType
+import com.personalai.primary.data.db.FinancialMetricType
 import com.personalai.primary.data.db.MemoryCategory
+import com.personalai.primary.data.db.OpportunityStage
+import com.personalai.primary.data.db.OpportunityType
+import com.personalai.primary.data.db.RelationshipType
+import com.personalai.primary.data.db.RiskSeverity
+import com.personalai.primary.data.db.StatementKind
 import com.personalai.primary.data.db.SummaryType
+import com.personalai.primary.data.db.VerificationStatus
+import com.personalai.primary.executive.CommitmentDraft
+import com.personalai.primary.executive.CompanyDraft
+import com.personalai.primary.executive.DecisionDraft
+import com.personalai.primary.executive.ExecutiveExtractionBundle
+import com.personalai.primary.executive.FinancialRecordDraft
+import com.personalai.primary.executive.OpenQuestionDraft
+import com.personalai.primary.executive.OpportunityDraft
+import com.personalai.primary.executive.PersonDraft
+import com.personalai.primary.executive.RelationshipDraft
+import com.personalai.primary.executive.RiskDraft
+import com.personalai.primary.executive.SemanticAttributionGuard
 import com.personalai.primary.memory.DueTimeParser
 import com.personalai.primary.memory.EntityHygiene
 import com.personalai.primary.memory.ExtractedEntityDraft
@@ -11,9 +34,11 @@ import com.personalai.primary.memory.ExtractedMemoryDraft
 import com.personalai.primary.memory.GeneratedSummaryDraft
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
 @Serializable
@@ -231,4 +256,199 @@ object LlmJsonHelper {
         }
         return EntityNodeType.TOPIC
     }
+
+    fun parseExecutiveExtraction(
+        rawText: String,
+        transcriptText: String,
+        timestampMs: Long,
+        captureMode: CaptureMode = CaptureMode.AMBIENT,
+        speakerLabel: String? = null
+    ): ExecutiveExtractionBundle {
+        val cleaned = extractJsonObject(rawText) ?: return ExecutiveExtractionBundle()
+        val obj = runCatching { json.parseToJsonElement(cleaned).jsonObject }.getOrNull()
+            ?: return ExecutiveExtractionBundle()
+
+        val decisions = (obj["decisions"] as? JsonArray)?.mapNotNull { el ->
+            val o = el as? JsonObject ?: return@mapNotNull null
+            val title = o.str("title").ifBlank { o.str("description").take(80) }.trim()
+            val desc = o.str("description").ifBlank { title }.trim()
+            if (desc.isBlank()) return@mapNotNull null
+            DecisionDraft(
+                title = title,
+                description = desc,
+                ownerName = o.optStr("owner"),
+                participants = (o["participants"] as? JsonArray)?.mapNotNull {
+                    runCatching { it.jsonPrimitive.content.trim() }.getOrNull()?.takeIf { s -> s.isNotEmpty() }
+                }.orEmpty(),
+                supportingContext = o.str("context"),
+                attributionType = parseEnum(o.optStr("attributionType"), DecisionAttributionType.DECISION),
+                status = parseEnum(o.optStr("status"), DecisionStatus.DECIDED),
+                quoteText = o.str("quote"),
+                confidence = o.float("confidence", 0.76f)
+            )
+        }.orEmpty()
+
+        val commitments = (obj["commitments"] as? JsonArray)?.mapNotNull { el ->
+            val o = el as? JsonObject ?: return@mapNotNull null
+            val action = o.str("action").ifBlank { o.str("actionText") }.trim()
+            if (action.isBlank()) return@mapNotNull null
+            val rawDue = o.optStr("dueLabel")
+            val parsedDue = DueTimeParser.parseDueTime(dueLabel = rawDue, fallbackText = action, referenceMs = timestampMs)
+            val ownerRole = parseEnum(o.optStr("ownerRole"), CommitmentOwnerRole.UNKNOWN)
+            CommitmentDraft(
+                ownerRole = ownerRole,
+                ownerName = o.optStr("owner") ?: if (ownerRole == CommitmentOwnerRole.PRINCIPAL) "Principal" else "Unknown",
+                recipientName = o.optStr("recipient"),
+                actionText = action,
+                dueAtMs = parsedDue?.dueAtMs,
+                dueLabel = parsedDue?.formattedLabel ?: rawDue,
+                quoteText = o.str("quote"),
+                confidence = o.float("confidence", 0.76f)
+            )
+        }.orEmpty()
+
+        val opportunities = (obj["opportunities"] as? JsonArray)?.mapNotNull { el ->
+            val o = el as? JsonObject ?: return@mapNotNull null
+            val title = o.str("title").ifBlank { o.str("description").take(80) }.trim()
+            val desc = o.str("description").ifBlank { title }.trim()
+            if (desc.isBlank()) return@mapNotNull null
+            OpportunityDraft(
+                title = title,
+                description = desc,
+                opportunityType = parseEnum(o.optStr("type"), OpportunityType.INVESTMENT),
+                relatedEntityName = o.optStr("relatedEntity"),
+                potentialValueText = o.optStr("potentialValue"),
+                nextStep = o.optStr("nextStep"),
+                stage = parseEnum(o.optStr("stage"), OpportunityStage.MENTIONED),
+                quoteText = o.str("quote"),
+                confidence = o.float("confidence", 0.72f),
+                verificationStatus = VerificationStatus.UNVERIFIED
+            )
+        }.orEmpty()
+
+        val risks = (obj["risks"] as? JsonArray)?.mapNotNull { el ->
+            val o = el as? JsonObject ?: return@mapNotNull null
+            val desc = o.str("description").ifBlank { o.str("title") }.trim()
+            if (desc.isBlank()) return@mapNotNull null
+            RiskDraft(
+                description = desc,
+                relatedEntityName = o.optStr("relatedEntity"),
+                severity = parseEnum(o.optStr("severity"), RiskSeverity.MEDIUM),
+                quoteText = o.str("quote"),
+                confidence = o.float("confidence", 0.72f),
+                verificationStatus = VerificationStatus.UNVERIFIED
+            )
+        }.orEmpty()
+
+        val financials = (obj["financials"] as? JsonArray)?.mapNotNull { el ->
+            val o = el as? JsonObject ?: return@mapNotNull null
+            val rawAmt = o.str("rawAmount").ifBlank { o.str("amountText") }.trim()
+            if (rawAmt.isBlank()) return@mapNotNull null
+            FinancialRecordDraft(
+                metricType = parseEnum(o.optStr("metricType"), FinancialMetricType.OTHER),
+                amountValue = runCatching { o["amountValue"]?.jsonPrimitive?.content?.toDoubleOrNull() }.getOrNull(),
+                currency = o.str("currency"),
+                rawAmountText = rawAmt,
+                periodLabel = o.optStr("period"),
+                relatedEntityName = o.optStr("relatedEntity"),
+                statementKind = parseEnum(o.optStr("statementKind"), StatementKind.TENTATIVE),
+                originalStatement = o.str("quote").ifBlank { o.str("originalStatement") },
+                confidence = o.float("confidence", 0.75f),
+                verificationStatus = VerificationStatus.UNVERIFIED
+            )
+        }.orEmpty()
+
+        val questions = (obj["questions"] as? JsonArray)?.mapNotNull { el ->
+            val o = el as? JsonObject ?: return@mapNotNull null
+            val qText = o.str("question").ifBlank { o.str("questionText") }.trim()
+            if (qText.isBlank()) return@mapNotNull null
+            OpenQuestionDraft(
+                questionText = qText,
+                responsibleName = o.optStr("responsiblePerson"),
+                quoteText = o.str("quote").ifBlank { qText },
+                confidence = o.float("confidence", 0.74f)
+            )
+        }.orEmpty()
+
+        val people = (obj["people"] as? JsonArray)?.mapNotNull { el ->
+            val o = el as? JsonObject ?: return@mapNotNull null
+            val name = o.str("name").trim()
+            if (name.isBlank()) return@mapNotNull null
+            PersonDraft(
+                name = name,
+                organization = o.str("organization"),
+                designation = o.str("designation"),
+                roleLabel = o.str("role"),
+                relationshipToPrincipal = o.str("relationship"),
+                contactAssociation = o.str("contact"),
+                quoteText = o.str("quote"),
+                confidence = o.float("confidence", 0.75f)
+            )
+        }.orEmpty()
+
+        val companies = (obj["companies"] as? JsonArray)?.mapNotNull { el ->
+            val o = el as? JsonObject ?: return@mapNotNull null
+            val name = o.str("name").trim()
+            if (name.isBlank()) return@mapNotNull null
+            CompanyDraft(
+                name = name,
+                industry = o.str("industry"),
+                businessModel = o.str("businessModel"),
+                productsSummary = o.str("products"),
+                revenueSummary = o.str("revenue"),
+                valuationSummary = o.str("valuation"),
+                quoteText = o.str("quote"),
+                confidence = o.float("confidence", 0.75f)
+            )
+        }.orEmpty()
+
+        val relationships = (obj["relationships"] as? JsonArray)?.mapNotNull { el ->
+            val o = el as? JsonObject ?: return@mapNotNull null
+            val from = o.str("from").trim()
+            val to = o.str("to").trim()
+            if (from.isBlank() || to.isBlank()) return@mapNotNull null
+            RelationshipDraft(
+                fromName = from,
+                fromType = parseEnum(o.optStr("fromType"), EntityKind.PERSON),
+                toName = to,
+                toType = parseEnum(o.optStr("toType"), EntityKind.COMPANY),
+                relationshipType = parseEnum(o.optStr("type"), RelationshipType.OTHER),
+                description = o.str("description"),
+                quoteText = o.str("quote"),
+                confidence = o.float("confidence", 0.74f)
+            )
+        }.orEmpty()
+
+        return SemanticAttributionGuard.sanitize(
+            bundle = ExecutiveExtractionBundle(
+                decisions = decisions,
+                commitments = commitments,
+                opportunities = opportunities,
+                risks = risks,
+                financials = financials,
+                questions = questions,
+                people = people,
+                companies = companies,
+                relationships = relationships
+            ),
+            transcriptText = transcriptText,
+            captureMode = captureMode,
+            speakerLabel = speakerLabel
+        )
+    }
+
+    private inline fun <reified T : Enum<T>> parseEnum(raw: String?, default: T): T {
+        val clean = raw?.trim()?.uppercase() ?: return default
+        return enumValues<T>().firstOrNull { it.name == clean } ?: default
+    }
+
+    private fun JsonObject.str(key: String): String =
+        runCatching { this[key]?.jsonPrimitive?.content.orEmpty() }.getOrDefault("")
+
+    private fun JsonObject.optStr(key: String): String? =
+        str(key).trim().takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+
+    private fun JsonObject.float(key: String, default: Float): Float =
+        (runCatching { this[key]?.jsonPrimitive?.content?.toFloatOrNull() }.getOrNull() ?: default)
+            .coerceIn(0.1f, 1.0f)
 }

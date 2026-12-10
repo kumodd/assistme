@@ -437,4 +437,40 @@ final class SunboProtocolTests: XCTestCase {
         XCTAssertTrue(cap1.isEquivalentContent(to: cap2))
         XCTAssertFalse(cap1.isEquivalentContent(to: cap3))
     }
+
+    func testAuthenticatedL2capV2FramingAndSha256IntegrityCheck() throws {
+        let hmacKey = ProtocolCrypto.randomBytes(count: 32)
+        let sessionCtx = Data("srv-nonce-1|cli-nonce-1".utf8)
+        let deltaReq = SovereignL2capFraming.buildAuthenticatedVaultDeltaRequest(
+            sinceRevision: 55,
+            sinceTimestampMs: 1_700_001_000_000,
+            resumeOffsetBytes: 1024,
+            sessionHmacKey: hmacKey,
+            sessionContext: sessionCtx
+        )
+        XCTAssertEqual(deltaReq[0], SovereignL2capFraming.reqVaultDeltaAuth)
+        XCTAssertEqual(deltaReq.count, 1 + 8 + 8 + 8 + 32)
+
+        let expectedMac = SovereignL2capFraming.computeDeltaRequestMac(
+            sinceRevision: 55,
+            sinceTimestampMs: 1_700_001_000_000,
+            resumeOffsetBytes: 1024,
+            sessionHmacKey: hmacKey,
+            sessionContext: sessionCtx
+        )
+        XCTAssertEqual(Data(deltaReq.suffix(32)), expectedMac)
+
+        let audioReq = SovereignL2capFraming.buildAuthenticatedAudioClipRequest(
+            segmentId: "seg-99",
+            resumeOffsetBytes: 4096,
+            sessionHmacKey: hmacKey,
+            sessionContext: sessionCtx
+        )
+        XCTAssertEqual(audioReq[0], SovereignL2capFraming.reqAudioClipAuth)
+
+        let payload = Data("{\"latestRevision\":10}".utf8)
+        let sha = ProtocolCrypto.sha256Hex(payload)
+        XCTAssertTrue(SovereignL2capFraming.verifyDeltaBundleSha256(plainJsonData: payload, expectedSha256Hex: sha))
+        XCTAssertFalse(SovereignL2capFraming.verifyDeltaBundleSha256(plainJsonData: payload + Data([0x20]), expectedSha256Hex: sha))
+    }
 }

@@ -22,7 +22,7 @@ public struct VaultAudioTab: View {
             VStack(spacing: 0) {
                 headerArea
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
+                    LazyVStack(alignment: .leading, spacing: 12) {
                         if controller.snapshot.pendingAsrCount > 0 || controller.snapshot.failedAsrCount > 0 {
                             batchAsrActionsRow
                         }
@@ -39,15 +39,22 @@ public struct VaultAudioTab: View {
                             }
                         }
 
-                        if controller.filteredSegments.isEmpty {
+                        let segments = controller.filteredSegments
+                        if segments.isEmpty {
                             MindSurfaceCard(background: SunboPalette.surfaceMuted, borderColor: SunboPalette.borderSubtle) {
                                 Text("No clips match this filter. Clips captured on your Sovereign Vault appear here with zero automatic raw audio transfer.")
                                     .font(.footnote)
                                     .foregroundStyle(SunboPalette.inkMuted)
                             }
                         } else {
-                            ForEach(controller.filteredSegments) { item in
-                                segmentCard(item)
+                            let highlightedId = controller.highlightedTranscriptId
+                            ForEach(segments) { item in
+                                VaultAudioSegmentCardView(
+                                    item: item,
+                                    isHighlighted: item.transcript?.transcriptId != nil && item.transcript?.transcriptId == highlightedId,
+                                    controller: controller,
+                                    onRequestDeleteAudio: { seg in segmentPendingDelete = seg }
+                                )
                             }
                         }
                     }
@@ -165,56 +172,94 @@ public struct VaultAudioTab: View {
             }
         }
     }
+}
 
-    private func segmentCard(_ item: MirroredSegmentWithTranscript) -> some View {
+private struct VaultAudioSegmentCardView: View {
+    let item: MirroredSegmentWithTranscript
+    let isHighlighted: Bool
+    let controller: RemoteSovereignController
+    let onRequestDeleteAudio: (RemoteSegmentDto) -> Void
+
+    var body: some View {
         let seg = item.segment
         let tr = item.transcript
-        let isHighlighted = (tr?.transcriptId != nil && tr?.transcriptId == controller.highlightedTranscriptId)
-        let isPlaying = controller.audioPlayer.playingSegmentId == seg.segmentId
-        let isFetching = controller.fetchingAudioSegmentId == seg.segmentId
 
-        let (asrLabel, asrFg, asrBg): (String, Color, Color) = switch seg.asrStatusName {
+        MindSurfaceCard(
+            background: isHighlighted ? SunboPalette.heroCoralSoft.opacity(0.35) : SunboPalette.surface,
+            borderColor: isHighlighted ? SunboPalette.heroCoral : SunboPalette.border,
+            padding: 15
+        ) {
+            VaultAudioSegmentHeaderBlock(
+                sequenceNumber: seg.sequenceNumber,
+                asrStatusName: seg.asrStatusName,
+                durationMs: seg.durationMs,
+                startTimestampMs: seg.startTimestampMs,
+                language: tr?.language,
+                asrProvider: tr?.asrProvider,
+                transcriptText: tr?.text,
+                asrError: seg.asrError
+            )
+            .equatable()
+
+            VaultSegmentPlaybackAccessoryView(
+                controller: controller,
+                segment: seg,
+                onRequestDeleteAudio: { onRequestDeleteAudio(seg) }
+            )
+        }
+        .transaction { $0.animation = nil }
+    }
+}
+
+private struct VaultAudioSegmentHeaderBlock: View, Equatable {
+    let sequenceNumber: Int64
+    let asrStatusName: String
+    let durationMs: Int64
+    let startTimestampMs: Int64
+    let language: String?
+    let asrProvider: String?
+    let transcriptText: String?
+    let asrError: String?
+
+    var body: some View {
+        let (asrLabel, asrFg, asrBg): (String, Color, Color) = switch asrStatusName {
         case "COMPLETED", "DONE": ("Transcribed", SunboPalette.emerald, SunboPalette.emeraldSoft)
         case "PROCESSING": ("Transcribing…", SunboPalette.linkBlue, SunboPalette.linkBlueSoft)
         case "FAILED": ("ASR Failed", SunboPalette.heroCoral, SunboPalette.heroCoralSoft)
         default: ("Pending ASR", SunboPalette.amber, SunboPalette.amberSoft)
         }
 
-        return MindSurfaceCard(
-            background: isHighlighted ? SunboPalette.heroCoralSoft.opacity(0.35) : SunboPalette.surface,
-            borderColor: isHighlighted ? SunboPalette.heroCoral : SunboPalette.border,
-            padding: 15
-        ) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Text("Clip #\(seg.sequenceNumber)")
+                Text("Clip #\(sequenceNumber)")
                     .font(.subheadline.weight(.bold).monospacedDigit())
                     .foregroundStyle(SunboPalette.inkPrimary)
                 StatusPill(asrLabel, fg: asrFg, bg: asrBg)
                 Spacer()
-                Text(SunboFormatters.formatDurationMs(seg.durationMs))
+                Text(SunboFormatters.formatDurationMs(durationMs))
                     .font(.caption.monospacedDigit().weight(.semibold))
                     .foregroundStyle(SunboPalette.inkSecondary)
             }
 
             HStack(spacing: 8) {
-                Text(SunboFormatters.formatTimestampShort(seg.startTimestampMs))
-                if let lang = tr?.language, !lang.isEmpty {
+                Text(SunboFormatters.formatTimestampShort(startTimestampMs))
+                if let lang = language, !lang.isEmpty {
                     Text("• \(lang.uppercased())")
                 }
-                if let prov = tr?.asrProvider, !prov.isEmpty {
+                if let prov = asrProvider, !prov.isEmpty {
                     Text("• \(prov)")
                 }
             }
             .font(.caption2)
             .foregroundStyle(SunboPalette.inkMuted)
 
-            if let text = tr?.text, !text.isEmpty {
+            if let text = transcriptText, !text.isEmpty {
                 Text(text)
                     .font(.subheadline)
                     .foregroundStyle(SunboPalette.inkPrimary)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
-            } else if let err = seg.asrError, !err.isEmpty {
+            } else if let err = asrError, !err.isEmpty {
                 Text(err)
                     .font(.caption)
                     .foregroundStyle(SunboPalette.heroCoral)
@@ -223,14 +268,26 @@ public struct VaultAudioTab: View {
                     .font(.footnote)
                     .foregroundStyle(SunboPalette.inkMuted)
             }
+        }
+    }
+}
 
-            // On-Demand Playback / Streaming Progress
+private struct VaultSegmentPlaybackAccessoryView: View {
+    let controller: RemoteSovereignController
+    let segment: RemoteSegmentDto
+    let onRequestDeleteAudio: () -> Void
+
+    var body: some View {
+        let isPlaying = controller.audioPlayer.playingSegmentId == segment.segmentId
+        let isFetching = controller.fetchingAudioSegmentId == segment.segmentId
+
+        VStack(alignment: .leading, spacing: 10) {
             if isFetching {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
                         ProgressView().controlSize(.mini)
                         Text("Streaming encrypted WAV over Bluetooth L2CAP… \(Int(controller.fetchingAudioProgress * 100))%")
-                            .font(.caption.weight(.medium))
+                            .font(.caption.weight(.medium).monospacedDigit())
                             .foregroundStyle(SunboPalette.linkBlue)
                     }
                     ProgressView(value: Double(controller.fetchingAudioProgress))
@@ -244,7 +301,7 @@ public struct VaultAudioTab: View {
                     HStack {
                         Image(systemName: "speaker.wave.2.fill")
                             .foregroundStyle(SunboPalette.heroCoral)
-                        Text("Playing clip #\(seg.sequenceNumber)")
+                        Text("Playing clip #\(segment.sequenceNumber)")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(SunboPalette.inkPrimary)
                         Spacer()
@@ -265,7 +322,7 @@ public struct VaultAudioTab: View {
             Divider()
 
             HStack(spacing: 10) {
-                if seg.audioDeleted {
+                if segment.audioDeleted {
                     StatusPill("Raw Audio Auto-Shredded", fg: SunboPalette.inkMuted, bg: SunboPalette.surfaceMuted, systemImage: "checkmark.shield")
                 } else {
                     SoftPillButton(
@@ -276,15 +333,15 @@ public struct VaultAudioTab: View {
                         border: nil,
                         disabled: isFetching || !controller.isReady
                     ) {
-                        controller.togglePlayClip(seg)
+                        controller.togglePlayClip(segment)
                     }
                 }
 
                 Spacer()
 
-                if !seg.audioDeleted {
+                if !segment.audioDeleted {
                     Button {
-                        controller.triggerPipeline(.retrySegmentAsr, segmentId: seg.segmentId)
+                        controller.triggerPipeline(.retrySegmentAsr, segmentId: segment.segmentId)
                     } label: {
                         Image(systemName: "arrow.triangle.2.circlepath")
                             .font(.footnote.weight(.semibold))
@@ -297,9 +354,7 @@ public struct VaultAudioTab: View {
                     .disabled(!controller.isReady)
                     .accessibilityLabel("Re-transcribe clip on Sovereign Vault")
 
-                    Button {
-                        segmentPendingDelete = seg
-                    } label: {
+                    Button(action: onRequestDeleteAudio) {
                         Image(systemName: "trash")
                             .font(.footnote.weight(.semibold))
                             .foregroundStyle(SunboPalette.heroCoral)
@@ -313,5 +368,6 @@ public struct VaultAudioTab: View {
                 }
             }
         }
+        .transaction { $0.animation = nil }
     }
 }

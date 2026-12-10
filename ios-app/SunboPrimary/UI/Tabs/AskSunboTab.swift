@@ -65,7 +65,7 @@ public struct AskSunboTab: View {
         NavigationStack {
             VStack(spacing: 0) {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
+                    LazyVStack(alignment: .leading, spacing: 16) {
                         headerSection
 
                         if !controller.isReady {
@@ -91,7 +91,7 @@ public struct AskSunboTab: View {
                         }
 
                         if controller.isAskingRemote {
-                            streamingAnswerCard
+                            AskStreamingAnswerCardView(controller: controller)
                         } else if let latest = controller.latestAskAnswer {
                             latestAnswerCard(latest)
                         } else {
@@ -204,33 +204,6 @@ public struct AskSunboTab: View {
                     .buttonStyle(.plain)
                     .disabled(!controller.isReady)
                 }
-            }
-        }
-    }
-
-    private var streamingAnswerCard: some View {
-        MindSurfaceCard(borderColor: SunboPalette.heroCoral.opacity(0.4)) {
-            HStack {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(SunboPalette.heroCoral)
-                    Text("Synthesizing on Sovereign Vault…")
-                        .font(.footnote.weight(.bold))
-                        .foregroundStyle(SunboPalette.heroCoral)
-                }
-                Spacer()
-                SoftPillButton("Stop", systemImage: "stop.fill", fg: SunboPalette.heroCoral, bg: SunboPalette.heroCoralSoft, border: nil) {
-                    controller.stopAskAi()
-                }
-            }
-
-            if controller.streamingAskText.isEmpty {
-                Text("Retrieving grounded memories, transcripts & tasks over encrypted Bluetooth…")
-                    .font(.subheadline)
-                    .foregroundStyle(SunboPalette.inkMuted)
-            } else {
-                MarkdownBlockText(controller.streamingAskText)
             }
         }
     }
@@ -442,76 +415,78 @@ public struct AskSunboTab: View {
                     .foregroundStyle(SunboPalette.inkMuted)
                 }
             } else {
-                ForEach(filteredHistory) { item in
-                    let isExpanded = expandedAuditId == item.queryId
-                    let citedMems = SunboFormatters.decodeJsonStringList(item.citedMemoryIdsJson)
-                    let citedTrs = SunboFormatters.decodeJsonStringList(item.citedTranscriptIdsJson).filter { spokenIds.contains($0) }
-                    MindSurfaceCard(padding: 14) {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                expandedAuditId = isExpanded ? nil : item.queryId
-                            }
-                        } label: {
-                            HStack(alignment: .top) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(item.question)
-                                        .font(.subheadline.weight(.bold))
-                                        .foregroundStyle(SunboPalette.inkPrimary)
-                                        .multilineTextAlignment(.leading)
-                                    Text(SunboFormatters.formatTimestampShort(item.createdAtMs))
-                                        .font(.caption2)
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    ForEach(filteredHistory) { item in
+                        let isExpanded = expandedAuditId == item.queryId
+                        let citedMems = SunboFormatters.decodeJsonStringList(item.citedMemoryIdsJson)
+                        let citedTrs = SunboFormatters.decodeJsonStringList(item.citedTranscriptIdsJson).filter { spokenIds.contains($0) }
+                        MindSurfaceCard(padding: 14) {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    expandedAuditId = isExpanded ? nil : item.queryId
+                                }
+                            } label: {
+                                HStack(alignment: .top) {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(item.question)
+                                            .font(.subheadline.weight(.bold))
+                                            .foregroundStyle(SunboPalette.inkPrimary)
+                                            .multilineTextAlignment(.leading)
+                                        Text(SunboFormatters.formatTimestampShort(item.createdAtMs))
+                                            .font(.caption2)
+                                            .foregroundStyle(SunboPalette.inkMuted)
+                                    }
+                                    Spacer()
+                                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                        .font(.caption.weight(.semibold))
                                         .foregroundStyle(SunboPalette.inkMuted)
                                 }
-                                Spacer()
-                                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(SunboPalette.inkMuted)
                             }
-                        }
-                        .buttonStyle(.plain)
+                            .buttonStyle(.plain)
 
-                        if isExpanded {
-                            Divider()
-                            MarkdownBlockText(item.answer, font: .subheadline)
+                            if isExpanded {
+                                Divider()
+                                MarkdownBlockText(item.answer, font: .subheadline)
 
-                            if !citedMems.isEmpty || !citedTrs.isEmpty {
+                                if !citedMems.isEmpty || !citedTrs.isEmpty {
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        HStack(spacing: 6) {
+                                            ForEach(citedMems.prefix(4), id: \.self) { mid in
+                                                let label = memTitles[mid].map { String($0.prefix(24)) } ?? "Vault Memory"
+                                                SoftPillButton(label, systemImage: "brain", fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft, border: nil) {
+                                                    onOpenMemoryInVault(mid)
+                                                }
+                                            }
+                                            ForEach(Array(citedTrs.prefix(4).enumerated()), id: \.element) { idx, tid in
+                                                SoftPillButton("Audio Clip \(idx + 1)", systemImage: "waveform") {
+                                                    onOpenTranscript(tid)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
                                 ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 6) {
-                                        ForEach(citedMems.prefix(4), id: \.self) { mid in
-                                            let label = memTitles[mid].map { String($0.prefix(24)) } ?? "Vault Memory"
-                                            SoftPillButton(label, systemImage: "brain", fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft, border: nil) {
-                                                onOpenMemoryInVault(mid)
-                                            }
+                                    HStack(spacing: 8) {
+                                        SoftPillButton("Ask Follow-Up", systemImage: "arrowshape.turn.up.left") {
+                                            questionText = "Regarding \"\(item.question.prefix(40))\": "
+                                            composerFocused = true
                                         }
-                                        ForEach(Array(citedTrs.prefix(4).enumerated()), id: \.element) { idx, tid in
-                                            SoftPillButton("Audio Clip \(idx + 1)", systemImage: "waveform") {
-                                                onOpenTranscript(tid)
-                                            }
+                                        SoftPillButton("Copy", systemImage: "doc.on.doc") {
+                                            UIPasteboard.general.string = "\(item.question)\n\n\(item.answer)"
+                                            controller.showNotice("Copied Q&A.")
+                                        }
+                                        SoftPillButton("Delete", systemImage: "trash", fg: SunboPalette.heroCoral, bg: SunboPalette.heroCoralSoft, border: nil) {
+                                            controller.deleteAskHistoryItem(item.queryId)
                                         }
                                     }
                                 }
+                            } else {
+                                Text(item.answer)
+                                    .font(.footnote)
+                                    .foregroundStyle(SunboPalette.inkSecondary)
+                                    .lineLimit(2)
                             }
-
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 8) {
-                                    SoftPillButton("Ask Follow-Up", systemImage: "arrowshape.turn.up.left") {
-                                        questionText = "Regarding \"\(item.question.prefix(40))\": "
-                                        composerFocused = true
-                                    }
-                                    SoftPillButton("Copy", systemImage: "doc.on.doc") {
-                                        UIPasteboard.general.string = "\(item.question)\n\n\(item.answer)"
-                                        controller.showNotice("Copied Q&A.")
-                                    }
-                                    SoftPillButton("Delete", systemImage: "trash", fg: SunboPalette.heroCoral, bg: SunboPalette.heroCoralSoft, border: nil) {
-                                        controller.deleteAskHistoryItem(item.queryId)
-                                    }
-                                }
-                            }
-                        } else {
-                            Text(item.answer)
-                                .font(.footnote)
-                                .foregroundStyle(SunboPalette.inkSecondary)
-                                .lineLimit(2)
                         }
                     }
                 }
@@ -589,5 +564,37 @@ public struct AskSunboTab: View {
         controller.prefillAskQuestion = nil
         questionText = pre
         composerFocused = true
+    }
+}
+
+private struct AskStreamingAnswerCardView: View {
+    let controller: RemoteSovereignController
+
+    var body: some View {
+        MindSurfaceCard(borderColor: SunboPalette.heroCoral.opacity(0.4)) {
+            HStack {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(SunboPalette.heroCoral)
+                    Text("Synthesizing on Sovereign Vault…")
+                        .font(.footnote.weight(.bold))
+                        .foregroundStyle(SunboPalette.heroCoral)
+                }
+                Spacer()
+                SoftPillButton("Stop", systemImage: "stop.fill", fg: SunboPalette.heroCoral, bg: SunboPalette.heroCoralSoft, border: nil) {
+                    controller.stopAskAi()
+                }
+            }
+
+            if controller.streamingAskText.isEmpty {
+                Text("Retrieving grounded memories, transcripts & tasks over encrypted Bluetooth…")
+                    .font(.subheadline)
+                    .foregroundStyle(SunboPalette.inkMuted)
+            } else {
+                MarkdownBlockText(controller.streamingAskText)
+            }
+        }
+        .transaction { $0.animation = nil }
     }
 }

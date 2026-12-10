@@ -251,30 +251,11 @@ public struct SecondMindHubTab: View {
                         }
                     }
 
-                    if controller.isReady && (pendingExtractionCount > 0 || controller.liveStatus?.isExtracting == true) {
-                        SoftPillButton(
-                            controller.liveStatus?.isExtracting == true ? "Extracting…" : "Extract Pending (\(pendingExtractionCount))",
-                            systemImage: "sparkles",
-                            fg: SunboPalette.linkBlue,
-                            bg: SunboPalette.linkBlueSoft,
-                            border: nil,
-                            disabled: controller.liveStatus?.isExtracting == true
-                        ) {
-                            controller.triggerPipeline(.extractMemories)
-                        }
-                    }
-
-                    if controller.isReady && failedExtractionCount > 0 {
-                        SoftPillButton(
-                            "Retry Failed (\(failedExtractionCount))",
-                            systemImage: "arrow.clockwise",
-                            fg: SunboPalette.amber,
-                            bg: SunboPalette.amberSoft,
-                            border: nil
-                        ) {
-                            controller.triggerPipeline(.retryFailedExtraction)
-                        }
-                    }
+                    SecondMindExtractActionsView(
+                        controller: controller,
+                        pendingExtractionCount: pendingExtractionCount,
+                        failedExtractionCount: failedExtractionCount
+                    )
                 }
             }
 
@@ -307,10 +288,12 @@ public struct SecondMindHubTab: View {
                     }
                 }
             } else {
-                ForEach(groupedMemories) { section in
-                    GallerySectionLabel("\(section.title) (\(section.items.count))")
-                    ForEach(section.items) { memory in
-                        memoryCard(memory)
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    ForEach(groupedMemories) { section in
+                        GallerySectionLabel("\(section.title) (\(section.items.count))")
+                        ForEach(section.items) { memory in
+                            memoryCard(memory)
+                        }
                     }
                 }
             }
@@ -729,8 +712,9 @@ public struct SecondMindHubTab: View {
                         .foregroundStyle(SunboPalette.inkMuted)
                 }
             } else {
-                ForEach(controller.snapshot.summaries) { summary in
-                    let decisions = SunboFormatters.decodeJsonStringList(summary.keyDecisionsJson)
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    ForEach(controller.snapshot.summaries) { summary in
+                        let decisions = SunboFormatters.decodeJsonStringList(summary.keyDecisionsJson)
                     let actions = Array(Set(
                         SunboFormatters.decodeJsonStringList(summary.pendingTasksJson)
                             + SunboFormatters.decodeJsonStringList(summary.followUpsJson)
@@ -844,6 +828,7 @@ public struct SecondMindHubTab: View {
             }
         }
     }
+    }
 
     // MARK: - 4. Tasks Segment
 
@@ -951,8 +936,9 @@ public struct SecondMindHubTab: View {
                         .foregroundStyle(SunboPalette.inkMuted)
                 }
             } else {
-                ForEach(groupedTasks) { group in
-                    GallerySectionLabel("\(group.title) (\(group.items.count))")
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    ForEach(groupedTasks) { group in
+                        GallerySectionLabel("\(group.title) (\(group.items.count))")
                     ForEach(group.items) { task in
                         let isDone = task.statusName == "DONE"
                         let isDismissed = task.statusName == "DISMISSED"
@@ -1056,6 +1042,43 @@ public struct SecondMindHubTab: View {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+    }
+}
+
+private struct SecondMindExtractActionsView: View {
+    let controller: RemoteSovereignController
+    let pendingExtractionCount: Int
+    let failedExtractionCount: Int
+
+    var body: some View {
+        let isExtracting = controller.liveStatus?.isExtracting == true
+        Group {
+            if controller.isReady && (pendingExtractionCount > 0 || isExtracting) {
+                SoftPillButton(
+                    isExtracting ? "Extracting…" : "Extract Pending (\(pendingExtractionCount))",
+                    systemImage: "sparkles",
+                    fg: SunboPalette.linkBlue,
+                    bg: SunboPalette.linkBlueSoft,
+                    border: nil,
+                    disabled: isExtracting
+                ) {
+                    controller.triggerPipeline(.extractMemories)
+                }
+            }
+
+            if controller.isReady && failedExtractionCount > 0 {
+                SoftPillButton(
+                    "Retry Failed (\(failedExtractionCount))",
+                    systemImage: "arrow.clockwise",
+                    fg: SunboPalette.amber,
+                    bg: SunboPalette.amberSoft,
+                    border: nil
+                ) {
+                    controller.triggerPipeline(.retryFailedExtraction)
                 }
             }
         }

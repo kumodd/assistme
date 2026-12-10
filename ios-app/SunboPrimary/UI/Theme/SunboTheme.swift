@@ -93,20 +93,35 @@ public enum SunboFormatters {
             .joined(separator: " ")
     }
 
+    private static let formatterLock = NSLock()
+    private static let timeOnlyFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "h:mm a"
+        return f
+    }()
+    private static let shortDateTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MMM d, h:mm a"
+        return f
+    }()
+    private static let monthYearFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MMMM yyyy"
+        return f
+    }()
+
     public static func formatTimestampShort(_ epochMs: Int64) -> String {
         guard epochMs > 0 else { return "—" }
         let date = Date(timeIntervalSince1970: Double(epochMs) / 1000.0)
         let cal = Calendar.current
-        let fmt = DateFormatter()
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
         if cal.isDateInToday(date) {
-            fmt.dateFormat = "h:mm a"
-            return "Today, \(fmt.string(from: date))"
+            return "Today, \(timeOnlyFormatter.string(from: date))"
         } else if cal.isDateInYesterday(date) {
-            fmt.dateFormat = "h:mm a"
-            return "Yesterday, \(fmt.string(from: date))"
+            return "Yesterday, \(timeOnlyFormatter.string(from: date))"
         } else {
-            fmt.dateFormat = "MMM d, h:mm a"
-            return fmt.string(from: date)
+            return shortDateTimeFormatter.string(from: date)
         }
     }
 
@@ -156,9 +171,9 @@ public enum SunboFormatters {
         if let weekAgo = cal.date(byAdding: .day, value: -6, to: cal.startOfDay(for: Date())), date >= weekAgo {
             return "Earlier This Week"
         }
-        let fmt = DateFormatter()
-        fmt.dateFormat = "MMMM yyyy"
-        return fmt.string(from: date)
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        return monthYearFormatter.string(from: date)
     }
 
     public static func decodeJsonStringList(_ raw: String) -> [String] {

@@ -291,4 +291,150 @@ final class SunboProtocolTests: XCTestCase {
         let encodedState = try JSONEncoder().encode(state)
         XCTAssertEqual(try JSONDecoder().decode(SovereignModelsStatePayload.self, from: encodedState), state)
     }
+
+    func testLiveStatusAndCaptionSemanticEqualityIgnoresTimestamp() {
+        let baseStatus = SovereignLiveStatusPayload(
+            captureStateName: "LISTENING",
+            sessionId: "sess-1",
+            sessionClipsCount: 4,
+            inputDeviceName: "Built-in Mic",
+            vadBackendLabel: "Silero VAD",
+            interruptionReason: nil,
+            captureError: nil,
+            isTranscribing: false,
+            isExtracting: false,
+            activeSegmentSequence: nil,
+            queuedCount: 0,
+            lastProviderUsed: "Maya",
+            pipelineBackoffMessage: nil,
+            pipelineError: nil,
+            localAiStatusLabel: "Mode B · Gemma 4",
+            localAiReady: true,
+            activeLlmModelName: "gemma-4-e2b",
+            asrBackendId: "maya_transcribe",
+            asrScriptName: "ROMAN",
+            asrLanguageName: "HINGLISH",
+            llmProviderName: "GEMMA_LOCAL",
+            autoTranscribe: true,
+            autoExtractMemory: true,
+            audioRetentionPolicyName: "SHRED_60_SECONDS",
+            vadThreshold: 0.5,
+            silenceTimeoutMs: 1500,
+            maxSegmentDurationMs: 30000,
+            audioSourceName: "VOICE_RECOGNITION",
+            useStreamingAsr: true,
+            privacyKillSwitch: false,
+            batteryPct: 88,
+            isCharging: false,
+            thermalStatus: 0,
+            freeStorageBytes: 20_000_000_000,
+            totalStorageBytes: 64_000_000_000,
+            totalClipsCount: 12,
+            pendingAsrCount: 0,
+            failedAsrCount: 0,
+            activeAudioChunkCount: 1,
+            activeAudioBytes: 320_000,
+            vaultRevision: 42,
+            timestampMs: 1_700_000_000_000
+        )
+
+        var timestampOnlyChanged = baseStatus
+        // Decode modified JSON timestamp to construct copy cleanly without mutating let fields
+        let jsonSameExceptTs = """
+        {
+          "captureStateName": "LISTENING",
+          "sessionId": "sess-1",
+          "sessionClipsCount": 4,
+          "inputDeviceName": "Built-in Mic",
+          "vadBackendLabel": "Silero VAD",
+          "isTranscribing": false,
+          "isExtracting": false,
+          "queuedCount": 0,
+          "lastProviderUsed": "Maya",
+          "localAiStatusLabel": "Mode B · Gemma 4",
+          "localAiReady": true,
+          "activeLlmModelName": "gemma-4-e2b",
+          "asrBackendId": "maya_transcribe",
+          "asrScriptName": "ROMAN",
+          "asrLanguageName": "HINGLISH",
+          "llmProviderName": "GEMMA_LOCAL",
+          "autoTranscribe": true,
+          "autoExtractMemory": true,
+          "audioRetentionPolicyName": "SHRED_60_SECONDS",
+          "vadThreshold": 0.5,
+          "silenceTimeoutMs": 1500,
+          "maxSegmentDurationMs": 30000,
+          "audioSourceName": "VOICE_RECOGNITION",
+          "useStreamingAsr": true,
+          "privacyKillSwitch": false,
+          "batteryPct": 88,
+          "isCharging": false,
+          "thermalStatus": 0,
+          "freeStorageBytes": 20000000000,
+          "totalStorageBytes": 64000000000,
+          "totalClipsCount": 12,
+          "pendingAsrCount": 0,
+          "failedAsrCount": 0,
+          "activeAudioChunkCount": 1,
+          "activeAudioBytes": 320000,
+          "vaultRevision": 42,
+          "timestampMs": 1700000009999
+        }
+        """
+        timestampOnlyChanged = try! JSONDecoder().decode(SovereignLiveStatusPayload.self, from: Data(jsonSameExceptTs.utf8))
+        XCTAssertNotEqual(baseStatus, timestampOnlyChanged)
+        XCTAssertTrue(baseStatus.isEquivalentIgnoringTimestamp(to: timestampOnlyChanged))
+
+        let stateChanged = SovereignLiveStatusPayload(
+            captureStateName: "PAUSED_STANDBY",
+            sessionId: baseStatus.sessionId,
+            sessionClipsCount: baseStatus.sessionClipsCount,
+            inputDeviceName: baseStatus.inputDeviceName,
+            vadBackendLabel: baseStatus.vadBackendLabel,
+            interruptionReason: baseStatus.interruptionReason,
+            captureError: baseStatus.captureError,
+            isTranscribing: baseStatus.isTranscribing,
+            isExtracting: baseStatus.isExtracting,
+            activeSegmentSequence: baseStatus.activeSegmentSequence,
+            queuedCount: baseStatus.queuedCount,
+            lastProviderUsed: baseStatus.lastProviderUsed,
+            pipelineBackoffMessage: baseStatus.pipelineBackoffMessage,
+            pipelineError: baseStatus.pipelineError,
+            localAiStatusLabel: baseStatus.localAiStatusLabel,
+            localAiReady: baseStatus.localAiReady,
+            activeLlmModelName: baseStatus.activeLlmModelName,
+            asrBackendId: baseStatus.asrBackendId,
+            asrScriptName: baseStatus.asrScriptName,
+            asrLanguageName: baseStatus.asrLanguageName,
+            llmProviderName: baseStatus.llmProviderName,
+            autoTranscribe: baseStatus.autoTranscribe,
+            autoExtractMemory: baseStatus.autoExtractMemory,
+            audioRetentionPolicyName: baseStatus.audioRetentionPolicyName,
+            vadThreshold: baseStatus.vadThreshold,
+            silenceTimeoutMs: baseStatus.silenceTimeoutMs,
+            maxSegmentDurationMs: baseStatus.maxSegmentDurationMs,
+            audioSourceName: baseStatus.audioSourceName,
+            useStreamingAsr: baseStatus.useStreamingAsr,
+            privacyKillSwitch: baseStatus.privacyKillSwitch,
+            batteryPct: baseStatus.batteryPct,
+            isCharging: baseStatus.isCharging,
+            thermalStatus: baseStatus.thermalStatus,
+            freeStorageBytes: baseStatus.freeStorageBytes,
+            totalStorageBytes: baseStatus.totalStorageBytes,
+            totalClipsCount: baseStatus.totalClipsCount,
+            pendingAsrCount: baseStatus.pendingAsrCount,
+            failedAsrCount: baseStatus.failedAsrCount,
+            activeAudioChunkCount: baseStatus.activeAudioChunkCount,
+            activeAudioBytes: baseStatus.activeAudioBytes,
+            vaultRevision: baseStatus.vaultRevision,
+            timestampMs: baseStatus.timestampMs
+        )
+        XCTAssertFalse(baseStatus.isEquivalentIgnoringTimestamp(to: stateChanged))
+
+        let cap1 = SovereignLiveCaptionPayload(segmentSequence: 5, text: "Hello world", isFinal: false, providerName: "Maya", timestampMs: 1000)
+        let cap2 = SovereignLiveCaptionPayload(segmentSequence: 5, text: "Hello world", isFinal: false, providerName: "Maya", timestampMs: 2500)
+        let cap3 = SovereignLiveCaptionPayload(segmentSequence: 5, text: "Hello world!", isFinal: true, providerName: "Maya", timestampMs: 2600)
+        XCTAssertTrue(cap1.isEquivalentContent(to: cap2))
+        XCTAssertFalse(cap1.isEquivalentContent(to: cap3))
+    }
 }

@@ -84,6 +84,50 @@ public struct SovereignLiveStatusPayload: Codable, Sendable, Equatable {
     public var isStandby: Bool {
         captureStateName == "PAUSED_STANDBY"
     }
+
+    public func isEquivalentIgnoringTimestamp(to other: SovereignLiveStatusPayload) -> Bool {
+        captureStateName == other.captureStateName
+            && sessionId == other.sessionId
+            && sessionClipsCount == other.sessionClipsCount
+            && inputDeviceName == other.inputDeviceName
+            && vadBackendLabel == other.vadBackendLabel
+            && interruptionReason == other.interruptionReason
+            && captureError == other.captureError
+            && isTranscribing == other.isTranscribing
+            && isExtracting == other.isExtracting
+            && activeSegmentSequence == other.activeSegmentSequence
+            && queuedCount == other.queuedCount
+            && lastProviderUsed == other.lastProviderUsed
+            && pipelineBackoffMessage == other.pipelineBackoffMessage
+            && pipelineError == other.pipelineError
+            && localAiStatusLabel == other.localAiStatusLabel
+            && localAiReady == other.localAiReady
+            && activeLlmModelName == other.activeLlmModelName
+            && asrBackendId == other.asrBackendId
+            && asrScriptName == other.asrScriptName
+            && asrLanguageName == other.asrLanguageName
+            && llmProviderName == other.llmProviderName
+            && autoTranscribe == other.autoTranscribe
+            && autoExtractMemory == other.autoExtractMemory
+            && audioRetentionPolicyName == other.audioRetentionPolicyName
+            && vadThreshold == other.vadThreshold
+            && silenceTimeoutMs == other.silenceTimeoutMs
+            && maxSegmentDurationMs == other.maxSegmentDurationMs
+            && audioSourceName == other.audioSourceName
+            && useStreamingAsr == other.useStreamingAsr
+            && privacyKillSwitch == other.privacyKillSwitch
+            && batteryPct == other.batteryPct
+            && isCharging == other.isCharging
+            && thermalStatus == other.thermalStatus
+            && freeStorageBytes == other.freeStorageBytes
+            && totalStorageBytes == other.totalStorageBytes
+            && totalClipsCount == other.totalClipsCount
+            && pendingAsrCount == other.pendingAsrCount
+            && failedAsrCount == other.failedAsrCount
+            && activeAudioChunkCount == other.activeAudioChunkCount
+            && activeAudioBytes == other.activeAudioBytes
+            && vaultRevision == other.vaultRevision
+    }
 }
 
 public struct SovereignLiveCaptionPayload: Codable, Sendable, Equatable {
@@ -92,6 +136,13 @@ public struct SovereignLiveCaptionPayload: Codable, Sendable, Equatable {
     public let isFinal: Bool
     public let providerName: String?
     public let timestampMs: Int64
+
+    public func isEquivalentContent(to other: SovereignLiveCaptionPayload) -> Bool {
+        segmentSequence == other.segmentSequence
+            && text == other.text
+            && isFinal == other.isFinal
+            && providerName == other.providerName
+    }
 }
 
 public struct SovereignConfigUpdatePayload: Codable, Sendable, Equatable {

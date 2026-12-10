@@ -33,14 +33,8 @@ public struct RootShellView: View {
             }
         }
         .overlay(alignment: .bottom) {
-            if let banner = controller.banner {
-                toastBanner(banner)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, controller.isPaired ? 64 : 20)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
+            RootToastBannerHost(controller: controller)
         }
-        .animation(.spring(response: 0.32, dampingFraction: 0.85), value: controller.banner)
         .sheet(isPresented: $showCaptureSheet) {
             QuickCaptureThoughtSheet(isConnected: controller.isReady) { title, content, category, pinned, createTask in
                 controller.captureManualMemory(
@@ -56,9 +50,7 @@ public struct RootShellView: View {
 
     private var pairedWorkspace: some View {
         VStack(spacing: 0) {
-            if shouldShowTopStatusBar {
-                compactLiveMicBar
-            }
+            CompactTopMicBarHost(controller: controller, selectedTab: $selectedTab)
 
             TabView(selection: $selectedTab) {
                 LiveControlTab(
@@ -138,6 +130,56 @@ public struct RootShellView: View {
         }
         .background(SunboPalette.canvas.ignoresSafeArea())
     }
+}
+
+private struct RootToastBannerHost: View {
+    @Bindable var controller: RemoteSovereignController
+
+    var body: some View {
+        Group {
+            if let banner = controller.banner {
+                HStack(spacing: 12) {
+                    Text(banner.message)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+
+                    Spacer(minLength: 4)
+
+                    if let undoLabel = banner.undoActionLabel {
+                        Button(undoLabel) {
+                            controller.performBannerUndo()
+                        }
+                        .font(.footnote.weight(.bold))
+                        .foregroundStyle(SunboPalette.goldStar)
+                    }
+
+                    Button {
+                        controller.dismissBanner()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .background(SunboPalette.inkPrimary)
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+                .padding(.horizontal, 16)
+                .padding(.bottom, controller.isPaired ? 64 : 20)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.32, dampingFraction: 0.85), value: controller.banner)
+    }
+}
+
+private struct CompactTopMicBarHost: View {
+    @Bindable var controller: RemoteSovereignController
+    @Binding var selectedTab: SunboTab
 
     private var pendingOutboxTotal: Int {
         max(controller.snapshot.pendingOutboxCount, controller.keyBundle.statelessOutboxQueue?.count ?? 0)
@@ -151,77 +193,48 @@ public struct RootShellView: View {
         return pendingOutboxTotal > 0
     }
 
-    private var compactLiveMicBar: some View {
-        let isListening = controller.liveStatus?.isListening == true
-        let isStandby = controller.liveStatus?.isStandby == true
+    var body: some View {
+        if shouldShowTopStatusBar {
+            let isListening = controller.liveStatus?.isListening == true
+            let isStandby = controller.liveStatus?.isStandby == true
 
-        return HStack(spacing: 10) {
-            Circle()
-                .fill(isListening ? SunboPalette.emerald : (isStandby ? SunboPalette.amber : SunboPalette.linkBlue))
-                .frame(width: 8, height: 8)
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(isListening ? SunboPalette.emerald : (isStandby ? SunboPalette.amber : SunboPalette.linkBlue))
+                    .frame(width: 8, height: 8)
 
-            Text(
-                isListening
-                ? "Sovereign Vault Listening"
-                : (isStandby ? "Vault Mic in Standby" : "\(pendingOutboxTotal) offline edit(s) queued")
-            )
-            .font(.caption.weight(.bold))
-            .foregroundStyle(SunboPalette.inkPrimary)
-
-            Spacer()
-
-            if controller.isReady && (isListening || isStandby) {
-                Button(isListening ? "Pause" : "Resume") {
-                    controller.controlCapture(isListening ? .pauseStandby : .resumeStandby)
-                }
+                Text(
+                    isListening
+                        ? "Sovereign Vault Listening"
+                        : (isStandby ? "Vault Mic in Standby" : "\(pendingOutboxTotal) offline edit(s) queued")
+                )
                 .font(.caption.weight(.bold))
-                .foregroundStyle(isListening ? SunboPalette.amber : SunboPalette.emerald)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(isListening ? SunboPalette.amberSoft : SunboPalette.emeraldSoft)
-                .clipShape(Capsule())
-            } else {
-                Button("Live") { selectedTab = .live }
+                .foregroundStyle(SunboPalette.inkPrimary)
+                .lineLimit(1)
+
+                Spacer()
+
+                if controller.isReady && (isListening || isStandby) {
+                    Button(isListening ? "Pause" : "Resume") {
+                        controller.controlCapture(isListening ? .pauseStandby : .resumeStandby)
+                    }
                     .font(.caption.weight(.bold))
-                    .foregroundStyle(SunboPalette.linkBlue)
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(SunboPalette.surface)
-        .overlay(alignment: .bottom) { Divider() }
-    }
-
-    private func toastBanner(_ banner: UndoBannerState) -> some View {
-        HStack(spacing: 12) {
-            Text(banner.message)
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(.white)
-                .lineLimit(2)
-
-            Spacer(minLength: 4)
-
-            if let undoLabel = banner.undoActionLabel {
-                Button(undoLabel) {
-                    controller.performBannerUndo()
+                    .foregroundStyle(isListening ? SunboPalette.amber : SunboPalette.emerald)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(isListening ? SunboPalette.amberSoft : SunboPalette.emeraldSoft)
+                    .clipShape(Capsule())
+                } else {
+                    Button("Live") { selectedTab = .live }
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(SunboPalette.linkBlue)
                 }
-                .font(.footnote.weight(.bold))
-                .foregroundStyle(SunboPalette.goldStar)
             }
-
-            Button {
-                controller.dismissBanner()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.white.opacity(0.75))
-            }
-            .buttonStyle(.plain)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(SunboPalette.surface)
+            .overlay(alignment: .bottom) { Divider() }
+            .transaction { $0.animation = nil }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .background(SunboPalette.inkPrimary)
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
     }
 }

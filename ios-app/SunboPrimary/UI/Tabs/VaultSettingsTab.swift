@@ -796,7 +796,7 @@ public struct VaultModelManagerView: View {
         let pssRatio = m.hardPssLimitMb > 0 ? min(1.0, Double(m.totalPssMb) / Double(m.hardPssLimitMb)) : 0
         let withinBudget = m.totalPssMb <= m.hardPssLimitMb
         let anyLoaded = m.models.contains { $0.isLoaded }
-        let allRecommendedReady = pack.items.all { item in
+        let allRecommendedReady = pack.items.allSatisfy { item in
             m.models.contains { $0.modelId == item.modelId && $0.isPresent }
         }
 

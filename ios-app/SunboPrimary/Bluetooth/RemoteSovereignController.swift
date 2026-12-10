@@ -286,10 +286,18 @@ public final class RemoteSovereignController {
     // MARK: - Live Capture, Pipeline & Config Controls
 
     public func controlCapture(_ action: SovereignCaptureAction) {
-        Task {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let cid = ObjectIdentifier(self)
+            guard !ControllerGateState.captureInFlight.contains(cid) else { return }
+            ControllerGateState.captureInFlight.insert(cid)
+            defer { ControllerGateState.captureInFlight.remove(cid) }
+
             guard let jsonStr = encodeJson(SovereignCaptureControlPayload(action: action)) else { return }
             let ack = await bleManager.sendSovereignCommand(type: .svControlCapture, payloadJson: jsonStr, timeoutSeconds: 10)
-            showNotice(ack?.message.nilIfEmpty ?? (ack?.success == true ? "Updated Sovereign Vault mic" : "Vault did not respond"))
+            if ack?.success != true {
+                showNotice(ack?.message.nilIfEmpty ?? "Vault did not respond")
+            }
             await refreshLiveStatus()
         }
     }
@@ -324,7 +332,7 @@ public final class RemoteSovereignController {
         let ack = await bleManager.sendSovereignCommand(type: .svGetLiveStatus, payloadJson: "{}", timeoutSeconds: 8)
         if let dataJson = ack?.dataJson,
            let parsed = try? JSONDecoder().decode(SovereignLiveStatusPayload.self, from: Data(dataJson.utf8)) {
-            liveStatus = parsed
+            applyLiveStatusIfChanged(parsed)
         }
     }
 
@@ -905,14 +913,62 @@ public final class RemoteSovereignController {
 
     private func reloadMirrorSnapshot() async {
         if let snap = try? await mirrorStore.fetchSnapshot() {
-            snapshot = snap
-            insights = SecondMindInsightsEngine.compute(
+            let tasksChanged = snapshot.tasks != snap.tasks
+            if snapshot != snap {
+                snapshot = snap
+            }
+            let newInsights = SecondMindInsightsEngine.compute(
                 segments: snap.segmentsWithTranscripts,
                 memories: snap.activeMemories,
                 tasks: snap.tasks,
                 entities: snap.topEntities
             )
-            syncLocalTaskReminders(tasks: snap.tasks)
+            if insights != newInsights {
+                insights = newInsights
+            }
+            if tasksChanged {
+                syncLocalTaskReminders(tasks: snap.tasks)
+            }
+        }
+    }
+
+    private func applyLiveStatusIfChanged(_ next: SovereignLiveStatusPayload) {
+        if let current = liveStatus, current.isEquivalentIgnoringTimestamp(to: next) {
+            return
+        }
+        liveStatus = next
+    }
+
+    private func applyLiveCaptionIfChanged(_ next: SovereignLiveCaptionPayload) {
+        if let current = liveCaption, current.isEquivalentContent(to: next) {
+            return
+        }
+        liveCaption = next
+    }
+
+    private func scheduleCoalescedDeltaSync(targetRevision: Int64) {
+        guard targetRevision > keyBundle.lastVaultRevision else { return }
+        let cid = ObjectIdentifier(self)
+        let mergedTarget = max(ControllerGateState.pendingTargetRevision[cid] ?? 0, targetRevision)
+        ControllerGateState.pendingTargetRevision[cid] = mergedTarget
+        ControllerGateState.revisionDebounceTasks[cid]?.cancel()
+        ControllerGateState.revisionDebounceTasks[cid] = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled, let self else { return }
+
+            // If a delta sync is already running, wait briefly so trailing updates aren't dropped.
+            var waitIterations = 0
+            while self.syncStatus.isSyncing && waitIterations < 60 && !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(80))
+                waitIterations += 1
+            }
+            guard !Task.isCancelled else { return }
+
+            let finalTarget = ControllerGateState.pendingTargetRevision.removeValue(forKey: cid) ?? targetRevision
+            ControllerGateState.revisionDebounceTasks.removeValue(forKey: cid)
+            if self.isReady && self.keyBundle.lastVaultRevision < finalTarget {
+                await self.syncDeltaNow(forceFull: false)
+            }
         }
     }
 
@@ -989,12 +1045,17 @@ public final class RemoteSovereignController {
 
     private func wireBleCallbacks() {
         bleManager.onBluetoothStateChanged = { [weak self] st in
-            Task { @MainActor in self?.bluetoothState = st }
+            Task { @MainActor in
+                guard let self, self.bluetoothState != st else { return }
+                self.bluetoothState = st
+            }
         }
         bleManager.onBleStateChanged = { [weak self] st in
             Task { @MainActor in
                 guard let self else { return }
-                self.bleState = st
+                if self.bleState != st {
+                    self.bleState = st
+                }
                 if st == .disconnected && self.isAskingRemote {
                     self.isAskingRemote = false
                     self.showNotice("Bluetooth dropped mid-answer — Sovereign Vault will sync it on reconnect.")
@@ -1002,33 +1063,45 @@ public final class RemoteSovereignController {
             }
         }
         bleManager.onScanningChanged = { [weak self] scanning in
-            Task { @MainActor in self?.isScanning = scanning }
+            Task { @MainActor in
+                guard let self, self.isScanning != scanning else { return }
+                self.isScanning = scanning
+            }
         }
         bleManager.onDiscoveredChanged = { [weak self] list in
-            Task { @MainActor in self?.discoveredVaults = list }
+            Task { @MainActor in
+                guard let self, self.discoveredVaults != list else { return }
+                self.discoveredVaults = list
+            }
         }
         bleManager.onPendingSasChanged = { [weak self] sas in
-            Task { @MainActor in self?.pendingSas = sas }
+            Task { @MainActor in
+                guard let self, self.pendingSas != sas else { return }
+                self.pendingSas = sas
+            }
         }
         bleManager.onError = { [weak self] msg in
-            Task { @MainActor in self?.lastBleError = msg }
+            Task { @MainActor in
+                guard let self, self.lastBleError != msg else { return }
+                self.lastBleError = msg
+            }
         }
         bleManager.onLiveStatusPush = { [weak self] status in
-            Task { @MainActor in self?.liveStatus = status }
+            Task { @MainActor in self?.applyLiveStatusIfChanged(status) }
         }
         bleManager.onLiveCaptionPush = { [weak self] cap in
-            Task { @MainActor in self?.liveCaption = cap }
+            Task { @MainActor in self?.applyLiveCaptionIfChanged(cap) }
         }
         bleManager.onVaultRevisionPush = { [weak self] push in
             Task { @MainActor in
-                guard let self else { return }
-                if push.latestRevision > self.keyBundle.lastVaultRevision {
-                    await self.syncDeltaNow(forceFull: false)
-                }
+                self?.scheduleCoalescedDeltaSync(targetRevision: push.latestRevision)
             }
         }
         bleManager.onModelsStatePush = { [weak self] state in
-            Task { @MainActor in self?.modelsState = state }
+            Task { @MainActor in
+                guard let self, self.modelsState != state else { return }
+                self.modelsState = state
+            }
         }
         bleManager.onAskStreamEvent = { [weak self] ev in
             Task { @MainActor in self?.handleAskStreamEvent(ev) }
@@ -1123,6 +1196,13 @@ public final class RemoteSovereignController {
         guard let data = try? JSONEncoder().encode(value) else { return nil }
         return String(data: data, encoding: .utf8)
     }
+}
+
+@MainActor
+private enum ControllerGateState {
+    static var captureInFlight = Set<ObjectIdentifier>()
+    static var pendingTargetRevision: [ObjectIdentifier: Int64] = [:]
+    static var revisionDebounceTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
 }
 
 private extension String {

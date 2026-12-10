@@ -16,17 +16,19 @@ public struct LiveControlTab: View {
     public var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    headerSection
-                    captureHeroCard
-                    if let cap = controller.liveCaption, !cap.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        liveCaptionCard(cap)
-                    }
-                    syncTelemetryBar
-                    metricsGrid
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    LiveHeaderSectionView(controller: controller, onOpenSettings: onOpenSettings)
+                    LiveCaptureHeroCardView(
+                        controller: controller,
+                        dismissedErrorText: $dismissedErrorText,
+                        showStopConfirmation: $showStopConfirmation,
+                        onOpenSettings: onOpenSettings
+                    )
+                    LiveSyncTelemetryBarView(controller: controller)
+                    LiveMetricsGridView(controller: controller)
                     quickActionsStrip
-                    recentTranscriptsSection
-                    focusTasksSection
+                    LiveRecentTranscriptsSectionView(controller: controller, onOpenAudio: onOpenAudio)
+                    LiveFocusTasksSectionView(controller: controller, onOpenSecondMind: onOpenSecondMind)
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 10)
@@ -53,7 +55,24 @@ public struct LiveControlTab: View {
         }
     }
 
-    private var headerSection: some View {
+    private var quickActionsStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                SoftPillButton("Capture", systemImage: "plus.circle.fill", fg: .white, bg: SunboPalette.heroCoral, border: nil, action: onOpenCaptureSheet)
+                SoftPillButton("Ask Sunbo", systemImage: "sparkles", fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft, border: nil, action: onOpenAsk)
+                SoftPillButton("Digests", systemImage: "doc.text.magnifyingglass") { onOpenSecondMind(.digests) }
+                SoftPillButton("Insights", systemImage: "chart.bar.xaxis") { onOpenSecondMind(.insights) }
+                SoftPillButton("Vault Link", systemImage: "gearshape") { onOpenSettings() }
+            }
+        }
+    }
+}
+
+private struct LiveHeaderSectionView: View {
+    let controller: RemoteSovereignController
+    let onOpenSettings: () -> Void
+
+    var body: some View {
         HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 4) {
                 StarEyebrowBadge("Sunbo • Sovereign Vault Link")
@@ -70,9 +89,19 @@ public struct LiveControlTab: View {
             }
             .buttonStyle(.plain)
         }
+        .transaction { $0.animation = nil }
     }
+}
 
-    private var captureHeroCard: some View {
+private struct LiveCaptureHeroCardView: View {
+    let controller: RemoteSovereignController
+    @Binding var dismissedErrorText: String?
+    @Binding var showStopConfirmation: Bool
+    let onOpenSettings: () -> Void
+
+    @State private var pendingAction: SovereignCaptureAction?
+
+    var body: some View {
         let status = controller.liveStatus
         let isListening = status?.isListening == true
         let isStandby = status?.isStandby == true
@@ -88,7 +117,7 @@ public struct LiveControlTab: View {
             if let st = status {
                 switch st.captureStateName {
                 case "SPEECH_DETECTED":
-                    return ("Speech Detected", SunboPalette.heroCoral, SunboPalette.heroCoralSoft, "waveform")
+                    return ("Listening • Speech", SunboPalette.emerald, SunboPalette.emeraldSoft, "mic.fill")
                 case "LISTENING", "TRAILING_SILENCE", "STARTING":
                     return ("Listening Live", SunboPalette.emerald, SunboPalette.emeraldSoft, "mic.fill")
                 case "PAUSED_STANDBY":
@@ -100,7 +129,7 @@ public struct LiveControlTab: View {
             return ("Connected", SunboPalette.emerald, SunboPalette.emeraldSoft, "cpu")
         }()
 
-        return MindSurfaceCard(
+        MindSurfaceCard(
             background: SunboPalette.surface,
             borderColor: isListening ? SunboPalette.emerald.opacity(0.4) : SunboPalette.border
         ) {
@@ -113,20 +142,14 @@ public struct LiveControlTab: View {
                     .clipShape(Circle())
 
                 VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        Text(stateLabel)
-                            .font(.headline.weight(.bold))
-                            .foregroundStyle(SunboPalette.inkPrimary)
-                        if status?.isTranscribing == true {
-                            StatusPill("ASR Active", fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft)
-                        } else if status?.isExtracting == true {
-                            StatusPill("Extracting", fg: SunboPalette.amber, bg: SunboPalette.amberSoft)
-                        }
-                    }
+                    Text(stateLabel)
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                        .lineLimit(1)
 
                     if let st = status {
-                        Text("\(st.inputDeviceName) • \(st.vadBackendLabel) • \(st.sessionClipsCount) clips this session")
-                            .font(.caption)
+                        Text("\(st.inputDeviceName) • \(st.vadBackendLabel) • \(st.sessionClipsCount) clips")
+                            .font(.caption.monospacedDigit())
                             .foregroundStyle(SunboPalette.inkSecondary)
                             .lineLimit(1)
                     } else {
@@ -135,177 +158,266 @@ public struct LiveControlTab: View {
                              : "Bring your iPhone within Bluetooth range or tap Reconnect.")
                             .font(.caption)
                             .foregroundStyle(SunboPalette.inkMuted)
+                            .lineLimit(1)
                     }
                 }
-                Spacer()
+                Spacer(minLength: 0)
             }
 
-            if let st = status {
-                HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                if let st = status {
                     StatusPill(
                         st.localAiReady ? (st.activeLlmModelName ?? "Gemma 4 Ready") : st.localAiStatusLabel,
                         fg: st.localAiReady ? SunboPalette.emerald : SunboPalette.amber,
                         bg: st.localAiReady ? SunboPalette.emeraldSoft : SunboPalette.amberSoft,
                         systemImage: "sparkles"
                     )
-                    if st.queuedCount > 0 {
+                    if st.isTranscribing {
+                        StatusPill("ASR Active", fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft)
+                    } else if st.isExtracting {
+                        StatusPill("Extracting", fg: SunboPalette.amber, bg: SunboPalette.amberSoft)
+                    } else if st.queuedCount > 0 {
                         StatusPill("\(st.queuedCount) queued", fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft)
                     }
-                    Spacer()
+                } else {
+                    StatusPill(
+                        controller.isReady ? "Syncing Runtime" : "Mirror Standby",
+                        fg: SunboPalette.inkMuted,
+                        bg: SunboPalette.tonalPill,
+                        systemImage: "sparkles"
+                    )
                 }
+                Spacer(minLength: 0)
+            }
+            .frame(minHeight: 24)
 
-                if let err = st.captureError ?? st.pipelineError ?? st.pipelineBackoffMessage,
-                   !err.isEmpty,
-                   dismissedErrorText != err {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "info.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(SunboPalette.heroCoral)
-                            .padding(.top, 1)
-                        Text(err)
-                            .font(.caption)
-                            .foregroundStyle(SunboPalette.heroCoral)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 4)
-                        Button {
-                            dismissedErrorText = err
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(SunboPalette.heroCoral.opacity(0.75))
-                        }
-                        .buttonStyle(.plain)
+            if let st = status,
+               let err = st.captureError ?? st.pipelineError ?? st.pipelineBackoffMessage,
+               !err.isEmpty,
+               dismissedErrorText != err {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(SunboPalette.heroCoral)
+                        .padding(.top, 1)
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(SunboPalette.heroCoral)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button {
+                        dismissedErrorText = err
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(SunboPalette.heroCoral.opacity(0.75))
                     }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(SunboPalette.heroCoralSoft)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .buttonStyle(.plain)
                 }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(SunboPalette.heroCoralSoft)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
-            // Two-tier Remote Capture Actions
-            if !controller.isReady {
-                SoftPillButton(
-                    controller.bleState == .connecting || controller.bleState == .authenticating ? "Connecting to Vault…" : "Reconnect Bluetooth",
-                    systemImage: "arrow.triangle.2.circlepath",
-                    fg: .white,
-                    bg: SunboPalette.linkBlue,
-                    border: nil,
-                    fullWidth: true
-                ) {
-                    controller.connectNow()
-                }
-            } else if isKillSwitch {
-                SoftPillButton(
-                    "Disable Kill-Switch in Settings",
-                    systemImage: "lock.open",
-                    fg: SunboPalette.heroCoral,
-                    bg: SunboPalette.heroCoralSoft,
-                    border: SunboPalette.heroCoral.opacity(0.3),
-                    fullWidth: true,
-                    action: onOpenSettings
-                )
-            } else if isListening {
-                HStack(spacing: 10) {
+            // Two-tier Remote Capture Actions (fixed minHeight prevents button swap height bounce)
+            Group {
+                if !controller.isReady {
                     SoftPillButton(
-                        "Pause Mic",
-                        systemImage: "pause.fill",
-                        fg: SunboPalette.inkPrimary,
-                        bg: SunboPalette.amberSoft,
-                        border: SunboPalette.amber.opacity(0.3),
-                        fullWidth: true
-                    ) {
-                        controller.controlCapture(.pauseStandby)
-                    }
-                    SoftPillButton(
-                        "Stop",
-                        systemImage: "stop.fill",
-                        fg: SunboPalette.heroCoral,
-                        bg: SunboPalette.heroCoralSoft,
-                        border: SunboPalette.heroCoral.opacity(0.25)
-                    ) {
-                        showStopConfirmation = true
-                    }
-                }
-            } else if isStandby {
-                HStack(spacing: 10) {
-                    SoftPillButton(
-                        "Resume Mic",
-                        systemImage: "mic.fill",
+                        controller.bleState == .connecting || controller.bleState == .authenticating ? "Connecting to Vault…" : "Reconnect Bluetooth",
+                        systemImage: "arrow.triangle.2.circlepath",
                         fg: .white,
-                        bg: SunboPalette.emerald,
+                        bg: SunboPalette.linkBlue,
                         border: nil,
                         fullWidth: true
                     ) {
-                        controller.controlCapture(.resumeStandby)
+                        controller.connectNow()
                     }
+                } else if isKillSwitch {
                     SoftPillButton(
-                        "Stop",
-                        systemImage: "stop.fill",
+                        "Disable Kill-Switch in Settings",
+                        systemImage: "lock.open",
                         fg: SunboPalette.heroCoral,
                         bg: SunboPalette.heroCoralSoft,
-                        border: SunboPalette.heroCoral.opacity(0.25)
-                    ) {
-                        showStopConfirmation = true
+                        border: SunboPalette.heroCoral.opacity(0.3),
+                        fullWidth: true,
+                        action: onOpenSettings
+                    )
+                } else if isListening {
+                    HStack(spacing: 10) {
+                        SoftPillButton(
+                            pendingAction == .pauseStandby ? "Pausing…" : "Pause Mic",
+                            systemImage: "pause.fill",
+                            fg: SunboPalette.inkPrimary,
+                            bg: SunboPalette.amberSoft,
+                            border: SunboPalette.amber.opacity(0.3),
+                            fullWidth: true,
+                            disabled: pendingAction != nil
+                        ) {
+                            dispatchCapture(.pauseStandby)
+                        }
+                        SoftPillButton(
+                            "Stop",
+                            systemImage: "stop.fill",
+                            fg: SunboPalette.heroCoral,
+                            bg: SunboPalette.heroCoralSoft,
+                            border: SunboPalette.heroCoral.opacity(0.25),
+                            disabled: pendingAction != nil
+                        ) {
+                            showStopConfirmation = true
+                        }
                     }
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 8) {
+                } else if isStandby {
+                    HStack(spacing: 10) {
+                        SoftPillButton(
+                            pendingAction == .resumeStandby ? "Resuming…" : "Resume Mic",
+                            systemImage: "mic.fill",
+                            fg: .white,
+                            bg: SunboPalette.emerald,
+                            border: nil,
+                            fullWidth: true,
+                            disabled: pendingAction != nil
+                        ) {
+                            dispatchCapture(.resumeStandby)
+                        }
+                        SoftPillButton(
+                            "Stop",
+                            systemImage: "stop.fill",
+                            fg: SunboPalette.heroCoral,
+                            bg: SunboPalette.heroCoralSoft,
+                            border: SunboPalette.heroCoral.opacity(0.25),
+                            disabled: pendingAction != nil
+                        ) {
+                            showStopConfirmation = true
+                        }
+                    }
+                } else {
                     SoftPillButton(
-                        "Start Remote Listening",
+                        pendingAction == .start ? "Starting…" : "Start Remote Listening",
                         systemImage: "mic.fill",
                         fg: .white,
                         bg: SunboPalette.heroCoral,
                         border: nil,
-                        fullWidth: true
+                        fullWidth: true,
+                        disabled: pendingAction != nil
                     ) {
                         dismissedErrorText = nil
-                        controller.controlCapture(.start)
+                        dispatchCapture(.start)
                     }
-                    Text("Tip: Once started on Sovereign Vault, use Pause Mic (Standby) for instant remote resume even when your Android phone is locked.")
-                        .font(.caption2)
-                        .foregroundStyle(SunboPalette.inkMuted)
                 }
+            }
+            .frame(minHeight: 40)
+
+            LiveCaptureFooterTrayView(
+                controller: controller,
+                isReady: controller.isReady,
+                isListening: isListening,
+                isStandby: isStandby,
+                isKillSwitch: isKillSwitch
+            )
+        }
+        .transaction { $0.animation = nil }
+        .onChange(of: controller.liveStatus?.captureStateName) { _, _ in
+            pendingAction = nil
+        }
+        .task(id: pendingAction) {
+            guard pendingAction != nil else { return }
+            try? await Task.sleep(for: .seconds(3))
+            if !Task.isCancelled {
+                pendingAction = nil
             }
         }
     }
 
-    private func liveCaptionCard(_ caption: SovereignLiveCaptionPayload) -> some View {
-        MindSurfaceCard(background: SunboPalette.linkBlueSoft.opacity(0.55), borderColor: SunboPalette.linkBlue.opacity(0.2), padding: 14) {
-            HStack {
-                StatusPill(
-                    caption.isFinal ? "Latest Transcript" : "Live Caption",
-                    fg: SunboPalette.linkBlue,
-                    bg: .white,
-                    systemImage: "captions.bubble.fill"
-                )
-                if let seq = caption.segmentSequence {
-                    Text("#\(seq)")
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(SunboPalette.linkBlue)
+    private func dispatchCapture(_ action: SovereignCaptureAction) {
+        pendingAction = action
+        controller.controlCapture(action)
+    }
+}
+
+private struct LiveCaptureFooterTrayView: View {
+    let controller: RemoteSovereignController
+    let isReady: Bool
+    let isListening: Bool
+    let isStandby: Bool
+    let isKillSwitch: Bool
+
+    var body: some View {
+        let trimmedCaption = controller.liveCaption?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        Group {
+            if isReady && !isKillSwitch && isListening && !trimmedCaption.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(controller.liveCaption?.isFinal == true ? "Latest" : "Live Caption")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(SunboPalette.linkBlue)
+                        if let seq = controller.liveCaption?.segmentSequence {
+                            Text("#\(seq)")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(SunboPalette.linkBlue.opacity(0.8))
+                        }
+                        Spacer()
+                        if let prov = controller.liveCaption?.providerName, !prov.isEmpty {
+                            Text(prov)
+                                .font(.caption2)
+                                .foregroundStyle(SunboPalette.inkMuted)
+                        }
+                    }
+                    Text(trimmedCaption)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                Spacer()
-                if let prov = caption.providerName {
-                    Text(prov)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(SunboPalette.inkMuted)
-                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(SunboPalette.linkBlueSoft.opacity(0.6))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else {
+                Text(footerHintText)
+                    .font(.caption2)
+                    .foregroundStyle(SunboPalette.inkMuted)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Text(caption.text)
-                .font(.subheadline)
-                .foregroundStyle(SunboPalette.inkPrimary)
-                .fixedSize(horizontal: false, vertical: true)
         }
+        .frame(maxWidth: .infinity, minHeight: 40, alignment: .topLeading)
+        .transaction { $0.animation = nil }
     }
 
-    private var syncTelemetryBar: some View {
+    private var footerHintText: String {
+        if !isReady {
+            return "Vault offline — mirrored transcripts, memories, and commitments remain readable below."
+        }
+        if isKillSwitch {
+            return "Privacy kill-switch is active in Vault Link Settings."
+        }
+        if isListening {
+            return "Listening cleanly — live speech & streaming captions appear here while you talk."
+        }
+        if isStandby {
+            return "Standby ready — mic hardware is off; tap Resume Mic anytime even when Vault screen is locked."
+        }
+        return "Tip: Once started on Sovereign Vault, use Pause Mic (Standby) for instant remote resume even when your Android phone is locked."
+    }
+}
+
+private struct LiveSyncTelemetryBarView: View {
+    let controller: RemoteSovereignController
+    @State private var showSyncSpinner = false
+
+    var body: some View {
+        let isSyncing = controller.syncStatus.isSyncing
+
         MindSurfaceCard(padding: 14) {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text(controller.syncStatus.isSyncing ? "Syncing Mirror…" : "Synced \(SunboFormatters.formatRelativeSync(controller.syncStatus.lastSyncedAt))")
+                        Text(showSyncSpinner ? "Syncing Mirror…" : "Synced \(SunboFormatters.formatRelativeSync(controller.syncStatus.lastSyncedAt))")
                             .font(.footnote.weight(.bold))
                             .foregroundStyle(SunboPalette.inkPrimary)
+                            .monospacedDigit()
                         if controller.syncStatus.lastSyncedRevision > 0 {
                             Text("r\(controller.syncStatus.lastSyncedRevision)")
                                 .font(.caption2.monospaced())
@@ -323,8 +435,9 @@ public struct LiveControlTab: View {
                             Text("Encrypted local mirror on iPhone")
                         }
                     }
-                    .font(.caption2)
+                    .font(.caption2.monospacedDigit())
                     .foregroundStyle(SunboPalette.inkMuted)
+                    .lineLimit(1)
                 }
 
                 Spacer()
@@ -341,7 +454,7 @@ public struct LiveControlTab: View {
                     }
                 } label: {
                     Group {
-                        if controller.syncStatus.isSyncing {
+                        if showSyncSpinner {
                             ProgressView().controlSize(.small)
                         } else {
                             Image(systemName: "arrow.clockwise")
@@ -354,59 +467,73 @@ public struct LiveControlTab: View {
                     .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .disabled(!controller.isReady || controller.syncStatus.isSyncing)
+                .disabled(!controller.isReady || isSyncing)
+            }
+        }
+        .transaction { $0.animation = nil }
+        .task(id: isSyncing) {
+            if !isSyncing {
+                showSyncSpinner = false
+                return
+            }
+            // Suppress sub-320ms BLE push sync strobing in the telemetry bar.
+            try? await Task.sleep(for: .milliseconds(320))
+            if !Task.isCancelled && controller.syncStatus.isSyncing {
+                showSyncSpinner = true
             }
         }
     }
+}
 
-    private var metricsGrid: some View {
+private struct LiveMetricsGridView: View {
+    let controller: RemoteSovereignController
+
+    var body: some View {
+        let insights = controller.insights
+        let activeMemoriesCount = controller.snapshot.activeMemories.count
+
         LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
             MetricTile(
-                value: "\(controller.insights.todayClipsCount)",
-                label: "Clips Today • \(SunboFormatters.formatDurationFriendly(seconds: controller.insights.todaySpokenSeconds))",
+                value: "\(insights.todayClipsCount)",
+                label: "Clips Today • \(SunboFormatters.formatDurationFriendly(seconds: insights.todaySpokenSeconds))",
                 systemImage: "waveform",
                 tint: SunboPalette.heroCoral,
                 tintBg: SunboPalette.heroCoralSoft
             )
             MetricTile(
-                value: "\(controller.snapshot.activeMemories.count)",
+                value: "\(activeMemoriesCount)",
                 label: "2nd Mind Memories",
                 systemImage: "brain.head.profile",
                 tint: SunboPalette.linkBlue,
                 tintBg: SunboPalette.linkBlueSoft
             )
             MetricTile(
-                value: "\(controller.insights.openTasksCount)",
+                value: "\(insights.openTasksCount)",
                 label: "Open Tasks",
                 systemImage: "checkmark.circle",
                 tint: SunboPalette.amber,
                 tintBg: SunboPalette.amberSoft
             )
             MetricTile(
-                value: "\(controller.insights.captureStreakDays)d",
+                value: "\(insights.captureStreakDays)d",
                 label: "Capture Streak",
                 systemImage: "flame.fill",
                 tint: SunboPalette.emerald,
                 tintBg: SunboPalette.emeraldSoft
             )
         }
+        .transaction { $0.animation = nil }
     }
+}
 
-    private var quickActionsStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
-                SoftPillButton("Capture", systemImage: "plus.circle.fill", fg: .white, bg: SunboPalette.heroCoral, border: nil, action: onOpenCaptureSheet)
-                SoftPillButton("Ask Sunbo", systemImage: "sparkles", fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft, border: nil, action: onOpenAsk)
-                SoftPillButton("Digests", systemImage: "doc.text.magnifyingglass") { onOpenSecondMind(.digests) }
-                SoftPillButton("Insights", systemImage: "chart.bar.xaxis") { onOpenSecondMind(.insights) }
-                SoftPillButton("Vault Link", systemImage: "gearshape") { onOpenSettings() }
-            }
-        }
-    }
+private struct LiveRecentTranscriptsSectionView: View {
+    let controller: RemoteSovereignController
+    let onOpenAudio: (String?) -> Void
 
-    private var recentTranscriptsSection: some View {
+    var body: some View {
         let recent = Array(controller.snapshot.segmentsWithTranscripts.prefix(3))
-        return VStack(alignment: .leading, spacing: 10) {
+
+        VStack(alignment: .leading, spacing: 10) {
             GallerySectionLabel("Recent Transcripts", subtitle: "Mirrored from Sovereign Vault") {
                 Button("See all") { onOpenAudio(nil) }
                     .font(.footnote.weight(.semibold))
@@ -420,60 +547,115 @@ public struct LiveControlTab: View {
                         .foregroundStyle(SunboPalette.inkMuted)
                 }
             } else {
-                ForEach(recent) { item in
-                    let seg = item.segment
-                    let isPlaying = controller.audioPlayer.playingSegmentId == seg.segmentId
-                    let isFetching = controller.fetchingAudioSegmentId == seg.segmentId
-
-                    MindSurfaceCard(padding: 14) {
-                        HStack {
-                            Text("Clip #\(seg.sequenceNumber)")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(SunboPalette.heroCoral)
-                            Text("• \(SunboFormatters.formatTimestampShort(seg.startTimestampMs))")
-                                .font(.caption)
-                                .foregroundStyle(SunboPalette.inkMuted)
-                            Spacer()
-                            if !seg.audioDeleted {
-                                Button {
-                                    controller.togglePlayClip(seg)
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        if isFetching {
-                                            ProgressView().controlSize(.mini)
-                                        } else {
-                                            Image(systemName: isPlaying ? "stop.fill" : "play.fill")
-                                                .font(.caption2)
-                                        }
-                                        Text(isFetching ? "\(Int(controller.fetchingAudioProgress * 100))%" : (isPlaying ? "Stop" : "Play"))
-                                            .font(.caption2.weight(.semibold))
-                                    }
-                                    .foregroundStyle(SunboPalette.linkBlue)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(SunboPalette.linkBlueSoft)
-                                    .clipShape(Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-
-                        Text(item.transcript?.text ?? (seg.asrStatusName == "FAILED" ? "Transcription failed on Vault" : "Transcribing on Sovereign Vault…"))
-                            .font(.subheadline)
-                            .foregroundStyle(item.transcript == nil ? SunboPalette.inkMuted : SunboPalette.inkPrimary)
-                            .lineLimit(3)
-                            .onTapGesture {
-                                onOpenAudio(item.transcript?.transcriptId)
-                            }
+                LazyVStack(spacing: 10) {
+                    ForEach(recent) { item in
+                        LiveRecentTranscriptRowCard(
+                            item: item,
+                            controller: controller,
+                            onOpenAudio: onOpenAudio
+                        )
                     }
                 }
             }
         }
+        .transaction { $0.animation = nil }
     }
+}
 
-    private var focusTasksSection: some View {
+private struct LiveRecentTranscriptRowCard: View {
+    let item: MirroredSegmentWithTranscript
+    let controller: RemoteSovereignController
+    let onOpenAudio: (String?) -> Void
+
+    var body: some View {
+        let seg = item.segment
+        let transcriptId = item.transcript?.transcriptId
+
+        MindSurfaceCard(padding: 14) {
+            HStack(spacing: 6) {
+                Text("Clip #\(seg.sequenceNumber)")
+                    .font(.caption.weight(.bold).monospacedDigit())
+                    .foregroundStyle(SunboPalette.heroCoral)
+                Text("• \(SunboFormatters.formatTimestampShort(seg.startTimestampMs))")
+                    .font(.caption)
+                    .foregroundStyle(SunboPalette.inkMuted)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if !seg.audioDeleted {
+                    LiveRecentTranscriptPlayButton(controller: controller, segment: seg)
+                }
+            }
+
+            LiveRecentTranscriptTextBlock(
+                text: item.transcript?.text,
+                asrStatusName: seg.asrStatusName
+            )
+            .equatable()
+            .onTapGesture {
+                onOpenAudio(transcriptId)
+            }
+        }
+        .transaction { $0.animation = nil }
+    }
+}
+
+private struct LiveRecentTranscriptTextBlock: View, Equatable {
+    let text: String?
+    let asrStatusName: String
+
+    var body: some View {
+        Text(text ?? (asrStatusName == "FAILED" ? "Transcription failed on Vault" : "Transcribing on Sovereign Vault…"))
+            .font(.subheadline)
+            .foregroundStyle(text == nil ? SunboPalette.inkMuted : SunboPalette.inkPrimary)
+            .lineLimit(3)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+    }
+}
+
+private struct LiveRecentTranscriptPlayButton: View {
+    let controller: RemoteSovereignController
+    let segment: RemoteSegmentDto
+
+    var body: some View {
+        let isPlaying = controller.audioPlayer.playingSegmentId == segment.segmentId
+        let isFetching = controller.fetchingAudioSegmentId == segment.segmentId
+
+        Button {
+            controller.togglePlayClip(segment)
+        } label: {
+            HStack(spacing: 4) {
+                if isFetching {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .frame(width: 12, height: 12)
+                } else {
+                    Image(systemName: isPlaying ? "stop.fill" : "play.fill")
+                        .font(.caption2)
+                        .frame(width: 12, height: 12)
+                }
+                Text(isFetching ? "\(Int(controller.fetchingAudioProgress * 100))%" : (isPlaying ? "Stop" : "Play"))
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+            }
+            .foregroundStyle(SunboPalette.linkBlue)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(SunboPalette.linkBlueSoft)
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .transaction { $0.animation = nil }
+    }
+}
+
+private struct LiveFocusTasksSectionView: View {
+    let controller: RemoteSovereignController
+    let onOpenSecondMind: (SecondMindSegment) -> Void
+
+    var body: some View {
         let openTasks = Array(controller.snapshot.tasks.filter { $0.statusName == "OPEN" }.prefix(3))
-        return VStack(alignment: .leading, spacing: 10) {
+
+        VStack(alignment: .leading, spacing: 10) {
             GallerySectionLabel("Focus Tasks") {
                 Button("All tasks") { onOpenSecondMind(.tasks) }
                     .font(.footnote.weight(.semibold))
@@ -517,5 +699,6 @@ public struct LiveControlTab: View {
                 }
             }
         }
+        .transaction { $0.animation = nil }
     }
 }

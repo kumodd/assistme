@@ -30,6 +30,7 @@ public struct SecondMindHubTab: View {
     public let onOpenTranscript: (String) -> Void
     public let onOpenCaptureSheet: () -> Void
     public var onAskAboutContext: (String) -> Void = { _ in }
+    public var onOpenSettings: () -> Void = {}
 
     @State private var editingMemory: RemoteMemoryDto?
     @State private var deletingMemory: RemoteMemoryDto?
@@ -45,13 +46,15 @@ public struct SecondMindHubTab: View {
         selectedSegment: Binding<SecondMindSegment>,
         onOpenTranscript: @escaping (String) -> Void,
         onOpenCaptureSheet: @escaping () -> Void,
-        onAskAboutContext: @escaping (String) -> Void = { _ in }
+        onAskAboutContext: @escaping (String) -> Void = { _ in },
+        onOpenSettings: @escaping () -> Void = {}
     ) {
         self.controller = controller
         self._selectedSegment = selectedSegment
         self.onOpenTranscript = onOpenTranscript
         self.onOpenCaptureSheet = onOpenCaptureSheet
         self.onAskAboutContext = onAskAboutContext
+        self.onOpenSettings = onOpenSettings
     }
 
     private var spokenTranscriptIds: Set<String> {
@@ -74,18 +77,31 @@ public struct SecondMindHubTab: View {
                                 .foregroundStyle(SunboPalette.inkPrimary)
                         }
                         Spacer()
-                        SoftPillButton(
-                            selectedSegment == .tasks ? "New Task" : "Capture",
-                            systemImage: "plus",
-                            fg: .white,
-                            bg: SunboPalette.heroCoral,
-                            border: nil
-                        ) {
-                            if selectedSegment == .tasks {
-                                showCreateTaskSheet = true
-                            } else {
-                                onOpenCaptureSheet()
+                        HStack(spacing: 8) {
+                            SoftPillButton(
+                                selectedSegment == .tasks ? "New Task" : "Capture",
+                                systemImage: "plus",
+                                fg: .white,
+                                bg: SunboPalette.heroCoral,
+                                border: nil
+                            ) {
+                                if selectedSegment == .tasks {
+                                    showCreateTaskSheet = true
+                                } else {
+                                    onOpenCaptureSheet()
+                                }
                             }
+                            Button(action: onOpenSettings) {
+                                Image(systemName: "gearshape.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(SunboPalette.inkPrimary)
+                                    .frame(width: 34, height: 34)
+                                    .background(SunboPalette.surface)
+                                    .clipShape(Circle())
+                                    .overlay(Circle().stroke(SunboPalette.border, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Settings")
                         }
                     }
 

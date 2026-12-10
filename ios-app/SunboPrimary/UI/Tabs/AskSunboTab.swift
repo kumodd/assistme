@@ -8,6 +8,7 @@ public struct AskSunboTab: View {
     @Bindable public var controller: RemoteSovereignController
     public let onOpenTranscript: (String) -> Void
     public var onOpenMemoryInVault: (String) -> Void = { _ in }
+    public var onOpenSettings: () -> Void = {}
 
     @State private var questionText: String = ""
     @State private var historySearchQuery: String = ""
@@ -37,11 +38,13 @@ public struct AskSunboTab: View {
     public init(
         controller: RemoteSovereignController,
         onOpenTranscript: @escaping (String) -> Void,
-        onOpenMemoryInVault: @escaping (String) -> Void = { _ in }
+        onOpenMemoryInVault: @escaping (String) -> Void = { _ in },
+        onOpenSettings: @escaping () -> Void = {}
     ) {
         self.controller = controller
         self.onOpenTranscript = onOpenTranscript
         self.onOpenMemoryInVault = onOpenMemoryInVault
+        self.onOpenSettings = onOpenSettings
     }
 
     private var hasActiveThread: Bool {
@@ -148,7 +151,20 @@ public struct AskSunboTab: View {
                     .foregroundStyle(SunboPalette.inkSecondary)
             }
             Spacer()
-            BleStateBadge(state: controller.bleState)
+            HStack(spacing: 8) {
+                BleStateBadge(state: controller.bleState)
+                Button(action: onOpenSettings) {
+                    Image(systemName: "gearshape.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                        .frame(width: 34, height: 34)
+                        .background(SunboPalette.surface)
+                        .clipShape(Circle())
+                        .overlay(Circle().stroke(SunboPalette.border, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Settings")
+            }
         }
     }
 

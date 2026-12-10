@@ -3,22 +3,23 @@ import SwiftUI
 
 public enum SunboTab: Hashable {
     case live
+    case journal
     case ask
     case secondMind
     case audio
-    case settings
 }
 
 /// Top-level iOS Sunbo Primary Companion shell:
-/// - Unpaired → `SovereignPairingScreen` (strictly Sovereign Vault role 0x02)
-/// - Paired → Persistent live remote-mic bar + 5-tab workspace (`Live`, `Ask`, `2nd Mind`, `Audio`, `Settings`)
-///   + floating Undo/Notice snackbar + Quick Capture Thought modal.
+/// - Unpaired → `SovereignPairingScreen` (with offline iPhone Voice Journal & Quick Capture support)
+/// - Paired → Dual-mic status bar + 5-tab workspace (`Live`, `Journal`, `Ask`, `2nd Mind`, `Audio`)
+///   with Settings accessible via the top-bar gear button across all tabs.
 public struct RootShellView: View {
     @Bindable public var controller: RemoteSovereignController
 
     @State private var selectedTab: SunboTab = .live
     @State private var secondMindSegment: SecondMindSegment = .vault
     @State private var showCaptureSheet = false
+    @State private var showSettingsSheet = false
 
     public init(controller: RemoteSovereignController) {
         self.controller = controller
@@ -46,6 +47,17 @@ public struct RootShellView: View {
                 )
             }
         }
+        .sheet(isPresented: $showSettingsSheet) {
+            NavigationStack {
+                VaultSettingsTab(controller: controller)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("Done") { showSettingsSheet = false }
+                                .font(.subheadline.weight(.semibold))
+                        }
+                    }
+            }
+        }
     }
 
     private var pairedWorkspace: some View {
@@ -64,13 +76,35 @@ public struct RootShellView: View {
                         controller.highlightedTranscriptId = tid
                         selectedTab = .audio
                     },
-                    onOpenSettings: { selectedTab = .settings },
-                    onOpenCaptureSheet: { showCaptureSheet = true }
+                    onOpenSettings: { showSettingsSheet = true },
+                    onOpenCaptureSheet: { showCaptureSheet = true },
+                    onOpenJournal: { selectedTab = .journal }
                 )
                 .tabItem {
                     Label("Live", systemImage: "waveform.circle.fill")
                 }
                 .tag(SunboTab.live)
+
+                JournalSpaceTab(
+                    controller: controller,
+                    onOpenSettings: { showSettingsSheet = true },
+                    onAskAboutContext: { prompt in
+                        selectedTab = .ask
+                        if controller.isReady && !controller.isAskingRemote {
+                            controller.askQuestion(prompt)
+                        } else {
+                            controller.prefillAskQuestion = prompt
+                        }
+                    },
+                    onOpenAudioSession: { tid in
+                        controller.highlightedTranscriptId = tid
+                        selectedTab = .audio
+                    }
+                )
+                .tabItem {
+                    Label("Journal", systemImage: "book.closed.fill")
+                }
+                .tag(SunboTab.journal)
 
                 AskSunboTab(
                     controller: controller,
@@ -85,7 +119,8 @@ public struct RootShellView: View {
                         controller.highlightedMemoryId = memId
                         secondMindSegment = .vault
                         selectedTab = .secondMind
-                    }
+                    },
+                    onOpenSettings: { showSettingsSheet = true }
                 )
                 .tabItem {
                     Label("Ask", systemImage: "sparkles")
@@ -107,24 +142,22 @@ public struct RootShellView: View {
                         } else {
                             controller.prefillAskQuestion = prompt
                         }
-                    }
+                    },
+                    onOpenSettings: { showSettingsSheet = true }
                 )
                 .tabItem {
                     Label("2nd Mind", systemImage: "brain.head.profile")
                 }
                 .tag(SunboTab.secondMind)
 
-                VaultAudioTab(controller: controller)
-                    .tabItem {
-                        Label("Audio", systemImage: "text.bubble")
-                    }
-                    .tag(SunboTab.audio)
-
-                VaultSettingsTab(controller: controller)
-                    .tabItem {
-                        Label("Settings", systemImage: "gearshape.fill")
-                    }
-                    .tag(SunboTab.settings)
+                VaultAudioTab(
+                    controller: controller,
+                    onOpenSettings: { showSettingsSheet = true }
+                )
+                .tabItem {
+                    Label("Audio", systemImage: "text.bubble")
+                }
+                .tag(SunboTab.audio)
             }
             .tint(SunboPalette.heroCoral)
         }
@@ -190,12 +223,13 @@ private struct CompactTopMicBarHost: View {
         return st == .recording || st == .paused || st == .starting
     }
 
+    private var androidActive: Bool {
+        controller.liveStatus?.isListening == true || controller.liveStatus?.isStandby == true || controller.isAndroidWaitingForArm
+    }
+
     private var shouldShowTopStatusBar: Bool {
         if selectedTab == .live { return false }
-        if iosRecordingActive { return true }
-        if controller.liveStatus?.isListening == true || controller.liveStatus?.isStandby == true || controller.isAndroidWaitingForArm {
-            return true
-        }
+        if iosRecordingActive || androidActive { return true }
         return pendingOutboxTotal > 0 || controller.iosRecorder.queuedUploadCount > 0
     }
 
@@ -206,64 +240,81 @@ private struct CompactTopMicBarHost: View {
             let iosActive = iosRecordingActive
             let iosPaused = controller.iosRecorder.recordingState == .paused
 
-            HStack(spacing: 10) {
-                Circle()
-                    .fill(
-                        iosActive
-                            ? (iosPaused ? SunboPalette.amber : SunboPalette.heroCoral)
-                            : (isListening ? SunboPalette.emerald : (isStandby || controller.isAndroidWaitingForArm ? SunboPalette.amber : SunboPalette.linkBlue))
-                    )
-                    .frame(width: 8, height: 8)
-
-                Text(
-                    iosActive
-                        ? "iPhone \(controller.iosRecorder.activeMode?.displayName ?? "Audio") \(iosPaused ? "Paused" : "Recording")"
-                        : (controller.isAndroidWaitingForArm
-                            ? "Android Awaiting Tap to Start"
-                            : (isListening
-                                ? "Android \((controller.liveStatus?.activeCaptureModeName ?? "AMBIENT") == "MEETING" ? "Meeting" : "Ambient") Listening"
-                                : (isStandby
-                                    ? "Android Mic Paused"
-                                    : (controller.iosRecorder.queuedUploadCount > 0
-                                        ? "\(controller.iosRecorder.queuedUploadCount) iPhone clip(s) queued"
-                                        : "\(pendingOutboxTotal) offline edit(s) queued"))))
-                )
-                .font(.caption.weight(.bold))
-                .foregroundStyle(SunboPalette.inkPrimary)
-                .lineLimit(1)
-
-                Spacer()
-
-                if iosActive {
-                    Button(iosPaused ? "Resume" : "Pause") {
-                        Task {
-                            if iosPaused {
-                                await controller.resumeIphoneRecording()
-                            } else {
-                                await controller.pauseIphoneRecording()
+            VStack(spacing: 4) {
+                if androidActive {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(isListening ? SunboPalette.emerald : SunboPalette.amber)
+                            .frame(width: 8, height: 8)
+                        Text(
+                            controller.isAndroidWaitingForArm
+                                ? "Android Awaiting Tap"
+                                : "Android \((controller.liveStatus?.activeCaptureModeName ?? "AMBIENT") == "MEETING" ? "Meeting" : "Ambient") \(isListening ? "Live" : "Paused")"
+                        )
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                        .lineLimit(1)
+                        Spacer()
+                        if controller.isReady && (isListening || isStandby) {
+                            Button(isListening ? "Pause" : "Resume") {
+                                controller.controlCapture(isListening ? .pauseStandby : .resumeStandby)
                             }
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(isListening ? SunboPalette.amber : SunboPalette.emerald)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 3)
+                            .background(isListening ? SunboPalette.amberSoft : SunboPalette.emeraldSoft)
+                            .clipShape(Capsule())
+                        } else {
+                            Button("Live") { selectedTab = .live }
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(SunboPalette.linkBlue)
                         }
                     }
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(iosPaused ? SunboPalette.emerald : SunboPalette.amber)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(iosPaused ? SunboPalette.emeraldSoft : SunboPalette.amberSoft)
-                    .clipShape(Capsule())
-                } else if controller.isReady && (isListening || isStandby) {
-                    Button(isListening ? "Pause" : "Resume") {
-                        controller.controlCapture(isListening ? .pauseStandby : .resumeStandby)
+                }
+
+                if iosActive {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(iosPaused ? SunboPalette.amber : SunboPalette.heroCoral)
+                            .frame(width: 8, height: 8)
+                        Text("iPhone \(controller.iosRecorder.activeMode?.displayName ?? "Audio") \(iosPaused ? "Paused" : "Recording")")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(SunboPalette.inkPrimary)
+                            .lineLimit(1)
+                        Spacer()
+                        Button(iosPaused ? "Resume" : "Pause") {
+                            Task {
+                                if iosPaused { await controller.resumeIphoneRecording() } else { await controller.pauseIphoneRecording() }
+                            }
+                        }
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(iosPaused ? SunboPalette.emerald : SunboPalette.amber)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 3)
+                        .background(iosPaused ? SunboPalette.emeraldSoft : SunboPalette.amberSoft)
+                        .clipShape(Capsule())
                     }
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(isListening ? SunboPalette.amber : SunboPalette.emerald)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(isListening ? SunboPalette.amberSoft : SunboPalette.emeraldSoft)
-                    .clipShape(Capsule())
-                } else {
-                    Button("Live") { selectedTab = .live }
+                }
+
+                if !androidActive && !iosActive {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(SunboPalette.linkBlue)
+                            .frame(width: 8, height: 8)
+                        Text(controller.iosRecorder.queuedUploadCount > 0
+                             ? "\(controller.iosRecorder.queuedUploadCount) iPhone clip(s) queued for BLE"
+                             : "\(pendingOutboxTotal) offline edit(s) queued")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(SunboPalette.inkPrimary)
+                            .lineLimit(1)
+                        Spacer()
+                        Button(controller.iosRecorder.queuedUploadCount > 0 ? "Journal" : "Live") {
+                            selectedTab = controller.iosRecorder.queuedUploadCount > 0 ? .journal : .live
+                        }
                         .font(.caption.weight(.bold))
                         .foregroundStyle(SunboPalette.linkBlue)
+                    }
                 }
             }
             .padding(.horizontal, 16)

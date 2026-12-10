@@ -42,11 +42,17 @@ class WhisperTurboBackend @Inject constructor(
     override val displayName: String = "Whisper Large v3 Turbo"
 
     private val mutex = Mutex()
+    @Volatile
+    private var activeVariantId: AsrBackendId = AsrBackendId.WHISPER_TURBO
     private var whisperModel: WhisperModel? = null
     private var sherpaRecognizer: OfflineRecognizer? = null
     private var loadedSourcePath: String? = null
     private var loadedModelName: String = "whisper-large-v3-turbo"
     private var loadedThreads: Int = 4
+
+    fun setActiveVariant(variant: AsrBackendId) {
+        activeVariantId = variant
+    }
 
     override fun isLoaded(): Boolean = whisperModel != null || sherpaRecognizer != null
     override fun loadedModelId(): String? = if (isLoaded()) loadedModelName else null
@@ -177,15 +183,16 @@ class WhisperTurboBackend @Inject constructor(
                         if (cleanText.isNotEmpty()) listOf(TimedTranscriptSegment(0L, pcm.durationMs, cleanText)) else emptyList()
                     }
                     val lang = LanguageDetector.normalizeAndRefine(request.languageMode.isoHint, cleanText)
+                    val variant = activeVariantId
                     return@runCatching AsrEngineResult(
                         text = cleanText,
                         segments = timedSegs,
                         detectedLanguage = lang,
                         scriptMetadata = WavAudioUtils.classifyScript(cleanText),
                         confidence = if (cleanText.isNotEmpty()) 0.89f else 0.0f,
-                        backendId = id,
+                        backendId = variant,
                         modelId = loadedModelName,
-                        providerLabel = "Whisper Turbo • $loadedModelName",
+                        providerLabel = "${variant.displayName} • $loadedModelName",
                         inferenceMs = inferenceMs,
                         audioDurationMs = pcm.durationMs,
                         rtf = inferenceMs.toFloat() / pcm.durationMs.coerceAtLeast(1L).toFloat()
@@ -206,15 +213,16 @@ class WhisperTurboBackend @Inject constructor(
                 val cleanText = res.text.trim()
                 onPartial?.invoke(cleanText)
                 val lang = LanguageDetector.normalizeAndRefine(res.lang.ifBlank { request.languageMode.isoHint }, cleanText)
+                val variant = activeVariantId
                 AsrEngineResult(
                     text = cleanText,
                     segments = WavAudioUtils.buildSegmentsFromSherpa(cleanText, res.tokens, res.timestamps, pcm.durationMs),
                     detectedLanguage = lang,
                     scriptMetadata = WavAudioUtils.classifyScript(cleanText),
                     confidence = if (cleanText.isNotEmpty()) 0.89f else 0.0f,
-                    backendId = id,
+                    backendId = variant,
                     modelId = loadedModelName,
-                    providerLabel = "Whisper Turbo • $loadedModelName",
+                    providerLabel = "${variant.displayName} • $loadedModelName",
                     inferenceMs = inferenceMs,
                     audioDurationMs = pcm.durationMs,
                     rtf = inferenceMs.toFloat() / pcm.durationMs.coerceAtLeast(1L).toFloat()

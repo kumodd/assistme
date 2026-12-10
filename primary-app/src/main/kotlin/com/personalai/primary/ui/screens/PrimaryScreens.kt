@@ -1517,7 +1517,11 @@ private fun AudioAndTranscriptsTab(
                             text = when (seg.asrStatus) {
                                 AsrProcessingStatus.PENDING -> "Waiting for offline transcription..."
                                 AsrProcessingStatus.PROCESSING -> "Transcribing audio offline..."
-                                AsrProcessingStatus.FAILED -> "ASR Failed (audio preserved): ${seg.asrError ?: "Unknown error"}"
+                                AsrProcessingStatus.FAILED -> if (seg.audioDeleted) {
+                                    "ASR Failed (audio pruned): ${seg.asrError ?: "Audio was deleted before transcription"}"
+                                } else {
+                                    "ASR Failed (audio preserved): ${seg.asrError ?: "Unknown error"}"
+                                }
                                 AsrProcessingStatus.COMPLETED -> "No transcript text"
                             },
                             color = if (seg.asrStatus == AsrProcessingStatus.FAILED) SecondMindColors.CoralAlert else SecondMindColors.SecondaryInk,
@@ -1583,7 +1587,11 @@ private fun AudioAndTranscriptsTab(
                         }
                     } else {
                         Text(
-                            "Audio chunk pruned to save phone storage — transcript & extracted memories remain intact.",
+                            text = if (tr != null) {
+                                "Audio chunk pruned to save phone storage — transcript & extracted memories remain intact."
+                            } else {
+                                "Raw audio chunk was deleted from storage."
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = SecondMindColors.MutedText
                         )

@@ -43,7 +43,10 @@ class AsrRuntimeEngine @Inject constructor(
 
     private fun backendFor(id: AsrBackendId): AsrBackend? = when (id) {
         AsrBackendId.MAYA_TRANSCRIBE -> mayaBackend
-        AsrBackendId.WHISPER_TURBO -> whisperBackend
+        AsrBackendId.WHISPER_TURBO,
+        AsrBackendId.WHISPER_SMALL,
+        AsrBackendId.WHISPER_BASE,
+        AsrBackendId.WHISPER_TINY -> whisperBackend
         AsrBackendId.INDIC_CONFORMER -> indicConformerBackend
         AsrBackendId.GEMMA4_NATIVE_AUDIO -> gemma4NativeAudioBackend
         AsrBackendId.ANDROID_ON_DEVICE_FALLBACK -> null
@@ -84,6 +87,10 @@ class AsrRuntimeEngine @Inject constructor(
             AsrAccelerator.CPU_4_THREADS
         }
 
+        if (backend === whisperBackend) {
+            whisperBackend.setActiveVariant(backendId)
+        }
+
         val res = backend.load(modelTarget, threads = 4, accelerator = accelerator)
         if (res.isSuccess) {
             currentBackendId = backendId
@@ -96,9 +103,10 @@ class AsrRuntimeEngine @Inject constructor(
     }
 
     private suspend fun unloadStandbyLocked(except: AsrBackendId?) {
+        val exceptBackend = except?.let { backendFor(it) }
         val standbys = listOf(mayaBackend, whisperBackend, indicConformerBackend)
         for (b in standbys) {
-            if (b.id != except && b.isLoaded()) {
+            if (b !== exceptBackend && b.isLoaded()) {
                 b.unload()
             }
         }
@@ -107,12 +115,30 @@ class AsrRuntimeEngine @Inject constructor(
         }
     }
 
+    suspend fun resolveAvailableBackend(preferred: AsrBackendId): AsrBackendId? {
+        if (preferred == AsrBackendId.ANDROID_ON_DEVICE_FALLBACK) return preferred
+        if (modelRegistry.resolveModelFile(preferred.wireId) != null) return preferred
+        val resolved = AsrBackendId.LOCAL_PRIORITY_ORDER.firstOrNull {
+            modelRegistry.resolveModelFile(it.wireId) != null
+        }
+        if (resolved != null && resolved != preferred) {
+            settingsRepo.setAsrBackendId(resolved)
+        }
+        return resolved
+    }
+
     override suspend fun transcribe(
         request: AsrEngineRequest,
         onPartial: ((String) -> Unit)?
     ): Result<AsrEngineResult> {
         val settings = settingsRepo.getSettings()
-        val chosenId = request.backendOverride ?: settings.asrBackendId
+        val chosenId = request.backendOverride
+            ?: resolveAvailableBackend(settings.asrBackendId)
+            ?: return Result.failure(
+                IllegalStateException(
+                    "No local ASR model installed. Open Models → ASR to download Whisper Small/Base/Tiny, or select Android On-Device fallback."
+                )
+            )
 
         if (chosenId == AsrBackendId.ANDROID_ON_DEVICE_FALLBACK) {
             return transcribeViaAndroidFallback(request, onPartial)
@@ -121,7 +147,7 @@ class AsrRuntimeEngine @Inject constructor(
         val backend = backendFor(chosenId)
             ?: return transcribeViaAndroidFallback(request, onPartial)
 
-        if (!backend.isLoaded()) {
+        if (!backend.isLoaded() || currentBackendId != chosenId) {
             val loadRes = preloadBackend(chosenId)
             if (loadRes.isFailure) {
                 return Result.failure(loadRes.exceptionOrNull()!!)

@@ -16,7 +16,22 @@ enum class AsrBackendId(
     WHISPER_TURBO(
         wireId = "whisper_turbo",
         displayName = "Whisper Large v3 Turbo",
-        subtitle = "Turnkey fallback (Q4/Q5/Q8 GGUF or ONNX) on CPU/QNN"
+        subtitle = "High-accuracy multilingual fallback (Q5_0 / Q4_K_M / Q8_0 GGUF or ONNX)"
+    ),
+    WHISPER_SMALL(
+        wireId = "whisper_small",
+        displayName = "Whisper Small (Q5_1)",
+        subtitle = "Compact ~181 MB multilingual Whisper — fast English/Hindi/Hinglish on CPU"
+    ),
+    WHISPER_BASE(
+        wireId = "whisper_base",
+        displayName = "Whisper Base (Q5_1)",
+        subtitle = "Lightweight ~57 MB multilingual Whisper balancing speed & battery"
+    ),
+    WHISPER_TINY(
+        wireId = "whisper_tiny",
+        displayName = "Whisper Tiny (Q5_1)",
+        subtitle = "Ultra-fast ~31 MB multilingual Whisper for instant low-RAM transcription"
     ),
     INDIC_CONFORMER(
         wireId = "indic_conformer",
@@ -35,6 +50,18 @@ enum class AsrBackendId(
     );
 
     companion object {
+        val LOCAL_PRIORITY_ORDER: List<AsrBackendId> by lazy {
+            listOf(
+                MAYA_TRANSCRIBE,
+                WHISPER_TURBO,
+                WHISPER_SMALL,
+                WHISPER_BASE,
+                WHISPER_TINY,
+                INDIC_CONFORMER,
+                GEMMA4_NATIVE_AUDIO
+            )
+        }
+
         fun fromWireId(raw: String?): AsrBackendId {
             val clean = raw?.trim()?.lowercase().orEmpty()
             return entries.firstOrNull {

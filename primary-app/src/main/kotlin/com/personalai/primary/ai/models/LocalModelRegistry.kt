@@ -109,8 +109,8 @@ object RecommendedPackResolver {
                     ),
                     RecommendedPackItem(
                         category = ModelCategory.ASR,
-                        modelId = "whisper_turbo",
-                        reason = "Lower-RAM English & Hindi speech recognition"
+                        modelId = "whisper_small",
+                        reason = "Fast ~181 MB multilingual Whisper — low RAM & quick CPU decode on 8 GB phones"
                     ),
                     RecommendedPackItem(
                         category = ModelCategory.EMBEDDINGS,
@@ -283,6 +283,57 @@ object LocalModelScanner {
             approxDownloadSizeMb = 547
         ),
         ModelSlotSpec(
+            id = "whisper_small",
+            category = ModelCategory.ASR,
+            displayName = "Whisper Small (Q5_1)",
+            description = "Compact ~181 MB multilingual Whisper — ~3x faster than Turbo on mobile CPU",
+            relativePath = "whisper-small",
+            alternateFileNames = listOf("ggml-small-q5_1.bin", "ggml-small.bin", "ggml-small-q8_0.bin"),
+            isDirectorySlot = true,
+            recommendedTier = "Compact (8GB)",
+            downloadFiles = listOf(
+                ModelDownloadFile(
+                    url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin",
+                    targetFileName = "ggml-small-q5_1.bin"
+                )
+            ),
+            approxDownloadSizeMb = 181
+        ),
+        ModelSlotSpec(
+            id = "whisper_base",
+            category = ModelCategory.ASR,
+            displayName = "Whisper Base (Q5_1)",
+            description = "Lightweight ~57 MB multilingual Whisper balancing speed & accuracy",
+            relativePath = "whisper-base",
+            alternateFileNames = listOf("ggml-base-q5_1.bin", "ggml-base.bin", "ggml-base-q8_0.bin"),
+            isDirectorySlot = true,
+            recommendedTier = "Lightweight",
+            downloadFiles = listOf(
+                ModelDownloadFile(
+                    url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin",
+                    targetFileName = "ggml-base-q5_1.bin"
+                )
+            ),
+            approxDownloadSizeMb = 57
+        ),
+        ModelSlotSpec(
+            id = "whisper_tiny",
+            category = ModelCategory.ASR,
+            displayName = "Whisper Tiny (Q5_1)",
+            description = "Ultra-fast ~31 MB multilingual Whisper for instant low-RAM transcription",
+            relativePath = "whisper-tiny",
+            alternateFileNames = listOf("ggml-tiny-q5_1.bin", "ggml-tiny.bin", "ggml-tiny-q8_0.bin"),
+            isDirectorySlot = true,
+            recommendedTier = "Ultra-Light",
+            downloadFiles = listOf(
+                ModelDownloadFile(
+                    url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin",
+                    targetFileName = "ggml-tiny-q5_1.bin"
+                )
+            ),
+            approxDownloadSizeMb = 31
+        ),
+        ModelSlotSpec(
             id = "indic_conformer",
             category = ModelCategory.ASR,
             displayName = "IndicConformer (AI4Bharat)",
@@ -409,7 +460,9 @@ object LocalModelScanner {
                 if (!target.exists()) continue
                 if (spec.isDirectorySlot) {
                     if (target.isDirectory) {
-                        val files = target.walkTopDown().filter { it.isFile && it.length() > 0 }.toList()
+                        val files = target.walkTopDown()
+                            .filter { it.isFile && it.length() > 0 && !it.name.endsWith(".part", ignoreCase = true) }
+                            .toList()
                         if (files.isNotEmpty()) {
                             val totalBytes = files.sumOf { it.length() }
                             return LocalModelStatus(

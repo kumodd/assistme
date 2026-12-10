@@ -139,7 +139,7 @@ class ModelDownloadManagerTest {
             }
         }
 
-        assertEquals(listOf("qwen3-1.7b", "whisper_turbo", "multilingual-e5-small"), compact.items.map { it.modelId })
+        assertEquals(listOf("qwen3-1.7b", "whisper_small", "multilingual-e5-small"), compact.items.map { it.modelId })
         assertEquals(listOf("gemma-4-e2b", "maya_transcribe", "embeddinggemma-2-740m"), balanced.items.map { it.modelId })
         assertEquals(listOf("gemma-4-e4b", "maya_transcribe", "embeddinggemma-2-740m"), flagship.items.map { it.modelId })
     }

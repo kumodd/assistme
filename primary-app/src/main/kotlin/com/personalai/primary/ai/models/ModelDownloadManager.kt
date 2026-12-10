@@ -4,6 +4,9 @@ import android.content.Context
 import android.os.StatFs
 import android.os.SystemClock
 import android.util.Log
+import com.personalai.primary.ai.contracts.AsrBackendId
+import com.personalai.primary.ai.contracts.EmbeddingBackendId
+import com.personalai.primary.data.prefs.PrimarySettingsRepository
 import com.personalai.primary.security.PrimaryCredentialsStore
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
@@ -187,7 +190,8 @@ private data class QueuedModelDownload(
 class ModelDownloadManager @Inject constructor(
     @ApplicationContext private val context: Context,
     private val localModelRegistry: LocalModelRegistry,
-    private val credentialsStore: PrimaryCredentialsStore
+    private val credentialsStore: PrimaryCredentialsStore,
+    private val settingsRepo: PrimarySettingsRepository
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val queueChannel = Channel<QueuedModelDownload>(Channel.UNLIMITED)
@@ -407,6 +411,9 @@ class ModelDownloadManager @Inject constructor(
 
             val refreshed = localModelRegistry.refresh()
             val finalStatus = refreshed.firstOrNull { it.spec.id == spec.id }
+            if (finalStatus?.isPresent == true) {
+                activateDownloadedModelIfDefaultMissing(spec)
+            }
             val installedBytes = finalStatus?.sizeBytes ?: aggregateDownloadedOffset
             updateProgress(spec.id) {
                 ModelDownloadProgress(
@@ -432,6 +439,33 @@ class ModelDownloadManager @Inject constructor(
                     speedBytesPerSec = 0L,
                     errorMessage = t.message ?: "Download failed"
                 )
+            }
+        }
+    }
+
+    private suspend fun activateDownloadedModelIfDefaultMissing(spec: ModelSlotSpec) {
+        val cur = settingsRepo.getSettings()
+        when (spec.category) {
+            ModelCategory.ASR -> {
+                if (cur.asrBackendId != AsrBackendId.ANDROID_ON_DEVICE_FALLBACK &&
+                    localModelRegistry.resolveModelFile(cur.asrBackendId.wireId) == null
+                ) {
+                    settingsRepo.setAsrBackendId(AsrBackendId.fromWireId(spec.id))
+                }
+            }
+            ModelCategory.EMBEDDINGS -> {
+                if (cur.embeddingBackendId != EmbeddingBackendId.LOCAL_HASH_FALLBACK &&
+                    localModelRegistry.resolveModelFile(cur.embeddingBackendId.wireId) == null
+                ) {
+                    settingsRepo.setEmbeddingBackendId(EmbeddingBackendId.fromWireId(spec.id))
+                }
+            }
+            ModelCategory.LLM -> {
+                if (cur.preferredLlmModelId != "auto" &&
+                    localModelRegistry.resolveModelFile(cur.preferredLlmModelId) == null
+                ) {
+                    settingsRepo.setPreferredLlmModelId(spec.id)
+                }
             }
         }
     }

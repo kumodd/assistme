@@ -1431,7 +1431,11 @@ private fun SovereignAudioTab(
                             text = when (seg.asrStatus) {
                                 AsrProcessingStatus.PENDING -> "Queued for local offline transcription..."
                                 AsrProcessingStatus.PROCESSING -> "Transcribing in-process..."
-                                AsrProcessingStatus.FAILED -> "ASR Failed (audio preserved): ${seg.asrError ?: "Unknown error"}"
+                                AsrProcessingStatus.FAILED -> if (seg.audioDeleted) {
+                                    "ASR Failed (audio pruned): ${seg.asrError ?: "Audio was deleted before transcription"}"
+                                } else {
+                                    "ASR Failed (audio preserved): ${seg.asrError ?: "Unknown error"}"
+                                }
                                 AsrProcessingStatus.COMPLETED -> "No transcript text"
                             },
                             color = if (seg.asrStatus == AsrProcessingStatus.FAILED) SecondMindColors.CoralAlert else SecondMindColors.SecondaryInk,
@@ -1486,7 +1490,11 @@ private fun SovereignAudioTab(
                         }
                     } else {
                         Text(
-                            "Audio chunk pruned to save storage — transcript & extracted memories remain intact.",
+                            text = if (tr != null) {
+                                "Audio chunk pruned to save storage — transcript & extracted memories remain intact."
+                            } else {
+                                "Raw audio chunk was deleted from storage."
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = SecondMindColors.MutedText
                         )

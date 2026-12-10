@@ -14,6 +14,9 @@ public struct VaultSettingsTab: View {
     private let engineOptions: [(id: String, label: String)] = [
         ("maya_transcribe", "Maya Transcribe"),
         ("whisper_turbo", "Whisper Turbo"),
+        ("whisper_small", "Whisper Small"),
+        ("whisper_base", "Whisper Base"),
+        ("whisper_tiny", "Whisper Tiny"),
         ("indic_conformer", "IndicConformer"),
         ("gemma4_native_audio", "Gemma 4 Audio")
     ]
@@ -688,7 +691,7 @@ public struct VaultModelManagerView: View {
                 capabilitySummary: "\(ramDisplay) GB RAM • Lightweight picks sized to stay smooth on ≤8 GB devices",
                 items: [
                     RemotePackItem(categoryLabel: "LLM", modelId: "qwen3-1.7b", reason: "Fast, low-RAM JSON & Hinglish LLM tailored for 8 GB phones"),
-                    RemotePackItem(categoryLabel: "ASR", modelId: "whisper_turbo", reason: "Lower-RAM English & Hindi speech recognition"),
+                    RemotePackItem(categoryLabel: "ASR", modelId: "whisper_small", reason: "Fast ~181 MB multilingual Whisper — low RAM & quick CPU decode on 8 GB phones"),
                     RemotePackItem(categoryLabel: "Emb", modelId: "multilingual-e5-small", reason: "Ultra-lightweight ONNX embeddings for local search")
                 ]
             )

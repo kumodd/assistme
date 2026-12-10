@@ -7,6 +7,7 @@ import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import com.personalai.primary.data.db.AsrProcessingStatus
 import com.personalai.primary.data.db.SyncedContentDao
 import com.personalai.primary.data.prefs.PrimarySettingsRepository
 import com.personalai.primary.security.PrimaryEncryptedAudioStorage
@@ -79,9 +80,9 @@ class AudioRetentionManager @Inject constructor(
     private val shredScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /**
-     * Enforces the hard 60-second raw-audio auto-shred ceiling when `SHRED_60_SECONDS` is active.
-     * Even if transcription pauses or fails, the encrypted `.enc` payload is zero-overwritten and
-     * unlinked at the 60-second mark.
+     * Enforces the 60-second raw-audio auto-shred ceiling when `SHRED_60_SECONDS` is active.
+     * Queued (`PENDING`) or actively transcribing (`PROCESSING`) chunks are spared so ASR never fails
+     * with "Audio chunk was already pruned"; they are shredded as soon as transcription completes.
      */
     fun schedule60sShredForSegment(segmentId: String) {
         shredScope.launch {
@@ -90,7 +91,12 @@ class AudioRetentionManager @Inject constructor(
                 val policy = settingsRepo.getSettings().audioRetentionPolicy
                 if (!policy.isHard60SecondShred) return@withLock
                 val seg = syncedContentDao.getSegment(segmentId) ?: return@withLock
-                if (seg.audioDeleted) return@withLock
+                if (!shouldAllowAutoShred(seg.asrStatus, seg.audioDeleted)) {
+                    if (!seg.audioDeleted) {
+                        Log.d(TAG, "Deferred 60s shred for seg #${seg.sequenceNumber} (${seg.asrStatus}); will shred after ASR completes")
+                    }
+                    return@withLock
+                }
                 if (exportManager.isExporting(segmentId)) return@withLock
                 if (playbackHelper.playingSegmentId.value == segmentId) {
                     playbackHelper.stop()
@@ -155,6 +161,7 @@ class AudioRetentionManager @Inject constructor(
                 var deleted = 0
                 var freed = 0L
                 for (seg in eligible) {
+                    if (!shouldAllowAutoShred(seg.asrStatus, seg.audioDeleted)) continue
                     if (exportManager.isExporting(seg.segmentId)) continue
                     if (playbackHelper.playingSegmentId.value == seg.segmentId) {
                         playbackHelper.stop()
@@ -199,6 +206,12 @@ class AudioRetentionManager @Inject constructor(
     companion object {
         private const val TAG = "AudioRetentionManager"
         private const val WORK_NAME = "second_mind_audio_retention_v2"
+
+        fun shouldAllowAutoShred(asrStatus: AsrProcessingStatus, audioDeleted: Boolean): Boolean {
+            return !audioDeleted &&
+                asrStatus != AsrProcessingStatus.PENDING &&
+                asrStatus != AsrProcessingStatus.PROCESSING
+        }
     }
 }
 

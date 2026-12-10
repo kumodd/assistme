@@ -295,6 +295,7 @@ class AiBenchmarkViewModel @Inject constructor(
                         maxTokens = status.spec.defaultContextTokens,
                         enableAudioEncoder = status.spec.supportsAudioEncoder
                     ).onSuccess { ms ->
+                        settingsRepo.setPreferredLlmModelId(status.spec.id)
                         _notice.value = "Loaded ${status.spec.displayName} in ${ms}ms"
                     }.onFailure { err ->
                         _notice.value = "Failed loading ${status.spec.displayName}: ${err.message}"
@@ -304,6 +305,7 @@ class AiBenchmarkViewModel @Inject constructor(
                     val backend = AsrBackendId.fromWireId(status.spec.id)
                     asrEngine.preloadBackend(backend)
                         .onSuccess { ms ->
+                            settingsRepo.setAsrBackendId(backend)
                             _notice.value = "Loaded ${status.spec.displayName} in ${ms}ms"
                         }
                         .onFailure { err ->
@@ -314,6 +316,7 @@ class AiBenchmarkViewModel @Inject constructor(
                     val backend = EmbeddingBackendId.fromWireId(status.spec.id)
                     embeddingEngine.load(backend, file)
                         .onSuccess { ms ->
+                            settingsRepo.setEmbeddingBackendId(backend)
                             _notice.value = "Loaded ${status.spec.displayName} in ${ms}ms"
                         }
                         .onFailure { err ->

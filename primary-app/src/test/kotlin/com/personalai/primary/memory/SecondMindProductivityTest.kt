@@ -1,5 +1,6 @@
 package com.personalai.primary.memory
 
+import com.personalai.primary.audio.AudioRetentionManager
 import com.personalai.primary.audio.AudioRetentionPolicy
 import com.personalai.primary.data.db.AsrProcessingStatus
 import com.personalai.primary.data.db.CertaintyLevel
@@ -44,6 +45,15 @@ class SecondMindProductivityTest {
         assertEquals(nowMs - TimeUnit.DAYS.toMillis(7), AudioRetentionPolicy.DAYS_7.cutoffTimestampMs(nowMs))
         assertFalse(AudioRetentionPolicy.DAYS_3.isImmediateAfterTranscription)
         assertNull(AudioRetentionPolicy.KEEP_FOREVER.cutoffTimestampMs(nowMs))
+    }
+
+    @Test
+    fun `shouldAllowAutoShred protects pending and processing audio chunks until ASR finishes`() {
+        assertFalse(AudioRetentionManager.shouldAllowAutoShred(AsrProcessingStatus.PENDING, audioDeleted = false))
+        assertFalse(AudioRetentionManager.shouldAllowAutoShred(AsrProcessingStatus.PROCESSING, audioDeleted = false))
+        assertFalse(AudioRetentionManager.shouldAllowAutoShred(AsrProcessingStatus.COMPLETED, audioDeleted = true))
+        assertTrue(AudioRetentionManager.shouldAllowAutoShred(AsrProcessingStatus.COMPLETED, audioDeleted = false))
+        assertTrue(AudioRetentionManager.shouldAllowAutoShred(AsrProcessingStatus.FAILED, audioDeleted = false))
     }
 
     @Test

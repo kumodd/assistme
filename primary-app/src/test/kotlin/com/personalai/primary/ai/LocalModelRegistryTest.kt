@@ -82,4 +82,18 @@ class LocalModelRegistryTest {
         ).first { it.spec.id == "embeddinggemma-2-740m" }
         assertEquals(false, mismatched.sha256Verified)
     }
+
+    @Test
+    fun `scan ignores partial part files inside directory model slots`() {
+        val primaryRoot = tempFolder.newFolder("part_models")
+        val mayaDir = File(File(primaryRoot, "asr"), "maya-transcribe-qwen3-asr-0.6b").apply { mkdirs() }
+        File(mayaDir, "archive.tar.bz2.part").writeBytes(ByteArray(1024) { 1 })
+
+        val statuses = LocalModelScanner.scan(
+            primaryModelsRoot = primaryRoot,
+            sideloadModelsRoot = null
+        )
+        val mayaStatus = statuses.first { it.spec.id == "maya_transcribe" }
+        assertFalse(mayaStatus.isPresent)
+    }
 }

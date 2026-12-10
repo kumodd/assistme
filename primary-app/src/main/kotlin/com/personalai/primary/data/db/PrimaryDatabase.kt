@@ -516,7 +516,7 @@ interface SyncedContentDao {
     @Query("UPDATE synced_segments SET asrStatus = :status, asrError = :error WHERE segmentId = :segmentId")
     suspend fun updateAsrStatus(segmentId: String, status: AsrProcessingStatus, error: String?)
 
-    @Query("UPDATE synced_segments SET asrStatus = 'PENDING', asrError = NULL WHERE asrStatus = 'FAILED'")
+    @Query("UPDATE synced_segments SET asrStatus = 'PENDING', asrError = NULL WHERE asrStatus = 'FAILED' AND audioDeleted = 0")
     suspend fun resetFailedAsrToPending()
 
     @Query("UPDATE synced_segments SET asrStatus = 'PENDING', asrError = NULL WHERE asrStatus = 'PROCESSING'")
@@ -536,6 +536,7 @@ interface SyncedContentDao {
         """
         SELECT * FROM synced_segments
         WHERE audioDeleted = 0
+          AND asrStatus NOT IN ('PENDING', 'PROCESSING')
           AND MAX(syncedAtMs, startTimestampMs) <= :cutoffMs
         ORDER BY syncedAtMs ASC
         """

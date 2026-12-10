@@ -221,14 +221,30 @@ class DeviceTierManager @Inject constructor(
 
     suspend fun ensureAsrResident(): Result<Unit> = residencyMutex.withLock {
         val settings = settingsRepo.getSettings()
-        if (settings.asrBackendId == AsrBackendId.GEMMA4_NATIVE_AUDIO) {
+        val targetBackend = if (settings.asrBackendId == AsrBackendId.ANDROID_ON_DEVICE_FALLBACK ||
+            modelRegistry.resolveModelFile(settings.asrBackendId.wireId) != null
+        ) {
+            settings.asrBackendId
+        } else {
+            val resolved = AsrBackendId.LOCAL_PRIORITY_ORDER
+                .firstOrNull { modelRegistry.resolveModelFile(it.wireId) != null }
+                ?: return@withLock Result.failure(
+                    IllegalStateException(
+                        "No local ASR model installed. Open Models → ASR to download Whisper Small/Base/Tiny, or select Android On-Device fallback."
+                    )
+                )
+            settingsRepo.setAsrBackendId(resolved)
+            resolved
+        }
+
+        if (targetBackend == AsrBackendId.GEMMA4_NATIVE_AUDIO) {
             return@withLock ensureLlmLoadedLocked(
                 settings = settings,
                 isNightDeepBrief = false,
                 requireAudioEncoder = true
             ).map { Unit }
         }
-        val res = asrEngine.preloadBackend(settings.asrBackendId)
+        val res = asrEngine.preloadBackend(targetBackend)
         refreshTelemetry()
         res.map { Unit }
     }
@@ -246,13 +262,23 @@ class DeviceTierManager @Inject constructor(
 
     suspend fun ensureEmbeddingReady(): Result<Unit> = residencyMutex.withLock {
         val settings = settingsRepo.getSettings()
-        val targetBackend = settings.embeddingBackendId
-        if (targetBackend == EmbeddingBackendId.LOCAL_HASH_FALLBACK) {
+        val preferred = settings.embeddingBackendId
+        if (preferred == EmbeddingBackendId.LOCAL_HASH_FALLBACK) {
             return@withLock Result.success(Unit)
         }
-        val modelTarget = modelRegistry.resolveModelFile(targetBackend.wireId)
-            ?: return@withLock Result.success(Unit) // Clean hash fallback if embedding model not pushed
-        val res = embeddingEngine.load(targetBackend, modelTarget)
+        val resolvedPair = if (modelRegistry.resolveModelFile(preferred.wireId) != null) {
+            preferred to modelRegistry.resolveModelFile(preferred.wireId)!!
+        } else {
+            val fallback = listOf(
+                EmbeddingBackendId.EMBEDDING_GEMMA_2,
+                EmbeddingBackendId.MULTILINGUAL_E5_SMALL
+            ).firstNotNullOfOrNull { candidate ->
+                modelRegistry.resolveModelFile(candidate.wireId)?.let { candidate to it }
+            } ?: return@withLock Result.success(Unit) // Clean hash fallback if no embedding model installed
+            settingsRepo.setEmbeddingBackendId(fallback.first)
+            fallback
+        }
+        val res = embeddingEngine.load(resolvedPair.first, resolvedPair.second)
         refreshTelemetry()
         res.map { Unit }
     }

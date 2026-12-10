@@ -129,13 +129,25 @@ class EmbeddingRuntimeEngine @Inject constructor(
     private suspend fun ensureConfiguredBackendReadyIfAvailable() {
         val preferred = settingsRepo.getSettings().embeddingBackendId
         if (preferred == EmbeddingBackendId.LOCAL_HASH_FALLBACK) return
-        val alreadyLoaded = when (preferred) {
+
+        val targetBackend = if (modelRegistry.resolveModelFile(preferred.wireId) != null) {
+            preferred
+        } else {
+            val fallback = listOf(
+                EmbeddingBackendId.EMBEDDING_GEMMA_2,
+                EmbeddingBackendId.MULTILINGUAL_E5_SMALL
+            ).firstOrNull { modelRegistry.resolveModelFile(it.wireId) != null } ?: return
+            settingsRepo.setEmbeddingBackendId(fallback)
+            fallback
+        }
+
+        val alreadyLoaded = when (targetBackend) {
             EmbeddingBackendId.EMBEDDING_GEMMA_2 -> liteRtEmbedder.isLoaded()
             EmbeddingBackendId.MULTILINGUAL_E5_SMALL -> onnxE5Embedder.isLoaded()
             EmbeddingBackendId.LOCAL_HASH_FALLBACK -> true
         }
-        if (!alreadyLoaded && modelRegistry.resolveModelFile(preferred.wireId) != null) {
-            load(preferred)
+        if (!alreadyLoaded) {
+            load(targetBackend)
         }
     }
 }

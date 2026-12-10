@@ -9,6 +9,7 @@ import javax.inject.Singleton
 
 enum class SovereignCaptureState {
     IDLE,
+    WAITING_FOR_USER_ACTION,
     STARTING,
     LISTENING,
     SPEECH_DETECTED,
@@ -35,6 +36,7 @@ enum class SovereignCaptureState {
 data class SovereignCaptureSnapshot(
     val state: SovereignCaptureState = SovereignCaptureState.IDLE,
     val sessionId: String? = null,
+    val startedAtMs: Long = 0L,
     val captureMode: CaptureMode = CaptureMode.AMBIENT,
     val captureTitle: String = "",
     val meetingCategory: String = "",
@@ -44,6 +46,7 @@ data class SovereignCaptureSnapshot(
     val inputDeviceName: String = "Built-in Mic",
     val vadBackendLabel: String = "Silero ONNX",
     val vadFallbackReason: String? = null,
+    val waitingReason: String? = null,
     val interruptionReason: String? = null,
     val lastError: String? = null
 )
@@ -72,7 +75,17 @@ sealed interface SovereignCaptureEvent {
         val captureTitle: String = "",
         val meetingCategory: String = "",
         val participantsCsv: String = "",
-        val consentConfirmed: Boolean = true
+        val consentConfirmed: Boolean = true,
+        val startedAtMs: Long = System.currentTimeMillis()
+    ) : SovereignCaptureEvent
+    data class WaitingForUserAction(
+        val sessionId: String,
+        val captureMode: CaptureMode = CaptureMode.AMBIENT,
+        val captureTitle: String = "",
+        val meetingCategory: String = "",
+        val participantsCsv: String = "",
+        val consentConfirmed: Boolean = true,
+        val reason: String
     ) : SovereignCaptureEvent
     data object ListeningActive : SovereignCaptureEvent
     data object SpeechStarted : SovereignCaptureEvent
@@ -103,17 +116,34 @@ class SovereignStateMachine @Inject constructor() {
             is SovereignCaptureEvent.SessionStarting -> cur.copy(
                 state = SovereignCaptureState.STARTING,
                 sessionId = event.sessionId,
+                startedAtMs = event.startedAtMs,
                 captureMode = event.captureMode,
                 captureTitle = event.captureTitle,
                 meetingCategory = event.meetingCategory,
                 participantsCsv = event.participantsCsv,
                 consentConfirmed = event.consentConfirmed,
                 sessionClipsCount = 0,
+                waitingReason = null,
+                interruptionReason = null,
+                lastError = null
+            )
+            is SovereignCaptureEvent.WaitingForUserAction -> cur.copy(
+                state = SovereignCaptureState.WAITING_FOR_USER_ACTION,
+                sessionId = event.sessionId,
+                startedAtMs = 0L,
+                captureMode = event.captureMode,
+                captureTitle = event.captureTitle,
+                meetingCategory = event.meetingCategory,
+                participantsCsv = event.participantsCsv,
+                consentConfirmed = event.consentConfirmed,
+                waitingReason = event.reason,
                 interruptionReason = null,
                 lastError = null
             )
             SovereignCaptureEvent.ListeningActive -> cur.copy(
                 state = SovereignCaptureState.LISTENING,
+                startedAtMs = if (cur.startedAtMs > 0L) cur.startedAtMs else System.currentTimeMillis(),
+                waitingReason = null,
                 interruptionReason = null,
                 lastError = null
             )
@@ -159,7 +189,9 @@ class SovereignStateMachine @Inject constructor() {
             is SovereignCaptureEvent.ErrorOccurred -> cur.copy(
                 state = SovereignCaptureState.ERROR,
                 lastError = event.message,
-                sessionId = null
+                sessionId = null,
+                startedAtMs = 0L,
+                waitingReason = null
             )
             SovereignCaptureEvent.Stopped -> {
                 val nextState = if (cur.state == SovereignCaptureState.PRIVACY_DISABLED) {
@@ -167,7 +199,16 @@ class SovereignStateMachine @Inject constructor() {
                 } else {
                     SovereignCaptureState.IDLE
                 }
-                cur.copy(state = nextState, sessionId = null, interruptionReason = null)
+                cur.copy(
+                    state = nextState,
+                    sessionId = null,
+                    startedAtMs = 0L,
+                    captureTitle = "",
+                    meetingCategory = "",
+                    participantsCsv = "",
+                    waitingReason = null,
+                    interruptionReason = null
+                )
             }
         }
         _captureSnapshot.value = next

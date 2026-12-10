@@ -24,15 +24,19 @@ object SovereignL2capFraming {
     const val REQ_AUDIO_CLIP: Byte = 2
     const val REQ_VAULT_DELTA_AUTH: Byte = 11
     const val REQ_AUDIO_CLIP_AUTH: Byte = 12
+    const val REQ_PUSH_AUDIO_AUTH: Byte = 13
 
     const val STATUS_OK: Byte = 0
     const val STATUS_NOT_FOUND: Byte = 1
     const val STATUS_ERROR: Byte = 2
     const val STATUS_UNAUTHORIZED: Byte = 3
+    const val STATUS_ALREADY_COMMITTED: Byte = 4
+    const val STATUS_CHECKSUM_MISMATCH: Byte = 5
 
     private const val CHUNK_SIZE = 16_384
     private const val IV_SIZE = 12
     private const val MAC_SIZE = 32
+    private const val SHA256_HEX_SIZE = 64
     private const val GCM_TAG_BITS = 128
     private const val ALGORITHM = "AES/GCM/NoPadding"
     private const val MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024 // 16 MiB zip-bomb safety ceiling
@@ -49,6 +53,14 @@ object SovereignL2capFraming {
             val segmentId: String,
             val resumeOffsetBytes: Long,
             val authenticated: Boolean = false
+        ) : Request
+        data class PushAudioSegment(
+            val sessionId: String,
+            val segmentId: String,
+            val resumeOffsetBytes: Long,
+            val totalBytes: Long,
+            val sha256Hex: String,
+            val authenticated: Boolean = true
         ) : Request
     }
 
@@ -88,6 +100,80 @@ object SovereignL2capFraming {
         dos.write(sessionContext)
         dos.flush()
         return ProtocolCrypto.hmacSha256(sessionHmacKey, out.toByteArray())
+    }
+
+    fun computePushAudioRequestMac(
+        sessionId: String,
+        segmentId: String,
+        resumeOffsetBytes: Long,
+        totalBytes: Long,
+        sha256Hex: String,
+        sessionHmacKey: ByteArray,
+        sessionContext: ByteArray
+    ): ByteArray {
+        val prefix = "L2CAP-PUSH-AUDIO-V2|".toByteArray(Charsets.UTF_8)
+        val sessBytes = sessionId.toByteArray(Charsets.UTF_8)
+        val segBytes = segmentId.toByteArray(Charsets.UTF_8)
+        val cleanSha = sha256Hex.trim().lowercase()
+        require(cleanSha.length == SHA256_HEX_SIZE) { "Invalid sha256Hex length: ${cleanSha.length}" }
+        val shaBytes = cleanSha.toByteArray(Charsets.US_ASCII)
+        val out = ByteArrayOutputStream(prefix.size + 4 + sessBytes.size + segBytes.size + 16 + SHA256_HEX_SIZE + sessionContext.size)
+        val dos = DataOutputStream(out)
+        dos.write(prefix)
+        dos.writeShort(sessBytes.size)
+        dos.write(sessBytes)
+        dos.writeShort(segBytes.size)
+        dos.write(segBytes)
+        dos.writeLong(resumeOffsetBytes.coerceAtLeast(0L))
+        dos.writeLong(totalBytes.coerceAtLeast(0L))
+        dos.write(shaBytes)
+        dos.write(sessionContext)
+        dos.flush()
+        return ProtocolCrypto.hmacSha256(sessionHmacKey, out.toByteArray())
+    }
+
+    fun writeAuthenticatedPushAudioRequest(
+        out: OutputStream,
+        sessionId: String,
+        segmentId: String,
+        resumeOffsetBytes: Long,
+        totalBytes: Long,
+        sha256Hex: String,
+        sessionHmacKey: ByteArray,
+        sessionContext: ByteArray
+    ) {
+        val sessBytes = sessionId.toByteArray(Charsets.UTF_8)
+        val segBytes = segmentId.toByteArray(Charsets.UTF_8)
+        require(sessBytes.size in 1..256) { "Invalid sessionId length: ${sessBytes.size}" }
+        require(segBytes.size in 1..256) { "Invalid segmentId length: ${segBytes.size}" }
+        val cleanSha = sha256Hex.trim().lowercase()
+        require(cleanSha.length == SHA256_HEX_SIZE) { "Invalid sha256Hex length" }
+        val safeResume = resumeOffsetBytes.coerceAtLeast(0L)
+        val safeTotal = totalBytes.coerceIn(0L, MAX_DECOMPRESSED_BYTES.toLong())
+        val mac = computePushAudioRequestMac(sessionId, segmentId, safeResume, safeTotal, cleanSha, sessionHmacKey, sessionContext)
+        val dos = DataOutputStream(out)
+        dos.writeByte(REQ_PUSH_AUDIO_AUTH.toInt())
+        dos.writeShort(sessBytes.size)
+        dos.write(sessBytes)
+        dos.writeShort(segBytes.size)
+        dos.write(segBytes)
+        dos.writeLong(safeResume)
+        dos.writeLong(safeTotal)
+        dos.write(cleanSha.toByteArray(Charsets.US_ASCII))
+        dos.write(mac)
+        dos.flush()
+    }
+
+    fun writeStatusLong(out: OutputStream, status: Byte, value: Long) {
+        val dos = DataOutputStream(out)
+        dos.writeByte(status.toInt())
+        dos.writeLong(value)
+        dos.flush()
+    }
+
+    fun readStatusLong(input: InputStream): Pair<Byte, Long> {
+        val dis = DataInputStream(input)
+        return dis.readByte() to dis.readLong()
     }
 
     fun writeVaultDeltaRequest(out: OutputStream, sinceRevision: Long, sinceTimestampMs: Long) {
@@ -208,6 +294,49 @@ object SovereignL2capFraming {
                 }
                 Request.AudioClip(segId, offset, authenticated = true)
             }
+            REQ_PUSH_AUDIO_AUTH -> {
+                val sessLen = dis.readUnsignedShort()
+                require(sessLen in 1..256) { "Invalid sessionId length: $sessLen" }
+                val sessBytes = ByteArray(sessLen)
+                dis.readFully(sessBytes)
+                val segLen = dis.readUnsignedShort()
+                require(segLen in 1..256) { "Invalid segmentId length: $segLen" }
+                val segBytes = ByteArray(segLen)
+                dis.readFully(segBytes)
+                val resumeOffset = dis.readLong().coerceAtLeast(0L)
+                val totalBytes = dis.readLong()
+                if (totalBytes < 0 || totalBytes > MAX_DECOMPRESSED_BYTES) {
+                    throw GeneralSecurityException("Invalid push audio totalBytes=$totalBytes")
+                }
+                val shaBytes = ByteArray(SHA256_HEX_SIZE)
+                dis.readFully(shaBytes)
+                val providedMac = ByteArray(MAC_SIZE)
+                dis.readFully(providedMac)
+                val key = sessionHmacKey ?: throw GeneralSecurityException("Missing L2CAP session HMAC key")
+                val sessId = String(sessBytes, Charsets.UTF_8)
+                val segId = String(segBytes, Charsets.UTF_8)
+                val shaHex = String(shaBytes, Charsets.US_ASCII).lowercase()
+                val expectedMac = computePushAudioRequestMac(
+                    sessionId = sessId,
+                    segmentId = segId,
+                    resumeOffsetBytes = resumeOffset,
+                    totalBytes = totalBytes,
+                    sha256Hex = shaHex,
+                    sessionHmacKey = key,
+                    sessionContext = sessionContext
+                )
+                if (!ProtocolCrypto.constantTimeEquals(expectedMac, providedMac)) {
+                    throw GeneralSecurityException("L2CAP push audio request HMAC verification failed")
+                }
+                Request.PushAudioSegment(
+                    sessionId = sessId,
+                    segmentId = segId,
+                    resumeOffsetBytes = resumeOffset,
+                    totalBytes = totalBytes,
+                    sha256Hex = shaHex,
+                    authenticated = true
+                )
+            }
             else -> throw IllegalArgumentException("Unknown Sovereign L2CAP request opcode: $opcode")
         }
     }
@@ -266,6 +395,7 @@ object SovereignL2capFraming {
         aadContext: String,
         resumeOffsetBytes: Long = 0L,
         sessionEncryptionKey: ByteArray,
+        onChunk: ((ByteArray) -> Unit)? = null,
         onProgress: ((receivedBytes: Long, totalBytes: Long) -> Unit)? = null
     ): ByteArray {
         val dis = DataInputStream(input)
@@ -278,7 +408,7 @@ object SovereignL2capFraming {
             throw GeneralSecurityException("Invalid Sovereign L2CAP payload length=$totalLen")
         }
         val keySpec = SecretKeySpec(sessionEncryptionKey, "AES")
-        val out = ByteArrayOutputStream(totalLen.toInt().coerceAtMost(262_144))
+        val out = ByteArrayOutputStream(if (onChunk == null) totalLen.toInt().coerceAtMost(262_144) else 0)
         var currentOffset = resumeOffsetBytes
         while (true) {
             val plainLen = dis.readInt()
@@ -300,7 +430,11 @@ object SovereignL2capFraming {
                 updateAAD("$aadContext|$currentOffset".toByteArray(Charsets.UTF_8))
             }
             val plain = cipher.doFinal(encrypted)
-            out.write(plain)
+            if (onChunk != null) {
+                onChunk(plain)
+            } else {
+                out.write(plain)
+            }
             currentOffset += plain.size
             onProgress?.invoke(currentOffset, totalLen)
         }

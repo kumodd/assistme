@@ -185,28 +185,48 @@ private struct CompactTopMicBarHost: View {
         max(controller.snapshot.pendingOutboxCount, controller.keyBundle.statelessOutboxQueue?.count ?? 0)
     }
 
+    private var iosRecordingActive: Bool {
+        let st = controller.iosRecorder.recordingState
+        return st == .recording || st == .paused || st == .starting
+    }
+
     private var shouldShowTopStatusBar: Bool {
         if selectedTab == .live { return false }
-        if controller.liveStatus?.isListening == true || controller.liveStatus?.isStandby == true {
+        if iosRecordingActive { return true }
+        if controller.liveStatus?.isListening == true || controller.liveStatus?.isStandby == true || controller.isAndroidWaitingForArm {
             return true
         }
-        return pendingOutboxTotal > 0
+        return pendingOutboxTotal > 0 || controller.iosRecorder.queuedUploadCount > 0
     }
 
     var body: some View {
         if shouldShowTopStatusBar {
             let isListening = controller.liveStatus?.isListening == true
             let isStandby = controller.liveStatus?.isStandby == true
+            let iosActive = iosRecordingActive
+            let iosPaused = controller.iosRecorder.recordingState == .paused
 
             HStack(spacing: 10) {
                 Circle()
-                    .fill(isListening ? SunboPalette.emerald : (isStandby ? SunboPalette.amber : SunboPalette.linkBlue))
+                    .fill(
+                        iosActive
+                            ? (iosPaused ? SunboPalette.amber : SunboPalette.heroCoral)
+                            : (isListening ? SunboPalette.emerald : (isStandby || controller.isAndroidWaitingForArm ? SunboPalette.amber : SunboPalette.linkBlue))
+                    )
                     .frame(width: 8, height: 8)
 
                 Text(
-                    isListening
-                        ? "Sovereign Vault Listening"
-                        : (isStandby ? "Vault Mic in Standby" : "\(pendingOutboxTotal) offline edit(s) queued")
+                    iosActive
+                        ? "iPhone \(controller.iosRecorder.activeMode?.displayName ?? "Audio") \(iosPaused ? "Paused" : "Recording")"
+                        : (controller.isAndroidWaitingForArm
+                            ? "Android Awaiting Tap to Start"
+                            : (isListening
+                                ? "Android \((controller.liveStatus?.activeCaptureModeName ?? "AMBIENT") == "MEETING" ? "Meeting" : "Ambient") Listening"
+                                : (isStandby
+                                    ? "Android Mic Paused"
+                                    : (controller.iosRecorder.queuedUploadCount > 0
+                                        ? "\(controller.iosRecorder.queuedUploadCount) iPhone clip(s) queued"
+                                        : "\(pendingOutboxTotal) offline edit(s) queued"))))
                 )
                 .font(.caption.weight(.bold))
                 .foregroundStyle(SunboPalette.inkPrimary)
@@ -214,7 +234,23 @@ private struct CompactTopMicBarHost: View {
 
                 Spacer()
 
-                if controller.isReady && (isListening || isStandby) {
+                if iosActive {
+                    Button(iosPaused ? "Resume" : "Pause") {
+                        Task {
+                            if iosPaused {
+                                await controller.resumeIphoneRecording()
+                            } else {
+                                await controller.pauseIphoneRecording()
+                            }
+                        }
+                    }
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(iosPaused ? SunboPalette.emerald : SunboPalette.amber)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(iosPaused ? SunboPalette.emeraldSoft : SunboPalette.amberSoft)
+                    .clipShape(Capsule())
+                } else if controller.isReady && (isListening || isStandby) {
                     Button(isListening ? "Pause" : "Resume") {
                         controller.controlCapture(isListening ? .pauseStandby : .resumeStandby)
                     }

@@ -17,12 +17,25 @@ public struct VaultAudioTab: View {
         ("AUDIO_ONLY", "Has Audio")
     ]
 
+    private let modeFilterOptions: [(code: String, label: String)] = [
+        ("ALL", "All Modes"),
+        ("AMBIENT", "Ambient • Android"),
+        ("MEETING", "Meeting • Android"),
+        ("VOICE_JOURNAL", "Journal • iPhone"),
+        ("QUICK_CAPTURE", "Quick • iPhone"),
+        ("IPHONE", "All iPhone")
+    ]
+
     public var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 headerArea
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
+                        if !controller.iosRecorder.localSessions.isEmpty || controller.iosRecorder.queuedUploadCount > 0 {
+                            iphoneQueueSection
+                        }
+
                         if controller.snapshot.pendingAsrCount > 0 || controller.snapshot.failedAsrCount > 0 {
                             batchAsrActionsRow
                         }
@@ -48,9 +61,12 @@ public struct VaultAudioTab: View {
                             }
                         } else {
                             let highlightedId = controller.highlightedTranscriptId
+                            let sessLookup = controller.sessionLookupById
                             ForEach(segments) { item in
+                                let conv = sessLookup[item.segment.sessionId]
                                 VaultAudioSegmentCardView(
                                     item: item,
+                                    sessionMeta: conv,
                                     isHighlighted: item.transcript?.transcriptId != nil && item.transcript?.transcriptId == highlightedId,
                                     controller: controller,
                                     onRequestDeleteAudio: { seg in segmentPendingDelete = seg }
@@ -136,10 +152,78 @@ public struct VaultAudioTab: View {
                     }
                 }
             }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(modeFilterOptions, id: \.code) { opt in
+                        let selected = controller.audioModeFilter == opt.code
+                        SoftPillButton(
+                            opt.label,
+                            fg: selected ? .white : SunboPalette.inkSecondary,
+                            bg: selected ? SunboPalette.linkBlue : SunboPalette.surface,
+                            border: selected ? nil : SunboPalette.border
+                        ) {
+                            controller.audioModeFilter = opt.code
+                        }
+                    }
+                }
+            }
         }
         .padding(.horizontal, 16)
         .padding(.top, 10)
         .padding(.bottom, 6)
+    }
+
+    private var iphoneQueueSection: some View {
+        let localSegs = controller.iosRecorder.localSegments
+        let pendingSegs = localSegs.filter { !$0.committedOnAndroid }
+        return MindSurfaceCard(background: SunboPalette.surfaceMuted, borderColor: SunboPalette.border) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("iPhone Local Capture Queue")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                    Text(
+                        pendingSegs.isEmpty
+                            ? "All iPhone Voice Journal & Quick Capture audio verified on Android."
+                            : "\(pendingSegs.count) clip(s) safely saved locally — retained until Android SHA-256 ACK."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(SunboPalette.inkMuted)
+                }
+                Spacer()
+                if !pendingSegs.isEmpty {
+                    SoftPillButton(
+                        controller.iosTransferManager.isTransferring ? "Sending…" : "Send BLE",
+                        systemImage: "arrow.up.circle.fill",
+                        fg: .white,
+                        bg: SunboPalette.linkBlue,
+                        border: nil,
+                        disabled: !controller.isReady || controller.iosTransferManager.isTransferring
+                    ) {
+                        controller.triggerIphoneAudioUploadNow()
+                    }
+                }
+            }
+
+            ForEach(pendingSegs.prefix(4)) { seg in
+                let prog = controller.iosTransferManager.activeProgressBySegment[seg.segmentId]
+                    ?? (seg.wavSizeBytes > 0 ? Float(seg.uploadedBytes) / Float(seg.wavSizeBytes) : 0)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("#\(seg.sequenceNumber) • \(SunboFormatters.formatDurationMs(seg.durationMs)) • \(SunboFormatters.formatStorageBytes(seg.wavSizeBytes))")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(SunboPalette.inkPrimary)
+                        Spacer()
+                        Text(seg.transferState.rawValue.replacingOccurrences(of: "_", with: " "))
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(SunboPalette.linkBlue)
+                    }
+                    ProgressView(value: Double(min(1, max(0, prog))))
+                        .tint(SunboPalette.linkBlue)
+                }
+            }
+        }
     }
 
     private var batchAsrActionsRow: some View {
@@ -176,6 +260,7 @@ public struct VaultAudioTab: View {
 
 private struct VaultAudioSegmentCardView: View {
     let item: MirroredSegmentWithTranscript
+    let sessionMeta: RemoteConversationSessionDto?
     let isHighlighted: Bool
     let controller: RemoteSovereignController
     let onRequestDeleteAudio: (RemoteSegmentDto) -> Void
@@ -183,6 +268,18 @@ private struct VaultAudioSegmentCardView: View {
     var body: some View {
         let seg = item.segment
         let tr = item.transcript
+        let modeName = (sessionMeta?.captureModeName ?? seg.captureModeName).uppercased()
+        let deviceName = (sessionMeta?.captureDeviceName ?? (seg.sourceDeviceId.lowercased().hasPrefix("iphone") || seg.sessionId.hasPrefix("ip_") ? "IPHONE" : "ANDROID")).uppercased()
+        let modeBadge: String = {
+            let prettyMode = switch modeName {
+            case "MEETING": "Meeting"
+            case "VOICE_JOURNAL": "Voice Journal"
+            case "QUICK_CAPTURE": "Quick Capture"
+            default: "Ambient"
+            }
+            let dev = deviceName == "IPHONE" ? "iPhone" : "Android"
+            return "\(prettyMode) • \(dev)"
+        }()
 
         MindSurfaceCard(
             background: isHighlighted ? SunboPalette.heroCoralSoft.opacity(0.35) : SunboPalette.surface,
@@ -192,6 +289,7 @@ private struct VaultAudioSegmentCardView: View {
             VaultAudioSegmentHeaderBlock(
                 sequenceNumber: seg.sequenceNumber,
                 asrStatusName: seg.asrStatusName,
+                modeOriginLabel: modeBadge,
                 durationMs: seg.durationMs,
                 startTimestampMs: seg.startTimestampMs,
                 language: tr?.language,
@@ -214,6 +312,7 @@ private struct VaultAudioSegmentCardView: View {
 private struct VaultAudioSegmentHeaderBlock: View, Equatable {
     let sequenceNumber: Int64
     let asrStatusName: String
+    let modeOriginLabel: String
     let durationMs: Int64
     let startTimestampMs: Int64
     let language: String?
@@ -243,6 +342,7 @@ private struct VaultAudioSegmentHeaderBlock: View, Equatable {
 
             HStack(spacing: 8) {
                 Text(SunboFormatters.formatTimestampShort(startTimestampMs))
+                Text("• \(modeOriginLabel)")
                 if let lang = language, !lang.isEmpty {
                     Text("• \(lang.uppercased())")
                 }

@@ -90,6 +90,160 @@ public final class SovereignL2capClient: @unchecked Sendable {
         }
     }
 
+    public struct PushAudioItem: Sendable {
+        public let segmentId: String
+        public let wavData: Data
+        public let sha256Hex: String
+        public let resumeOffsetHint: Int64
+
+        public init(segmentId: String, wavData: Data, sha256Hex: String, resumeOffsetHint: Int64 = 0) {
+            self.segmentId = segmentId
+            self.wavData = wavData
+            self.sha256Hex = sha256Hex
+            self.resumeOffsetHint = resumeOffsetHint
+        }
+    }
+
+    /// Streams one or more encrypted iPhone WAV segments sequentially over a single L2CAP CoC channel
+    /// with per-segment HMAC auth, resume-offset negotiation, AES-256-GCM chunks, and SHA-256 ACK.
+    public static func pushAudioSegments(
+        channel: CBL2CAPChannel,
+        sessionId: String,
+        items: [PushAudioItem],
+        sessionEncryptionKey: Data,
+        sessionHmacKey: Data,
+        sessionContext: Data,
+        timeoutSeconds: TimeInterval = 180,
+        onSegmentProgress: @Sendable @escaping (_ segmentId: String, _ progress: Float) -> Void,
+        onSegmentCommitted: @Sendable @escaping (_ segmentId: String, _ committedBytes: Int64) -> Void
+    ) async throws {
+        try await runOnStreamThread(channel: channel, timeoutSeconds: timeoutSeconds) { input, output, deadline in
+            for item in items {
+                let totalBytes = Int64(item.wavData.count)
+                let initReq = SovereignL2capFraming.buildAuthenticatedPushAudioRequest(
+                    sessionId: sessionId,
+                    segmentId: item.segmentId,
+                    resumeOffsetBytes: item.resumeOffsetHint,
+                    totalBytes: totalBytes,
+                    sha256Hex: item.sha256Hex,
+                    sessionHmacKey: sessionHmacKey,
+                    sessionContext: sessionContext
+                )
+                try writeAll(output, data: initReq, deadline: deadline)
+
+                let (handshakeStatus, agreedOffset) = try SovereignL2capFraming.readStatusLong { count in
+                    try readExact(input, count: count, deadline: deadline)
+                }
+                if handshakeStatus == SovereignL2capFraming.statusAlreadyCommitted {
+                    onSegmentProgress(item.segmentId, 1.0)
+                    onSegmentCommitted(item.segmentId, totalBytes)
+                    continue
+                }
+                guard handshakeStatus == SovereignL2capFraming.statusOk else {
+                    throw SovereignL2capError.peerReturnedError(handshakeStatus)
+                }
+
+                let safeResume = max(0, min(agreedOffset, totalBytes))
+                let framedPayload = try SovereignL2capFraming.encodeEncryptedResponse(
+                    aadContext: "sv_push|\(sessionId)|\(item.segmentId)",
+                    payloadBytes: item.wavData,
+                    resumeOffsetBytes: safeResume,
+                    sessionEncryptionKey: sessionEncryptionKey
+                )
+
+                let sliceSize = 16_384
+                var pos = framedPayload.startIndex
+                while pos < framedPayload.endIndex {
+                    let end = min(framedPayload.endIndex, pos + sliceSize)
+                    try writeAll(output, data: framedPayload.subdata(in: pos..<end), deadline: deadline)
+                    pos = end
+                    let fraction = Double(pos - framedPayload.startIndex) / Double(max(1, framedPayload.count))
+                    let approxSent = Double(safeResume) + Double(totalBytes - safeResume) * fraction
+                    onSegmentProgress(item.segmentId, min(1.0, max(0.0, Float(approxSent / Double(max(1, totalBytes))))))
+                }
+
+                let (commitStatus, committedBytes) = try SovereignL2capFraming.readStatusLong { count in
+                    try readExact(input, count: count, deadline: deadline)
+                }
+                guard commitStatus == SovereignL2capFraming.statusOk || commitStatus == SovereignL2capFraming.statusAlreadyCommitted else {
+                    throw SovereignL2capError.peerReturnedError(commitStatus)
+                }
+                onSegmentProgress(item.segmentId, 1.0)
+                onSegmentCommitted(item.segmentId, committedBytes > 0 ? committedBytes : totalBytes)
+            }
+            try? writeAll(output, data: SovereignL2capFraming.buildEndOfSession(), deadline: Date().addingTimeInterval(2))
+        }
+    }
+
+    public static func pushAudioSegment(
+        channel: CBL2CAPChannel,
+        sessionId: String,
+        segmentId: String,
+        wavData: Data,
+        sha256Hex: String,
+        resumeOffsetHint: Int64 = 0,
+        sessionEncryptionKey: Data,
+        sessionHmacKey: Data,
+        sessionContext: Data,
+        timeoutSeconds: TimeInterval = 90,
+        onProgress: @Sendable @escaping (Float) -> Void
+    ) async throws -> Int64 {
+        let totalBytes = Int64(wavData.count)
+        return try await runOnStreamThread(channel: channel, timeoutSeconds: timeoutSeconds) { input, output, deadline in
+            let initReq = SovereignL2capFraming.buildAuthenticatedPushAudioRequest(
+                sessionId: sessionId,
+                segmentId: segmentId,
+                resumeOffsetBytes: resumeOffsetHint,
+                totalBytes: totalBytes,
+                sha256Hex: sha256Hex,
+                sessionHmacKey: sessionHmacKey,
+                sessionContext: sessionContext
+            )
+            try writeAll(output, data: initReq, deadline: deadline)
+
+            let (handshakeStatus, agreedOffset) = try SovereignL2capFraming.readStatusLong { count in
+                try readExact(input, count: count, deadline: deadline)
+            }
+            if handshakeStatus == SovereignL2capFraming.statusAlreadyCommitted {
+                onProgress(1.0)
+                try? writeAll(output, data: SovereignL2capFraming.buildEndOfSession(), deadline: Date().addingTimeInterval(2))
+                return totalBytes
+            }
+            guard handshakeStatus == SovereignL2capFraming.statusOk else {
+                throw SovereignL2capError.peerReturnedError(handshakeStatus)
+            }
+
+            let safeResume = max(0, min(agreedOffset, totalBytes))
+            let framedPayload = try SovereignL2capFraming.encodeEncryptedResponse(
+                aadContext: "sv_push|\(sessionId)|\(segmentId)",
+                payloadBytes: wavData,
+                resumeOffsetBytes: safeResume,
+                sessionEncryptionKey: sessionEncryptionKey
+            )
+
+            let sliceSize = 16_384
+            var pos = framedPayload.startIndex
+            while pos < framedPayload.endIndex {
+                let end = min(framedPayload.endIndex, pos + sliceSize)
+                try writeAll(output, data: framedPayload.subdata(in: pos..<end), deadline: deadline)
+                pos = end
+                let fraction = Double(pos - framedPayload.startIndex) / Double(max(1, framedPayload.count))
+                let approxSent = Double(safeResume) + Double(totalBytes - safeResume) * fraction
+                onProgress(min(1.0, max(0.0, Float(approxSent / Double(max(1, totalBytes))))))
+            }
+
+            let (commitStatus, committedBytes) = try SovereignL2capFraming.readStatusLong { count in
+                try readExact(input, count: count, deadline: deadline)
+            }
+            guard commitStatus == SovereignL2capFraming.statusOk || commitStatus == SovereignL2capFraming.statusAlreadyCommitted else {
+                throw SovereignL2capError.peerReturnedError(commitStatus)
+            }
+            try? writeAll(output, data: SovereignL2capFraming.buildEndOfSession(), deadline: Date().addingTimeInterval(2))
+            onProgress(1.0)
+            return committedBytes > 0 ? committedBytes : totalBytes
+        }
+    }
+
     private struct StreamPairBox: @unchecked Sendable {
         let input: InputStream
         let output: OutputStream

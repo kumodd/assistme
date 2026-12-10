@@ -30,16 +30,20 @@ public enum SovereignL2capFraming {
     public static let reqAudioClip: UInt8 = 2
     public static let reqVaultDeltaAuth: UInt8 = 11
     public static let reqAudioClipAuth: UInt8 = 12
+    public static let reqPushAudioAuth: UInt8 = 13
 
     public static let statusOk: UInt8 = 0
     public static let statusNotFound: UInt8 = 1
     public static let statusError: UInt8 = 2
     public static let statusUnauthorized: UInt8 = 3
+    public static let statusAlreadyCommitted: UInt8 = 4
+    public static let statusChecksumMismatch: UInt8 = 5
 
     public static let chunkSize = 16_384
     public static let ivSize = 12
     public static let gcmTagSize = 16
     public static let macSize = 32
+    public static let sha256HexSize = 64
     public static let maxDecompressedBytes = 16 * 1024 * 1024 // 16 MiB zip-bomb safety ceiling
 
     public static func computeDeltaRequestMac(
@@ -137,6 +141,72 @@ public enum SovereignL2capFraming {
         out.appendBigEndian(safeOff)
         out.append(mac)
         return out
+    }
+
+    public static func computePushAudioRequestMac(
+        sessionId: String,
+        segmentId: String,
+        resumeOffsetBytes: Int64,
+        totalBytes: Int64,
+        sha256Hex: String,
+        sessionHmacKey: Data,
+        sessionContext: Data
+    ) -> Data {
+        let sessBytes = Data(sessionId.utf8)
+        let segBytes = Data(segmentId.utf8)
+        let cleanSha = sha256Hex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var msg = Data("L2CAP-PUSH-AUDIO-V2|".utf8)
+        msg.appendBigEndian(UInt16(sessBytes.count))
+        msg.append(sessBytes)
+        msg.appendBigEndian(UInt16(segBytes.count))
+        msg.append(segBytes)
+        msg.appendBigEndian(max(0, resumeOffsetBytes))
+        msg.appendBigEndian(max(0, totalBytes))
+        msg.append(Data(cleanSha.utf8.prefix(sha256HexSize)))
+        msg.append(sessionContext)
+        return ProtocolCrypto.hmacSha256(key: sessionHmacKey, data: msg)
+    }
+
+    public static func buildAuthenticatedPushAudioRequest(
+        sessionId: String,
+        segmentId: String,
+        resumeOffsetBytes: Int64,
+        totalBytes: Int64,
+        sha256Hex: String,
+        sessionHmacKey: Data,
+        sessionContext: Data
+    ) -> Data {
+        let sessBytes = Data(sessionId.utf8)
+        let segBytes = Data(segmentId.utf8)
+        let cleanSha = sha256Hex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let safeResume = max(0, resumeOffsetBytes)
+        let safeTotal = min(Int64(maxDecompressedBytes), max(0, totalBytes))
+        let mac = computePushAudioRequestMac(
+            sessionId: sessionId,
+            segmentId: segmentId,
+            resumeOffsetBytes: safeResume,
+            totalBytes: safeTotal,
+            sha256Hex: cleanSha,
+            sessionHmacKey: sessionHmacKey,
+            sessionContext: sessionContext
+        )
+        var out = Data(capacity: 1 + 4 + sessBytes.count + segBytes.count + 16 + sha256HexSize + macSize)
+        out.append(reqPushAudioAuth)
+        out.appendBigEndian(UInt16(sessBytes.count))
+        out.append(sessBytes)
+        out.appendBigEndian(UInt16(segBytes.count))
+        out.append(segBytes)
+        out.appendBigEndian(safeResume)
+        out.appendBigEndian(safeTotal)
+        out.append(Data(cleanSha.utf8.prefix(sha256HexSize)))
+        out.append(mac)
+        return out
+    }
+
+    public static func readStatusLong(readExact: (Int) throws -> Data) throws -> (status: UInt8, value: Int64) {
+        let status = try readExact(1)[0]
+        let value = try readInt64BE(readExact)
+        return (status, value)
     }
 
     public static func buildEndOfSession() -> Data {

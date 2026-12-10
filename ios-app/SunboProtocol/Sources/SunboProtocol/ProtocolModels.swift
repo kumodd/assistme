@@ -51,6 +51,10 @@ public enum CommandType: String, Codable, Sendable, Equatable, CaseIterable {
     case svFetchAudioClip = "SV_FETCH_AUDIO_CLIP"
     case svGetModelsState = "SV_GET_MODELS_STATE"
     case svManageModel = "SV_MANAGE_MODEL"
+    case svSwitchCaptureMode = "SV_SWITCH_CAPTURE_MODE"
+    case svRegisterIphoneAudio = "SV_REGISTER_IPHONE_AUDIO"
+    case svPushAudioChunkGatt = "SV_PUSH_AUDIO_CHUNK_GATT"
+    case svCommitIphoneSegment = "SV_COMMIT_IPHONE_SEGMENT"
 
     public var opCode: UInt8 {
         switch self {
@@ -79,6 +83,10 @@ public enum CommandType: String, Codable, Sendable, Equatable, CaseIterable {
         case .svFetchAudioClip: return 0x39
         case .svGetModelsState: return 0x3A
         case .svManageModel: return 0x3B
+        case .svSwitchCaptureMode: return 0x3C
+        case .svRegisterIphoneAudio: return 0x3D
+        case .svPushAudioChunkGatt: return 0x3E
+        case .svCommitIphoneSegment: return 0x3F
         }
     }
 

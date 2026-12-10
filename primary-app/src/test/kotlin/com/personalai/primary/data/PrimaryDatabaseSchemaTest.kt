@@ -12,20 +12,21 @@ import java.io.File
 class PrimaryDatabaseSchemaTest {
 
     @Test
-    fun `exported Room v10 schema contains all legacy, executive Phase 1, speaker Phase 2, and graph Phase 3 tables`() {
+    fun `exported Room v11 schema contains all legacy, executive, speaker, graph, and device-specific session columns`() {
         val candidates = listOf(
-            File("schemas/com.personalai.primary.data.db.PrimaryDatabase/10.json"),
-            File("primary-app/schemas/com.personalai.primary.data.db.PrimaryDatabase/10.json")
+            File("schemas/com.personalai.primary.data.db.PrimaryDatabase/11.json"),
+            File("primary-app/schemas/com.personalai.primary.data.db.PrimaryDatabase/11.json")
         )
         val schemaFile = candidates.firstOrNull { it.exists() }
         assertTrue(
-            "Expected Room exported schema 10.json in one of: ${candidates.map { it.path }}",
+            "Expected Room exported schema 11.json in one of: ${candidates.map { it.path }}",
             schemaFile != null
         )
 
         val root = Json.parseToJsonElement(schemaFile!!.readText()).jsonObject
         val entities = root["database"]!!.jsonObject["entities"]!!.jsonArray
         val tableNames = entities.map { it.jsonObject["tableName"]!!.jsonPrimitive.content }.toSet()
+        val entitiesByTable = entities.associateBy { it.jsonObject["tableName"]!!.jsonPrimitive.content }
 
         val expectedTables = setOf(
             "paired_recorders",
@@ -63,10 +64,30 @@ class PrimaryDatabaseSchemaTest {
         )
 
         for (table in expectedTables) {
-            assertTrue("Missing table $table in PrimaryDatabase v10 schema", table in tableNames)
+            assertTrue("Missing table $table in PrimaryDatabase v11 schema", table in tableNames)
         }
+
+        val segmentCols = entitiesByTable["synced_segments"]!!.jsonObject["fields"]!!.jsonArray
+            .map { it.jsonObject["columnName"]!!.jsonPrimitive.content }.toSet()
+        assertTrue("captureMode" in segmentCols)
+        assertTrue("sourceDeviceId" in segmentCols)
+        assertTrue("transferState" in segmentCols)
+
+        val sessionCols = entitiesByTable["conversation_sessions"]!!.jsonObject["fields"]!!.jsonArray
+            .map { it.jsonObject["columnName"]!!.jsonPrimitive.content }.toSet()
+        assertTrue("captureDevice" in sessionCols)
+        assertTrue("sourceDeviceId" in sessionCols)
+        assertTrue("recordingState" in sessionCols)
+        assertTrue("transferState" in sessionCols)
+        assertTrue("processingState" in sessionCols)
+        assertTrue("startTimestampMs" in sessionCols)
+        assertTrue("endTimestampMs" in sessionCols)
+        assertTrue("userContext" in sessionCols)
+        assertTrue("lastSyncedAtMs" in sessionCols)
+
         assertTrue(PrimaryDatabase.MIGRATION_7_8.startVersion == 7 && PrimaryDatabase.MIGRATION_7_8.endVersion == 8)
         assertTrue(PrimaryDatabase.MIGRATION_8_9.startVersion == 8 && PrimaryDatabase.MIGRATION_8_9.endVersion == 9)
         assertTrue(PrimaryDatabase.MIGRATION_9_10.startVersion == 9 && PrimaryDatabase.MIGRATION_9_10.endVersion == 10)
+        assertTrue(PrimaryDatabase.MIGRATION_10_11.startVersion == 10 && PrimaryDatabase.MIGRATION_10_11.endVersion == 11)
     }
 }

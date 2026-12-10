@@ -22,6 +22,7 @@ public struct SovereignPairingScreen: View {
                     } else {
                         bluetoothStatusBanner
                         discoveryCard
+                        offlineCaptureBeforePairingCard
                         howToPairCard
                     }
                 }
@@ -42,7 +43,7 @@ public struct SovereignPairingScreen: View {
                 .foregroundStyle(SunboPalette.inkPrimary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            Text("All audio capture, transcription, memory extraction, and Gemma 4 reasoning stay private on your Android Sovereign Vault. Your iPhone controls and reads it over encrypted Bluetooth.")
+            Text("Ambient & Meeting capture, offline ASR, extraction, and Gemma 4 AI stay private on Android. Executive Voice Journal & Quick Capture record natively on iPhone and sync securely over Bluetooth.")
                 .font(.subheadline)
                 .foregroundStyle(SunboPalette.inkSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -265,9 +266,63 @@ public struct SovereignPairingScreen: View {
                 Image(systemName: "lock.fill")
                     .font(.caption)
                     .foregroundStyle(SunboPalette.emerald)
-                Text("100% Local Encrypted Bluetooth • Zero Cloud Servers • No Local Recording on iPhone")
+                Text("100% Local Encrypted Bluetooth • Zero Cloud Servers • Offline iPhone Voice Notes Queued Locally")
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(SunboPalette.inkMuted)
+            }
+        }
+    }
+
+    private var offlineCaptureBeforePairingCard: some View {
+        let rec = controller.iosRecorder
+        let isRecording = rec.recordingState == .recording || rec.recordingState == .paused || rec.recordingState == .starting
+        let isPaused = rec.recordingState == .paused
+        return MindSurfaceCard(background: SunboPalette.surface, borderColor: SunboPalette.border) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Offline iPhone Capture")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                    Text(
+                        isRecording
+                            ? "\(rec.activeMode?.displayName ?? "Audio") • \(SunboFormatters.formatDurationMs(Int64(rec.recordingDurationSeconds * 1000)))"
+                            : "Record Voice Journal or Quick Capture offline now; transfers once paired."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(SunboPalette.inkSecondary)
+                }
+                Spacer()
+                if rec.queuedUploadCount > 0 {
+                    StatusPill("\(rec.queuedUploadCount) queued", fg: SunboPalette.amber, bg: SunboPalette.amberSoft)
+                }
+            }
+
+            if isRecording {
+                HStack(spacing: 8) {
+                    SoftPillButton(
+                        isPaused ? "Resume" : "Pause",
+                        systemImage: isPaused ? "mic.fill" : "pause.fill",
+                        fg: isPaused ? .white : SunboPalette.inkPrimary,
+                        bg: isPaused ? SunboPalette.emerald : SunboPalette.amberSoft,
+                        fullWidth: true
+                    ) {
+                        Task {
+                            if isPaused { await controller.resumeIphoneRecording() } else { await controller.pauseIphoneRecording() }
+                        }
+                    }
+                    SoftPillButton("Stop & Save", systemImage: "stop.fill", fg: SunboPalette.heroCoral, bg: SunboPalette.heroCoralSoft) {
+                        Task { await controller.stopIphoneRecording() }
+                    }
+                }
+            } else {
+                HStack(spacing: 8) {
+                    SoftPillButton("Voice Journal", systemImage: "mic.fill", fg: .white, bg: SunboPalette.heroCoral, fullWidth: true) {
+                        Task { await controller.startOrSwitchMode(.voiceJournal) }
+                    }
+                    SoftPillButton("Quick Capture", systemImage: "waveform", fg: SunboPalette.inkPrimary, bg: SunboPalette.surfaceMuted, border: SunboPalette.border, fullWidth: true) {
+                        Task { await controller.startQuickCaptureOneTap() }
+                    }
+                }
             }
         }
     }

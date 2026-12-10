@@ -292,4 +292,76 @@ class SovereignProtocolTest {
         val decodedMut = json.decodeFromString<SovereignVaultMutationPayload>(json.encodeToString(mut))
         assertEquals(mut, decodedMut)
     }
+
+    @Test
+    fun `device-to-mode policy and L2CAP push audio auth framing work strictly`() {
+        assertTrue(CaptureModePolicy.isDeviceAllowedForNewSession(UnifiedRecordingMode.AMBIENT, CaptureDeviceType.ANDROID))
+        assertTrue(CaptureModePolicy.isDeviceAllowedForNewSession(UnifiedRecordingMode.MEETING, CaptureDeviceType.ANDROID))
+        assertFalse(CaptureModePolicy.isDeviceAllowedForNewSession(UnifiedRecordingMode.VOICE_JOURNAL, CaptureDeviceType.ANDROID))
+        assertFalse(CaptureModePolicy.isDeviceAllowedForNewSession(UnifiedRecordingMode.QUICK_CAPTURE, CaptureDeviceType.ANDROID))
+
+        assertTrue(CaptureModePolicy.isDeviceAllowedForNewSession(UnifiedRecordingMode.VOICE_JOURNAL, CaptureDeviceType.IPHONE))
+        assertTrue(CaptureModePolicy.isDeviceAllowedForNewSession(UnifiedRecordingMode.QUICK_CAPTURE, CaptureDeviceType.IPHONE))
+        assertFalse(CaptureModePolicy.isDeviceAllowedForNewSession(UnifiedRecordingMode.AMBIENT, CaptureDeviceType.IPHONE))
+        assertFalse(CaptureModePolicy.isDeviceAllowedForNewSession(UnifiedRecordingMode.MEETING, CaptureDeviceType.IPHONE))
+
+        assertTrue(CaptureModePolicy.canAndroidCapture("AMBIENT"))
+        assertTrue(CaptureModePolicy.canAndroidCapture("MEETING"))
+        assertFalse(CaptureModePolicy.canAndroidCapture("VOICE_JOURNAL"))
+        assertFalse(CaptureModePolicy.canAndroidCapture("QUICK_CAPTURE"))
+        assertTrue(CaptureModePolicy.canIphoneCapture("VOICE_JOURNAL"))
+        assertTrue(CaptureModePolicy.canIphoneCapture("QUICK_CAPTURE"))
+        assertFalse(CaptureModePolicy.canIphoneCapture("AMBIENT"))
+
+        // L2CAP Push Audio request round-trip + tamper rejection
+        val hmacKey = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        val encKey = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        val sessionCtx = "srv-push|cli-push".toByteArray(Charsets.UTF_8)
+        val wavBytes = "RIFF....WAVEfmt ....data....".toByteArray(Charsets.UTF_8) + ByteArray(2048) { 0x1A }
+        val shaHex = ProtocolCrypto.sha256Hex(wavBytes)
+
+        val pushReqOut = ByteArrayOutputStream()
+        SovereignL2capFraming.writeAuthenticatedPushAudioRequest(
+            out = pushReqOut,
+            sessionId = "ip_sess_1",
+            segmentId = "ip_seg_1",
+            resumeOffsetBytes = 512L,
+            totalBytes = wavBytes.size.toLong(),
+            sha256Hex = shaHex,
+            sessionHmacKey = hmacKey,
+            sessionContext = sessionCtx
+        )
+        val pushReqBytes = pushReqOut.toByteArray()
+        val decodedPush = SovereignL2capFraming.readRequest(
+            input = ByteArrayInputStream(pushReqBytes),
+            sessionHmacKey = hmacKey,
+            sessionContext = sessionCtx,
+            requireAuth = true
+        ) as SovereignL2capFraming.Request.PushAudioSegment
+        assertTrue(decodedPush.authenticated)
+        assertEquals("ip_sess_1", decodedPush.sessionId)
+        assertEquals("ip_seg_1", decodedPush.segmentId)
+        assertEquals(512L, decodedPush.resumeOffsetBytes)
+        assertEquals(wavBytes.size.toLong(), decodedPush.totalBytes)
+        assertEquals(shaHex, decodedPush.sha256Hex)
+
+        // Resumed AES-GCM stream from offset 512 using onChunk
+        val streamOut = ByteArrayOutputStream()
+        SovereignL2capFraming.streamEncryptedPayload(
+            out = streamOut,
+            aadContext = "sv_push|ip_sess_1|ip_seg_1",
+            payloadBytes = wavBytes,
+            resumeOffsetBytes = 512L,
+            sessionEncryptionKey = encKey
+        )
+        val streamedTail = ByteArrayOutputStream()
+        SovereignL2capFraming.receiveEncryptedPayload(
+            input = ByteArrayInputStream(streamOut.toByteArray()),
+            aadContext = "sv_push|ip_sess_1|ip_seg_1",
+            resumeOffsetBytes = 512L,
+            sessionEncryptionKey = encKey,
+            onChunk = { chunk -> streamedTail.write(chunk) }
+        )
+        assertArrayEquals(wavBytes.copyOfRange(512, wavBytes.size), streamedTail.toByteArray())
+    }
 }

@@ -255,7 +255,10 @@ class SovereignVaultSyncExporter @Inject constructor(
                     asrStatusName = it.asrStatus.name,
                     asrError = it.asrError,
                     audioDeleted = it.audioDeleted,
-                    audioDeletedAtMs = it.audioDeletedAtMs
+                    audioDeletedAtMs = it.audioDeletedAtMs,
+                    captureModeName = it.captureMode.name,
+                    sourceDeviceId = it.sourceDeviceId,
+                    transferStateName = it.transferState
                 )
             },
             transcripts = transcripts.map {
@@ -367,7 +370,15 @@ class SovereignVaultSyncExporter @Inject constructor(
                     diarizationStatusName = it.diarizationStatus.name,
                     diarizationNote = it.diarizationNote,
                     createdAtMs = it.createdAtMs,
-                    updatedAtMs = it.updatedAtMs
+                    updatedAtMs = it.updatedAtMs,
+                    captureDeviceName = it.captureDevice,
+                    sourceDeviceId = it.sourceDeviceId,
+                    recordingStateName = it.recordingState,
+                    transferStateName = it.transferState,
+                    processingStateName = it.processingState,
+                    startTimestampMs = it.startTimestampMs,
+                    endTimestampMs = it.endTimestampMs,
+                    userContext = it.userContext
                 )
             },
             commitments = commitments.map {

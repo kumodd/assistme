@@ -24,9 +24,12 @@
 	<true/>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Sunbo uses encrypted Bluetooth to pair with and control your Android Sovereign Vault device, sync your 2nd Mind memories, and stream transcripts and on-demand audio privately with zero cloud servers.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Sunbo captures Executive Voice Journal and Quick Capture recordings on your iPhone microphone and transfers encrypted audio to your paired Android device.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>bluetooth-central</string>
+		<string>audio</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict>

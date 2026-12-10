@@ -64,7 +64,8 @@ object PrimaryModule {
                 PrimaryDatabase.MIGRATION_6_7,
                 PrimaryDatabase.MIGRATION_7_8,
                 PrimaryDatabase.MIGRATION_8_9,
-                PrimaryDatabase.MIGRATION_9_10
+                PrimaryDatabase.MIGRATION_9_10,
+                PrimaryDatabase.MIGRATION_10_11
             )
             .build()
     }

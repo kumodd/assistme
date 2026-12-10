@@ -108,7 +108,9 @@ enum class EvidenceOwnerType {
     tableName = "conversation_sessions",
     indices = [
         Index(value = ["captureMode"]),
-        Index(value = ["updatedAtMs"])
+        Index(value = ["updatedAtMs"]),
+        Index(value = ["captureDevice"]),
+        Index(value = ["recordingState"])
     ]
 )
 data class ConversationSessionEntity(
@@ -123,7 +125,16 @@ data class ConversationSessionEntity(
     @ColumnInfo(defaultValue = "'PENDING'") val diarizationStatus: DiarizationStatus = DiarizationStatus.PENDING,
     @ColumnInfo(defaultValue = "''") val diarizationNote: String = "",
     val createdAtMs: Long,
-    val updatedAtMs: Long
+    val updatedAtMs: Long,
+    @ColumnInfo(defaultValue = "'ANDROID'") val captureDevice: String = "ANDROID",
+    @ColumnInfo(defaultValue = "'sovereign_local'") val sourceDeviceId: String = "sovereign_local",
+    @ColumnInfo(defaultValue = "'COMPLETED'") val recordingState: String = "COMPLETED",
+    @ColumnInfo(defaultValue = "'NOT_APPLICABLE'") val transferState: String = "NOT_APPLICABLE",
+    @ColumnInfo(defaultValue = "'COMPLETED'") val processingState: String = "COMPLETED",
+    @ColumnInfo(defaultValue = "0") val startTimestampMs: Long = 0L,
+    val endTimestampMs: Long? = null,
+    @ColumnInfo(defaultValue = "''") val userContext: String = "",
+    @ColumnInfo(defaultValue = "0") val lastSyncedAtMs: Long = 0L
 )
 
 @Entity(
@@ -359,6 +370,36 @@ interface ExecutiveIntelligenceDao {
         captureMode: CaptureMode,
         title: String,
         preserveAudio: Boolean,
+        updatedAtMs: Long
+    )
+
+    @Query(
+        """
+        UPDATE conversation_sessions
+        SET recordingState = :recordingState,
+            transferState = :transferState,
+            processingState = :processingState,
+            endTimestampMs = COALESCE(:endTimestampMs, endTimestampMs),
+            updatedAtMs = :updatedAtMs
+        WHERE sessionId = :sessionId
+        """
+    )
+    suspend fun updateConversationSessionStates(
+        sessionId: String,
+        recordingState: String,
+        transferState: String,
+        processingState: String,
+        endTimestampMs: Long?,
+        updatedAtMs: Long
+    )
+
+    @Query("UPDATE conversation_sessions SET lastSyncedAtMs = :syncedAtMs WHERE sessionId = :sessionId")
+    suspend fun markSessionLastSynced(sessionId: String, syncedAtMs: Long)
+
+    @Query("UPDATE conversation_sessions SET processingState = :processingState, updatedAtMs = :updatedAtMs WHERE sessionId = :sessionId")
+    suspend fun updateConversationSessionProcessingState(
+        sessionId: String,
+        processingState: String,
         updatedAtMs: Long
     )
 

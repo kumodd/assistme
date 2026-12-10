@@ -142,7 +142,8 @@ data class SyncedSessionEntity(
         Index(value = ["sequenceNumber"]),
         Index(value = ["asrStatus"]),
         Index(value = ["startTimestampMs"]),
-        Index(value = ["audioDeleted", "startTimestampMs"])
+        Index(value = ["audioDeleted", "startTimestampMs"]),
+        Index(value = ["captureMode"])
     ]
 )
 data class SyncedSegmentEntity(
@@ -159,7 +160,10 @@ data class SyncedSegmentEntity(
     val asrStatus: AsrProcessingStatus = AsrProcessingStatus.PENDING,
     val asrError: String? = null,
     @ColumnInfo(defaultValue = "0") val audioDeleted: Boolean = false,
-    val audioDeletedAtMs: Long? = null
+    val audioDeletedAtMs: Long? = null,
+    @ColumnInfo(defaultValue = "'AMBIENT'") val captureMode: CaptureMode = CaptureMode.AMBIENT,
+    @ColumnInfo(defaultValue = "'sovereign_local'") val sourceDeviceId: String = "sovereign_local",
+    @ColumnInfo(defaultValue = "'LOCAL'") val transferState: String = "LOCAL"
 )
 
 @Entity(
@@ -593,6 +597,15 @@ interface SyncedContentDao {
 
     @Query("SELECT * FROM synced_segments WHERE segmentId = :segmentId LIMIT 1")
     suspend fun getSegment(segmentId: String): SyncedSegmentEntity?
+
+    @Query("SELECT * FROM synced_segments WHERE checksum = :checksum LIMIT 1")
+    suspend fun getSegmentByChecksum(checksum: String): SyncedSegmentEntity?
+
+    @Query("SELECT COUNT(*) FROM synced_segments WHERE sessionId = :sessionId")
+    suspend fun getSegmentsCountForSession(sessionId: String): Int
+
+    @Query("SELECT COUNT(*) FROM synced_segments WHERE sessionId = :sessionId AND asrStatus IN ('PENDING', 'PROCESSING')")
+    suspend fun getIncompleteAsrCountForSession(sessionId: String): Int
 
     @Query("SELECT * FROM synced_segments WHERE asrStatus = 'PENDING' ORDER BY sequenceNumber ASC")
     suspend fun getPendingAsrSegments(): List<SyncedSegmentEntity>
@@ -1053,7 +1066,7 @@ interface TranscriptChunkDao {
         EntityAliasEntity::class,
         ConversationEntityLinkEntity::class
     ],
-    version = 10,
+    version = 11,
     exportSchema = true
 )
 @TypeConverters(PrimaryTypeConverters::class)
@@ -1785,6 +1798,39 @@ abstract class PrimaryDatabase : RoomDatabase() {
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_conversation_entity_links_entityType_entityId_mentionTimestampMs` ON `conversation_entity_links` (`entityType`, `entityId`, `mentionTimestampMs`)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_conversation_entity_links_sessionId` ON `conversation_entity_links` (`sessionId`)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_conversation_entity_links_transcriptId` ON `conversation_entity_links` (`transcriptId`)")
+            }
+        }
+
+        val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `synced_segments` ADD COLUMN `captureMode` TEXT NOT NULL DEFAULT 'AMBIENT'")
+                db.execSQL("ALTER TABLE `synced_segments` ADD COLUMN `sourceDeviceId` TEXT NOT NULL DEFAULT 'sovereign_local'")
+                db.execSQL("ALTER TABLE `synced_segments` ADD COLUMN `transferState` TEXT NOT NULL DEFAULT 'LOCAL'")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_synced_segments_captureMode` ON `synced_segments` (`captureMode`)")
+
+                db.execSQL("ALTER TABLE `conversation_sessions` ADD COLUMN `captureDevice` TEXT NOT NULL DEFAULT 'ANDROID'")
+                db.execSQL("ALTER TABLE `conversation_sessions` ADD COLUMN `sourceDeviceId` TEXT NOT NULL DEFAULT 'sovereign_local'")
+                db.execSQL("ALTER TABLE `conversation_sessions` ADD COLUMN `recordingState` TEXT NOT NULL DEFAULT 'COMPLETED'")
+                db.execSQL("ALTER TABLE `conversation_sessions` ADD COLUMN `transferState` TEXT NOT NULL DEFAULT 'NOT_APPLICABLE'")
+                db.execSQL("ALTER TABLE `conversation_sessions` ADD COLUMN `processingState` TEXT NOT NULL DEFAULT 'COMPLETED'")
+                db.execSQL("ALTER TABLE `conversation_sessions` ADD COLUMN `startTimestampMs` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `conversation_sessions` ADD COLUMN `endTimestampMs` INTEGER")
+                db.execSQL("ALTER TABLE `conversation_sessions` ADD COLUMN `userContext` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `conversation_sessions` ADD COLUMN `lastSyncedAtMs` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_conversation_sessions_captureDevice` ON `conversation_sessions` (`captureDevice`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_conversation_sessions_recordingState` ON `conversation_sessions` (`recordingState`)")
+
+                // Preserve historical sessions accurately and backfill missing start timestamps and segment capture modes.
+                db.execSQL("UPDATE `conversation_sessions` SET `startTimestampMs` = `createdAtMs` WHERE `startTimestampMs` = 0")
+                db.execSQL(
+                    """
+                    UPDATE `synced_segments`
+                    SET `captureMode` = COALESCE(
+                        (SELECT cs.`captureMode` FROM `conversation_sessions` cs WHERE cs.`sessionId` = `synced_segments`.`sessionId` LIMIT 1),
+                        'AMBIENT'
+                    )
+                    """.trimIndent()
+                )
             }
         }
     }

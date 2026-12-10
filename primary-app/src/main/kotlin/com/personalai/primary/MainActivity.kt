@@ -593,7 +593,7 @@ private fun SovereignVaultHost(
         if (autoArmMicRequested) {
             onConsumeAutoArmMic()
             viewModel.clearCaptureError()
-            viewModel.startListening()
+            viewModel.armPendingOrStart()
         }
     }
 
@@ -699,8 +699,10 @@ private fun SovereignVaultHost(
         onStartListeningWithMode = { mode, title, category, participantsCsv, consentConfirmed ->
             viewModel.startListening(mode, title, category, participantsCsv, consentConfirmed)
         },
-        onReclassifyQuickCapture = viewModel::reclassifyQuickCaptureSession,
-        onDismissQuickCapturePrompt = viewModel::dismissQuickCaptureClassification,
+        onSwitchCaptureMode = { mode, title, category, participantsCsv, consentConfirmed ->
+            viewModel.switchMode(mode, title, category, participantsCsv, consentConfirmed)
+        },
+        onArmPendingCapture = viewModel::armPendingOrStart,
         onDismissCompletedMeeting = viewModel::dismissCompletedMeetingBanner,
         onOpenMeetingDetail = { sid -> activeToolOverlay = "MEETING_DETAIL:$sid" },
         onOpenVoiceProfiles = { activeToolOverlay = "VOICE_PROFILES" },

@@ -12,6 +12,9 @@
 		8525A3BA39B1C716B127D4C9 /* AppEnvironment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D5363C641966C96E0811A7B /* AppEnvironment.swift */; };
 		6F7C11AEE20CC422A9747BCE /* SunboPrimaryApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = C72E44556761F455FF5B9F50 /* SunboPrimaryApp.swift */; };
 		7CAC4274C462B7C382F0E947 /* RemoteAudioPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9E8A90C68AA5C675E14B57B /* RemoteAudioPlayer.swift */; };
+		AA100001AA100001AA100001 /* IosAudioSessionDatabase.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA200001AA200001AA200001 /* IosAudioSessionDatabase.swift */; };
+		AA100002AA100002AA100002 /* IosRecordingSessionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA200002AA200002AA200002 /* IosRecordingSessionManager.swift */; };
+		AA100003AA100003AA100003 /* IphoneAudioTransferManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA200003AA200003AA200003 /* IphoneAudioTransferManager.swift */; };
 		984223494CC39FE4125D2ADE /* RemoteSovereignController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04CD5642987AF9280F8FD5C5 /* RemoteSovereignController.swift */; };
 		6E5F7831A3A5A595AAB22A5C /* SovereignBleCentralManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = D931D5E45B27DED904BE5005 /* SovereignBleCentralManager.swift */; };
 		CE5F634FFE3BA9AE9F17C8C6 /* SovereignL2capClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6993D65DD1358952EF27775 /* SovereignL2capClient.swift */; };
@@ -35,6 +38,9 @@
 		7D5363C641966C96E0811A7B /* AppEnvironment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppEnvironment.swift; sourceTree = "<group>"; };
 		C72E44556761F455FF5B9F50 /* SunboPrimaryApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SunboPrimaryApp.swift; sourceTree = "<group>"; };
 		E9E8A90C68AA5C675E14B57B /* RemoteAudioPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteAudioPlayer.swift; sourceTree = "<group>"; };
+		AA200001AA200001AA200001 /* IosAudioSessionDatabase.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IosAudioSessionDatabase.swift; sourceTree = "<group>"; };
+		AA200002AA200002AA200002 /* IosRecordingSessionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IosRecordingSessionManager.swift; sourceTree = "<group>"; };
+		AA200003AA200003AA200003 /* IphoneAudioTransferManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IphoneAudioTransferManager.swift; sourceTree = "<group>"; };
 		04CD5642987AF9280F8FD5C5 /* RemoteSovereignController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSovereignController.swift; sourceTree = "<group>"; };
 		D931D5E45B27DED904BE5005 /* SovereignBleCentralManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SovereignBleCentralManager.swift; sourceTree = "<group>"; };
 		D6993D65DD1358952EF27775 /* SovereignL2capClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SovereignL2capClient.swift; sourceTree = "<group>"; };
@@ -106,6 +112,8 @@
 			isa = PBXGroup;
 			children = (
 				E9E8A90C68AA5C675E14B57B /* RemoteAudioPlayer.swift */,
+				AA200001AA200001AA200001 /* IosAudioSessionDatabase.swift */,
+				AA200002AA200002AA200002 /* IosRecordingSessionManager.swift */,
 			);
 			path = Audio;
 			sourceTree = "<group>";
@@ -116,6 +124,7 @@
 				04CD5642987AF9280F8FD5C5 /* RemoteSovereignController.swift */,
 				D931D5E45B27DED904BE5005 /* SovereignBleCentralManager.swift */,
 				D6993D65DD1358952EF27775 /* SovereignL2capClient.swift */,
+				AA200003AA200003AA200003 /* IphoneAudioTransferManager.swift */,
 			);
 			path = Bluetooth;
 			sourceTree = "<group>";
@@ -255,6 +264,9 @@
 				8525A3BA39B1C716B127D4C9 /* AppEnvironment.swift in Sources */,
 				6F7C11AEE20CC422A9747BCE /* SunboPrimaryApp.swift in Sources */,
 				7CAC4274C462B7C382F0E947 /* RemoteAudioPlayer.swift in Sources */,
+				AA100001AA100001AA100001 /* IosAudioSessionDatabase.swift in Sources */,
+				AA100002AA100002AA100002 /* IosRecordingSessionManager.swift in Sources */,
+				AA100003AA100003AA100003 /* IphoneAudioTransferManager.swift in Sources */,
 				984223494CC39FE4125D2ADE /* RemoteSovereignController.swift in Sources */,
 				6E5F7831A3A5A595AAB22A5C /* SovereignBleCentralManager.swift in Sources */,
 				CE5F634FFE3BA9AE9F17C8C6 /* SovereignL2capClient.swift in Sources */,

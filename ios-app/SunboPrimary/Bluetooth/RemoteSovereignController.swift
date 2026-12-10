@@ -101,12 +101,15 @@ public final class RemoteSovereignController {
 
     // On-Demand Audio Fetch + Player
     public let audioPlayer: RemoteAudioPlayer
+    public let iosRecorder: IosRecordingSessionManager
+    public let iosTransferManager: IphoneAudioTransferManager
     public var fetchingAudioSegmentId: String?
     public var fetchingAudioProgress: Float = 0
 
     // Search & Filters
     public var audioSearchQuery: String = "" { didSet { refreshFtsTranscriptFilter() } }
     public var audioLanguageFilter: String = "ALL"
+    public var audioModeFilter: String = "ALL"
     public var highlightedTranscriptId: String?
     public var highlightedMemoryId: String?
     public var memorySearchQuery: String = "" { didSet { refreshFtsMemoryFilter() } }
@@ -138,18 +141,33 @@ public final class RemoteSovereignController {
         credentialsStore: KeychainCredentialsStore,
         mirrorStore: SovereignMirrorStore,
         bleManager: SovereignBleCentralManager,
-        audioPlayer: RemoteAudioPlayer
+        audioPlayer: RemoteAudioPlayer,
+        iosRecorder: IosRecordingSessionManager,
+        iosTransferManager: IphoneAudioTransferManager
     ) {
         self.credentialsStore = credentialsStore
         self.mirrorStore = mirrorStore
         self.bleManager = bleManager
         self.audioPlayer = audioPlayer
+        self.iosRecorder = iosRecorder
+        self.iosTransferManager = iosTransferManager
         let loadedBundle = credentialsStore.getOrCreateIdentity()
         self.keyBundle = loadedBundle
         self.syncStatus.lastSyncedRevision = loadedBundle.lastVaultRevision
         self.aiBrief = loadedBundle.cachedProductivityBrief
 
+        iosRecorder.onWillActivateMicrophone = { [weak audioPlayer] in
+            audioPlayer?.stop()
+        }
+        iosRecorder.onSessionFinalizedForTransfer = { [weak iosTransferManager] _ in
+            iosTransferManager?.triggerUploadDrain()
+        }
         wireBleCallbacks()
+        iosTransferManager.onTransferCompletedDeltaSyncNeeded = { [weak self] in
+            guard let self else { return }
+            await self.syncDeltaNow(forceFull: false)
+            await self.refreshLiveStatus()
+        }
         Task {
             await rehydrateStatelessKeychainOutboxIfNeeded()
             await reloadMirrorSnapshot()
@@ -163,11 +181,36 @@ public final class RemoteSovereignController {
     public var isPaired: Bool { keyBundle.isPaired }
     public var isReady: Bool { bleState == .ready }
 
+    public var isAndroidSessionActive: Bool {
+        let stateName = liveStatus.captureStateName.uppercased()
+        return stateName == "STARTING" ||
+            stateName == "LISTENING" ||
+            stateName == "SPEECH_DETECTED" ||
+            stateName == "TRAILING_SILENCE" ||
+            stateName == "PAUSED_STANDBY" ||
+            stateName == "AUDIO_SILENCED" ||
+            stateName == "PLAYBACK_GATED"
+    }
+
+    public var isAndroidWaitingForArm: Bool {
+        liveStatus.captureStateName.uppercased() == "WAITING_FOR_USER_ACTION" ||
+            liveStatus.activeRecordingStateName?.uppercased() == "WAITING_FOR_USER_ACTION"
+    }
+
+    public var sessionLookupById: [String: RemoteConversationSessionDto] {
+        Dictionary(snapshot.conversationSessions.map { ($0.sessionId, $0) }, uniquingKeysWith: { _, latest in latest })
+    }
+
     public var filteredSegments: [MirroredSegmentWithTranscript] {
         let q = audioSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let sessLookup = sessionLookupById
         let base = snapshot.segmentsWithTranscripts.filter { item in
             let seg = item.segment
             let tr = item.transcript
+            let sess = sessLookup[seg.sessionId]
+            let segMode = (sess?.captureModeName ?? seg.captureModeName).uppercased()
+            let segDevice = (sess?.captureDeviceName ?? (seg.sourceDeviceId.lowercased().hasPrefix("iphone") || seg.sessionId.hasPrefix("ip_") ? "IPHONE" : "ANDROID")).uppercased()
+
             let langOk: Bool = switch audioLanguageFilter {
             case "EN": tr?.language.lowercased().hasPrefix("en") == true
             case "HI": tr?.language.lowercased().hasPrefix("hi") == true
@@ -177,9 +220,22 @@ public final class RemoteSovereignController {
             default: true
             }
             guard langOk else { return false }
+
+            let modeOk: Bool = switch audioModeFilter {
+            case "AMBIENT": segMode == "AMBIENT"
+            case "MEETING": segMode == "MEETING"
+            case "VOICE_JOURNAL": segMode == "VOICE_JOURNAL"
+            case "QUICK_CAPTURE": segMode == "QUICK_CAPTURE"
+            case "IPHONE": segDevice == "IPHONE"
+            default: true
+            }
+            guard modeOk else { return false }
+
             if q.isEmpty { return true }
             if let ftsIds = ftsTranscriptIds, let tid = tr?.transcriptId, ftsIds.contains(tid) { return true }
-            return tr?.text.lowercased().contains(q) == true || "#\(seg.sequenceNumber)".contains(q)
+            return tr?.text.lowercased().contains(q) == true ||
+                sess?.title.lowercased().contains(q) == true ||
+                "#\(seg.sequenceNumber)".contains(q)
         }
         if let hi = highlightedTranscriptId {
             return base.sorted { ($0.transcript?.transcriptId == hi ? 0 : 1) < ($1.transcript?.transcriptId == hi ? 0 : 1) }
@@ -294,6 +350,128 @@ public final class RemoteSovereignController {
 
     // MARK: - Live Capture, Pipeline & Config Controls
 
+    /// Device-specific recording router adhering strictly to the mandatory matrix:
+    ///  - AMBIENT / MEETING -> Android microphone only (never activates iPhone mic)
+    ///  - VOICE_JOURNAL / QUICK_CAPTURE -> iPhone microphone only (works offline, never triggers Android mic)
+    /// Cross-device transitions finalize the previous device's active session BEFORE starting the new device.
+    public func startOrSwitchMode(
+        _ targetMode: UnifiedRecordingMode,
+        title: String = "",
+        category: String = "",
+        participantsCsv: String = "",
+        userContext: String = ""
+    ) async {
+        switch targetMode.requiredDevice {
+        case .android:
+            guard CaptureModePolicy.canAndroidCapture(modeName: targetMode.rawValue) else { return }
+            if iosRecorder.recordingState == .recording || iosRecorder.recordingState == .paused {
+                _ = await iosRecorder.stopRecording()
+            }
+            if isAndroidSessionActive {
+                let currentAndroidMode = UnifiedRecordingMode.fromWire(liveStatus.activeCaptureModeName)
+                if currentAndroidMode == targetMode {
+                    if liveStatus.captureStateName.uppercased() == "PAUSED_STANDBY" {
+                        controlCapture(.resumeStandby)
+                    }
+                    return
+                }
+                await switchAndroidCaptureMode(
+                    targetMode: targetMode,
+                    title: title,
+                    category: category,
+                    participantsCsv: participantsCsv
+                )
+            } else {
+                controlCapture(
+                    .start,
+                    captureMode: targetMode.rawValue,
+                    meetingTitle: title.nilIfEmpty,
+                    meetingCategory: category.nilIfEmpty,
+                    participantsCsv: participantsCsv.nilIfEmpty
+                )
+            }
+        case .iphone:
+            guard CaptureModePolicy.canIphoneCapture(modeName: targetMode.rawValue) else { return }
+            if isReady && isAndroidSessionActive {
+                await sendStopAndAwaitAndroidAck()
+            }
+            do {
+                _ = try await iosRecorder.startRecording(
+                    mode: targetMode,
+                    title: title,
+                    userContext: userContext
+                )
+            } catch {
+                showNotice(error.localizedDescription)
+            }
+        }
+    }
+
+    public func switchAndroidCaptureMode(
+        targetMode: UnifiedRecordingMode,
+        title: String = "",
+        category: String = "",
+        participantsCsv: String = ""
+    ) async {
+        guard CaptureModePolicy.canAndroidCapture(modeName: targetMode.rawValue) else {
+            showNotice("\(targetMode.displayName) records on iPhone mic only.")
+            return
+        }
+        guard isReady else {
+            showNotice("Connect Android to start \(targetMode.displayName).")
+            return
+        }
+        let payload = SovereignSwitchCaptureModePayload(
+            targetModeName: targetMode.rawValue,
+            meetingTitle: title.nilIfEmpty,
+            meetingCategory: category.nilIfEmpty,
+            participantsCsv: participantsCsv.nilIfEmpty
+        )
+        guard let jsonStr = encodeJson(payload) else { return }
+        let ack = await bleManager.sendSovereignCommand(type: .svSwitchCaptureMode, payloadJson: jsonStr, timeoutSeconds: 12)
+        if ack?.success != true {
+            showNotice(ack?.message.nilIfEmpty ?? "Unable to switch Android recording mode.")
+        }
+        await refreshLiveStatus()
+    }
+
+    public func startQuickCaptureOneTap(context: String = "") async {
+        await startOrSwitchMode(.quickCapture, title: context, userContext: context)
+    }
+
+    public func pauseIphoneRecording() async {
+        await iosRecorder.pauseRecording()
+    }
+
+    public func resumeIphoneRecording() async {
+        do {
+            try await iosRecorder.resumeRecording()
+        } catch {
+            showNotice(error.localizedDescription)
+        }
+    }
+
+    public func stopIphoneRecording() async {
+        _ = await iosRecorder.stopRecording()
+        iosTransferManager.triggerUploadDrain()
+    }
+
+    public func triggerIphoneAudioUploadNow() {
+        iosTransferManager.triggerUploadDrain(force: true)
+    }
+
+    private func sendStopAndAwaitAndroidAck() async {
+        let cid = ObjectIdentifier(self)
+        guard !ControllerGateState.captureInFlight.contains(cid) else { return }
+        ControllerGateState.captureInFlight.insert(cid)
+        defer { ControllerGateState.captureInFlight.remove(cid) }
+
+        let payload = SovereignCaptureControlPayload(action: .stop)
+        guard let jsonStr = encodeJson(payload) else { return }
+        _ = await bleManager.sendSovereignCommand(type: .svControlCapture, payloadJson: jsonStr, timeoutSeconds: 10)
+        await refreshLiveStatus()
+    }
+
     public func controlCapture(
         _ action: SovereignCaptureAction,
         captureMode: String? = nil,
@@ -301,6 +479,12 @@ public final class RemoteSovereignController {
         meetingCategory: String? = nil,
         participantsCsv: String? = nil
     ) {
+        if action == .start || action == .switchMode {
+            if let raw = captureMode, !CaptureModePolicy.canAndroidCapture(modeName: raw) {
+                showNotice("\(raw) records natively on iPhone mic only.")
+                return
+            }
+        }
         Task { @MainActor [weak self] in
             guard let self else { return }
             let cid = ObjectIdentifier(self)
@@ -318,7 +502,7 @@ public final class RemoteSovereignController {
             guard let jsonStr = encodeJson(payload) else { return }
             let ack = await bleManager.sendSovereignCommand(type: .svControlCapture, payloadJson: jsonStr, timeoutSeconds: 10)
             if ack?.success != true {
-                showNotice(ack?.message.nilIfEmpty ?? "Vault did not respond")
+                showNotice(ack?.message.nilIfEmpty ?? "Android status: \(ack?.errorCode.rawValue ?? "Waiting")")
             }
             await refreshLiveStatus()
         }
@@ -1198,6 +1382,7 @@ public final class RemoteSovereignController {
                 if self.bleState != st {
                     self.bleState = st
                 }
+                self.iosTransferManager.onBleConnectionStateChanged(st)
                 if st == .disconnected && self.isAskingRemote {
                     self.isAskingRemote = false
                     self.showNotice("Bluetooth dropped mid-answer — Sovereign Vault will sync it on reconnect.")
@@ -1252,6 +1437,7 @@ public final class RemoteSovereignController {
             Task { @MainActor in
                 guard let self else { return }
                 self.keyBundle = self.credentialsStore.getOrCreateIdentity()
+                self.iosTransferManager.onBleConnectionStateChanged(.ready)
                 await self.flushOutboxQueue()
                 let needsFull = self.keyBundle.lastVaultRevision <= 0
                     || (self.keyBundle.isStatelessMode && !self.hasHydratedStatelessSession)

@@ -1,10 +1,105 @@
 import Foundation
 
+public enum CaptureDeviceType: String, Codable, Sendable, Equatable {
+    case android = "ANDROID"
+    case iphone = "IPHONE"
+}
+
+public enum UnifiedRecordingMode: String, Codable, Sendable, CaseIterable, Equatable {
+    case ambient = "AMBIENT"
+    case meeting = "MEETING"
+    case voiceJournal = "VOICE_JOURNAL"
+    case quickCapture = "QUICK_CAPTURE"
+
+    public var displayName: String {
+        switch self {
+        case .ambient: return "Ambient"
+        case .meeting: return "Meeting"
+        case .voiceJournal: return "Voice Journal"
+        case .quickCapture: return "Quick Capture"
+        }
+    }
+
+    public var requiredDevice: CaptureDeviceType {
+        switch self {
+        case .ambient, .meeting: return .android
+        case .voiceJournal, .quickCapture: return .iphone
+        }
+    }
+
+    public static func fromWire(_ raw: String?) -> UnifiedRecordingMode? {
+        guard let clean = raw?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(), !clean.isEmpty else {
+            return nil
+        }
+        return UnifiedRecordingMode(rawValue: clean)
+    }
+}
+
+public enum UnifiedSessionState: String, Codable, Sendable, Equatable {
+    case idle = "IDLE"
+    case requested = "REQUESTED"
+    case waitingForUserAction = "WAITING_FOR_USER_ACTION"
+    case starting = "STARTING"
+    case recording = "RECORDING"
+    case paused = "PAUSED"
+    case stopping = "STOPPING"
+    case finalizing = "FINALIZING"
+    case savedLocally = "SAVED_LOCALLY"
+    case transferring = "TRANSFERRING"
+    case transferred = "TRANSFERRED"
+    case processing = "PROCESSING"
+    case completed = "COMPLETED"
+    case failed = "FAILED"
+
+    public var isTerminalRecordingState: Bool {
+        switch self {
+        case .savedLocally, .transferring, .transferred, .processing, .completed, .failed:
+            return true
+        default:
+            return false
+        }
+    }
+
+    public func canResumeRecording() -> Bool { self == .paused }
+}
+
+public enum AudioTransferState: String, Codable, Sendable, Equatable {
+    case notApplicable = "NOT_APPLICABLE"
+    case queued = "QUEUED"
+    case transferring = "TRANSFERRING"
+    case pausedRetry = "PAUSED_RETRY"
+    case transferred = "TRANSFERRED"
+    case failed = "FAILED"
+}
+
+public enum AudioProcessingState: String, Codable, Sendable, Equatable {
+    case none = "NONE"
+    case pendingAsr = "PENDING_ASR"
+    case processing = "PROCESSING"
+    case completed = "COMPLETED"
+    case failed = "FAILED"
+}
+
+public enum CaptureModePolicy {
+    public static func isDeviceAllowedForNewSession(mode: UnifiedRecordingMode, device: CaptureDeviceType) -> Bool {
+        mode.requiredDevice == device
+    }
+
+    public static func canAndroidCapture(modeName: String?) -> Bool {
+        UnifiedRecordingMode.fromWire(modeName)?.requiredDevice == .android
+    }
+
+    public static func canIphoneCapture(modeName: String?) -> Bool {
+        UnifiedRecordingMode.fromWire(modeName)?.requiredDevice == .iphone
+    }
+}
+
 public enum SovereignCaptureAction: String, Codable, Sendable {
     case start = "START"
     case pauseStandby = "PAUSE_STANDBY"
     case resumeStandby = "RESUME_STANDBY"
     case stop = "STOP"
+    case switchMode = "SWITCH_MODE"
 }
 
 public struct SovereignCaptureControlPayload: Codable, Sendable, Equatable {
@@ -13,19 +108,25 @@ public struct SovereignCaptureControlPayload: Codable, Sendable, Equatable {
     public let meetingTitle: String?
     public let meetingCategory: String?
     public let participantsCsv: String?
+    public let sessionIdHint: String?
+    public let protocolVersion: Int
 
     public init(
         action: SovereignCaptureAction,
         captureModeName: String? = nil,
         meetingTitle: String? = nil,
         meetingCategory: String? = nil,
-        participantsCsv: String? = nil
+        participantsCsv: String? = nil,
+        sessionIdHint: String? = nil,
+        protocolVersion: Int = 2
     ) {
         self.action = action
         self.captureModeName = captureModeName
         self.meetingTitle = meetingTitle
         self.meetingCategory = meetingCategory
         self.participantsCsv = participantsCsv
+        self.sessionIdHint = sessionIdHint
+        self.protocolVersion = protocolVersion
     }
 
     public init(from decoder: Decoder) throws {
@@ -35,6 +136,33 @@ public struct SovereignCaptureControlPayload: Codable, Sendable, Equatable {
         self.meetingTitle = try c.decodeIfPresent(String.self, forKey: .meetingTitle)
         self.meetingCategory = try c.decodeIfPresent(String.self, forKey: .meetingCategory)
         self.participantsCsv = try c.decodeIfPresent(String.self, forKey: .participantsCsv)
+        self.sessionIdHint = try c.decodeIfPresent(String.self, forKey: .sessionIdHint)
+        self.protocolVersion = try c.decodeIfPresent(Int.self, forKey: .protocolVersion) ?? 1
+    }
+}
+
+public struct SovereignSwitchCaptureModePayload: Codable, Sendable, Equatable {
+    public let targetModeName: String
+    public let newSessionId: String?
+    public let meetingTitle: String?
+    public let meetingCategory: String?
+    public let participantsCsv: String?
+    public let protocolVersion: Int
+
+    public init(
+        targetModeName: String,
+        newSessionId: String? = nil,
+        meetingTitle: String? = nil,
+        meetingCategory: String? = nil,
+        participantsCsv: String? = nil,
+        protocolVersion: Int = 2
+    ) {
+        self.targetModeName = targetModeName
+        self.newSessionId = newSessionId
+        self.meetingTitle = meetingTitle
+        self.meetingCategory = meetingCategory
+        self.participantsCsv = participantsCsv
+        self.protocolVersion = protocolVersion
     }
 }
 
@@ -104,6 +232,15 @@ public struct SovereignLiveStatusPayload: Codable, Sendable, Equatable {
     public let timestampMs: Int64
     public let activeCaptureModeName: String?
     public let activeCaptureTitle: String?
+    public let activeRecordingStateName: String?
+    public let waitingForUserActionReason: String?
+    public let waitingForUserActionModeName: String?
+    public let waitingForUserActionTitle: String?
+    public let activeSessionStartedAtMs: Int64?
+    public let micPermissionGranted: Bool
+    public let standbyReadyAfterStop: Bool
+    public let lastFinalizedSessionId: String?
+    public let importedIphonePendingCount: Int
 
     public init(
         captureStateName: String,
@@ -149,7 +286,16 @@ public struct SovereignLiveStatusPayload: Codable, Sendable, Equatable {
         vaultRevision: Int64 = 0,
         timestampMs: Int64 = 0,
         activeCaptureModeName: String? = nil,
-        activeCaptureTitle: String? = nil
+        activeCaptureTitle: String? = nil,
+        activeRecordingStateName: String? = nil,
+        waitingForUserActionReason: String? = nil,
+        waitingForUserActionModeName: String? = nil,
+        waitingForUserActionTitle: String? = nil,
+        activeSessionStartedAtMs: Int64? = nil,
+        micPermissionGranted: Bool = true,
+        standbyReadyAfterStop: Bool = false,
+        lastFinalizedSessionId: String? = nil,
+        importedIphonePendingCount: Int = 0
     ) {
         self.captureStateName = captureStateName
         self.sessionId = sessionId
@@ -195,6 +341,15 @@ public struct SovereignLiveStatusPayload: Codable, Sendable, Equatable {
         self.timestampMs = timestampMs
         self.activeCaptureModeName = activeCaptureModeName
         self.activeCaptureTitle = activeCaptureTitle
+        self.activeRecordingStateName = activeRecordingStateName
+        self.waitingForUserActionReason = waitingForUserActionReason
+        self.waitingForUserActionModeName = waitingForUserActionModeName
+        self.waitingForUserActionTitle = waitingForUserActionTitle
+        self.activeSessionStartedAtMs = activeSessionStartedAtMs
+        self.micPermissionGranted = micPermissionGranted
+        self.standbyReadyAfterStop = standbyReadyAfterStop
+        self.lastFinalizedSessionId = lastFinalizedSessionId
+        self.importedIphonePendingCount = importedIphonePendingCount
     }
 
     public init(from decoder: Decoder) throws {
@@ -243,6 +398,15 @@ public struct SovereignLiveStatusPayload: Codable, Sendable, Equatable {
         self.timestampMs = try c.decodeIfPresent(Int64.self, forKey: .timestampMs) ?? 0
         self.activeCaptureModeName = try c.decodeIfPresent(String.self, forKey: .activeCaptureModeName)
         self.activeCaptureTitle = try c.decodeIfPresent(String.self, forKey: .activeCaptureTitle)
+        self.activeRecordingStateName = try c.decodeIfPresent(String.self, forKey: .activeRecordingStateName)
+        self.waitingForUserActionReason = try c.decodeIfPresent(String.self, forKey: .waitingForUserActionReason)
+        self.waitingForUserActionModeName = try c.decodeIfPresent(String.self, forKey: .waitingForUserActionModeName)
+        self.waitingForUserActionTitle = try c.decodeIfPresent(String.self, forKey: .waitingForUserActionTitle)
+        self.activeSessionStartedAtMs = try c.decodeIfPresent(Int64.self, forKey: .activeSessionStartedAtMs)
+        self.micPermissionGranted = try c.decodeIfPresent(Bool.self, forKey: .micPermissionGranted) ?? true
+        self.standbyReadyAfterStop = try c.decodeIfPresent(Bool.self, forKey: .standbyReadyAfterStop) ?? false
+        self.lastFinalizedSessionId = try c.decodeIfPresent(String.self, forKey: .lastFinalizedSessionId)
+        self.importedIphonePendingCount = try c.decodeIfPresent(Int.self, forKey: .importedIphonePendingCount) ?? 0
     }
 
     public var isListening: Bool {
@@ -251,6 +415,11 @@ public struct SovereignLiveStatusPayload: Codable, Sendable, Equatable {
 
     public var isStandby: Bool {
         captureStateName == "PAUSED_STANDBY"
+    }
+
+    public var isWaitingForUserAction: Bool {
+        activeRecordingStateName == UnifiedSessionState.waitingForUserAction.rawValue
+            || waitingForUserActionReason != nil
     }
 
     public func isEquivalentIgnoringTimestamp(to other: SovereignLiveStatusPayload) -> Bool {
@@ -297,6 +466,15 @@ public struct SovereignLiveStatusPayload: Codable, Sendable, Equatable {
             && vaultRevision == other.vaultRevision
             && activeCaptureModeName == other.activeCaptureModeName
             && activeCaptureTitle == other.activeCaptureTitle
+            && activeRecordingStateName == other.activeRecordingStateName
+            && waitingForUserActionReason == other.waitingForUserActionReason
+            && waitingForUserActionModeName == other.waitingForUserActionModeName
+            && waitingForUserActionTitle == other.waitingForUserActionTitle
+            && activeSessionStartedAtMs == other.activeSessionStartedAtMs
+            && micPermissionGranted == other.micPermissionGranted
+            && standbyReadyAfterStop == other.standbyReadyAfterStop
+            && lastFinalizedSessionId == other.lastFinalizedSessionId
+            && importedIphonePendingCount == other.importedIphonePendingCount
     }
 }
 
@@ -411,6 +589,7 @@ public struct SovereignCitedSourceDto: Codable, Sendable, Equatable, Identifiabl
     public let relativeTimestampLabel: String?
     public let recordType: String?
     public let verificationLabel: String?
+    public let sourceCaptureMode: String?
 
     public init(
         sourceIndex: Int,
@@ -426,7 +605,8 @@ public struct SovereignCitedSourceDto: Codable, Sendable, Equatable, Identifiabl
         speakerLabel: String? = nil,
         relativeTimestampLabel: String? = nil,
         recordType: String? = nil,
-        verificationLabel: String? = nil
+        verificationLabel: String? = nil,
+        sourceCaptureMode: String? = nil
     ) {
         self.sourceIndex = sourceIndex
         self.ownerType = ownerType
@@ -442,6 +622,7 @@ public struct SovereignCitedSourceDto: Codable, Sendable, Equatable, Identifiabl
         self.relativeTimestampLabel = relativeTimestampLabel
         self.recordType = recordType
         self.verificationLabel = verificationLabel
+        self.sourceCaptureMode = sourceCaptureMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -460,6 +641,7 @@ public struct SovereignCitedSourceDto: Codable, Sendable, Equatable, Identifiabl
         self.relativeTimestampLabel = try c.decodeIfPresent(String.self, forKey: .relativeTimestampLabel)
         self.recordType = try c.decodeIfPresent(String.self, forKey: .recordType)
         self.verificationLabel = try c.decodeIfPresent(String.self, forKey: .verificationLabel)
+        self.sourceCaptureMode = try c.decodeIfPresent(String.self, forKey: .sourceCaptureMode)
     }
 }
 
@@ -762,6 +944,9 @@ public struct RemoteSegmentDto: Codable, Sendable, Equatable, Identifiable {
     public let asrError: String?
     public let audioDeleted: Bool
     public let audioDeletedAtMs: Int64?
+    public let captureModeName: String
+    public let sourceDeviceId: String
+    public let transferStateName: String
 
     public init(
         segmentId: String,
@@ -776,7 +961,10 @@ public struct RemoteSegmentDto: Codable, Sendable, Equatable, Identifiable {
         asrStatusName: String,
         asrError: String? = nil,
         audioDeleted: Bool = false,
-        audioDeletedAtMs: Int64? = nil
+        audioDeletedAtMs: Int64? = nil,
+        captureModeName: String = "AMBIENT",
+        sourceDeviceId: String = "sovereign_local",
+        transferStateName: String = "LOCAL"
     ) {
         self.segmentId = segmentId
         self.sessionId = sessionId
@@ -791,6 +979,29 @@ public struct RemoteSegmentDto: Codable, Sendable, Equatable, Identifiable {
         self.asrError = asrError
         self.audioDeleted = audioDeleted
         self.audioDeletedAtMs = audioDeletedAtMs
+        self.captureModeName = captureModeName
+        self.sourceDeviceId = sourceDeviceId
+        self.transferStateName = transferStateName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.segmentId = try c.decode(String.self, forKey: .segmentId)
+        self.sessionId = try c.decode(String.self, forKey: .sessionId)
+        self.sequenceNumber = try c.decode(Int64.self, forKey: .sequenceNumber)
+        self.startTimestampMs = try c.decode(Int64.self, forKey: .startTimestampMs)
+        self.endTimestampMs = try c.decode(Int64.self, forKey: .endTimestampMs)
+        self.durationMs = try c.decode(Int64.self, forKey: .durationMs)
+        self.wavSizeBytes = try c.decode(Int64.self, forKey: .wavSizeBytes)
+        self.checksum = try c.decode(String.self, forKey: .checksum)
+        self.syncedAtMs = try c.decode(Int64.self, forKey: .syncedAtMs)
+        self.asrStatusName = try c.decode(String.self, forKey: .asrStatusName)
+        self.asrError = try c.decodeIfPresent(String.self, forKey: .asrError)
+        self.audioDeleted = try c.decodeIfPresent(Bool.self, forKey: .audioDeleted) ?? false
+        self.audioDeletedAtMs = try c.decodeIfPresent(Int64.self, forKey: .audioDeletedAtMs)
+        self.captureModeName = try c.decodeIfPresent(String.self, forKey: .captureModeName) ?? "AMBIENT"
+        self.sourceDeviceId = try c.decodeIfPresent(String.self, forKey: .sourceDeviceId) ?? "sovereign_local"
+        self.transferStateName = try c.decodeIfPresent(String.self, forKey: .transferStateName) ?? "LOCAL"
     }
 }
 
@@ -1061,6 +1272,14 @@ public struct RemoteConversationSessionDto: Codable, Sendable, Equatable, Identi
     public let diarizationNote: String
     public let createdAtMs: Int64
     public let updatedAtMs: Int64
+    public let captureDeviceName: String
+    public let sourceDeviceId: String
+    public let recordingStateName: String
+    public let transferStateName: String
+    public let processingStateName: String
+    public let startTimestampMs: Int64
+    public let endTimestampMs: Int64?
+    public let userContext: String
 
     public init(
         sessionId: String,
@@ -1074,7 +1293,15 @@ public struct RemoteConversationSessionDto: Codable, Sendable, Equatable, Identi
         diarizationStatusName: String = "PENDING",
         diarizationNote: String = "",
         createdAtMs: Int64 = 0,
-        updatedAtMs: Int64 = 0
+        updatedAtMs: Int64 = 0,
+        captureDeviceName: String = "ANDROID",
+        sourceDeviceId: String = "sovereign_local",
+        recordingStateName: String = "COMPLETED",
+        transferStateName: String = "NOT_APPLICABLE",
+        processingStateName: String = "COMPLETED",
+        startTimestampMs: Int64 = 0,
+        endTimestampMs: Int64? = nil,
+        userContext: String = ""
     ) {
         self.sessionId = sessionId
         self.captureModeName = captureModeName
@@ -1088,6 +1315,235 @@ public struct RemoteConversationSessionDto: Codable, Sendable, Equatable, Identi
         self.diarizationNote = diarizationNote
         self.createdAtMs = createdAtMs
         self.updatedAtMs = updatedAtMs
+        self.captureDeviceName = captureDeviceName
+        self.sourceDeviceId = sourceDeviceId
+        self.recordingStateName = recordingStateName
+        self.transferStateName = transferStateName
+        self.processingStateName = processingStateName
+        self.startTimestampMs = startTimestampMs
+        self.endTimestampMs = endTimestampMs
+        self.userContext = userContext
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.sessionId = try c.decode(String.self, forKey: .sessionId)
+        self.captureModeName = try c.decodeIfPresent(String.self, forKey: .captureModeName) ?? "AMBIENT"
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        self.category = try c.decodeIfPresent(String.self, forKey: .category) ?? ""
+        self.participantsCsv = try c.decodeIfPresent(String.self, forKey: .participantsCsv) ?? ""
+        self.consentConfirmed = try c.decodeIfPresent(Bool.self, forKey: .consentConfirmed) ?? true
+        self.preserveAudio = try c.decodeIfPresent(Bool.self, forKey: .preserveAudio) ?? false
+        self.summaryId = try c.decodeIfPresent(String.self, forKey: .summaryId)
+        self.diarizationStatusName = try c.decodeIfPresent(String.self, forKey: .diarizationStatusName) ?? "PENDING"
+        self.diarizationNote = try c.decodeIfPresent(String.self, forKey: .diarizationNote) ?? ""
+        self.createdAtMs = try c.decodeIfPresent(Int64.self, forKey: .createdAtMs) ?? 0
+        self.updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
+        self.captureDeviceName = try c.decodeIfPresent(String.self, forKey: .captureDeviceName) ?? "ANDROID"
+        self.sourceDeviceId = try c.decodeIfPresent(String.self, forKey: .sourceDeviceId) ?? "sovereign_local"
+        self.recordingStateName = try c.decodeIfPresent(String.self, forKey: .recordingStateName) ?? "COMPLETED"
+        self.transferStateName = try c.decodeIfPresent(String.self, forKey: .transferStateName) ?? "NOT_APPLICABLE"
+        self.processingStateName = try c.decodeIfPresent(String.self, forKey: .processingStateName) ?? "COMPLETED"
+        self.startTimestampMs = try c.decodeIfPresent(Int64.self, forKey: .startTimestampMs) ?? 0
+        self.endTimestampMs = try c.decodeIfPresent(Int64.self, forKey: .endTimestampMs)
+        self.userContext = try c.decodeIfPresent(String.self, forKey: .userContext) ?? ""
+    }
+}
+
+public struct IphoneAudioSegmentDescriptor: Codable, Sendable, Equatable {
+    public let segmentId: String
+    public let sessionId: String
+    public let sequenceNumber: Int64
+    public let startTimestampMs: Int64
+    public let endTimestampMs: Int64
+    public let durationMs: Int64
+    public let wavSizeBytes: Int64
+    public let sha256Checksum: String
+
+    public init(
+        segmentId: String,
+        sessionId: String,
+        sequenceNumber: Int64,
+        startTimestampMs: Int64,
+        endTimestampMs: Int64,
+        durationMs: Int64,
+        wavSizeBytes: Int64,
+        sha256Checksum: String
+    ) {
+        self.segmentId = segmentId
+        self.sessionId = sessionId
+        self.sequenceNumber = sequenceNumber
+        self.startTimestampMs = startTimestampMs
+        self.endTimestampMs = endTimestampMs
+        self.durationMs = durationMs
+        self.wavSizeBytes = wavSizeBytes
+        self.sha256Checksum = sha256Checksum
+    }
+}
+
+public struct RegisterIphoneAudioSessionRequestPayload: Codable, Sendable, Equatable {
+    public let sessionId: String
+    public let captureModeName: String
+    public let sourceDeviceId: String
+    public let title: String
+    public let userContext: String
+    public let startTimestampMs: Int64
+    public let endTimestampMs: Int64?
+    public let segments: [IphoneAudioSegmentDescriptor]
+    public let preferL2cap: Bool
+    public let protocolVersion: Int
+
+    public init(
+        sessionId: String,
+        captureModeName: String,
+        sourceDeviceId: String,
+        title: String = "",
+        userContext: String = "",
+        startTimestampMs: Int64,
+        endTimestampMs: Int64? = nil,
+        segments: [IphoneAudioSegmentDescriptor] = [],
+        preferL2cap: Bool = true,
+        protocolVersion: Int = 2
+    ) {
+        self.sessionId = sessionId
+        self.captureModeName = captureModeName
+        self.sourceDeviceId = sourceDeviceId
+        self.title = title
+        self.userContext = userContext
+        self.startTimestampMs = startTimestampMs
+        self.endTimestampMs = endTimestampMs
+        self.segments = segments
+        self.preferL2cap = preferL2cap
+        self.protocolVersion = protocolVersion
+    }
+}
+
+public struct RegisterIphoneAudioSessionResponsePayload: Codable, Sendable, Equatable {
+    public let sessionId: String
+    public let accepted: Bool
+    public let transportMode: SyncTransportMode
+    public let l2capPsm: Int?
+    public let resumeOffsets: [String: Int64]
+    public let alreadyCommittedSegmentIds: [String]
+    public let message: String
+
+    public init(
+        sessionId: String,
+        accepted: Bool,
+        transportMode: SyncTransportMode = .l2capCoc,
+        l2capPsm: Int? = nil,
+        resumeOffsets: [String: Int64] = [:],
+        alreadyCommittedSegmentIds: [String] = [],
+        message: String = "OK"
+    ) {
+        self.sessionId = sessionId
+        self.accepted = accepted
+        self.transportMode = transportMode
+        self.l2capPsm = l2capPsm
+        self.resumeOffsets = resumeOffsets
+        self.alreadyCommittedSegmentIds = alreadyCommittedSegmentIds
+        self.message = message
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.sessionId = try c.decode(String.self, forKey: .sessionId)
+        self.accepted = try c.decode(Bool.self, forKey: .accepted)
+        self.transportMode = try c.decodeIfPresent(SyncTransportMode.self, forKey: .transportMode) ?? .l2capCoc
+        self.l2capPsm = try c.decodeIfPresent(Int.self, forKey: .l2capPsm)
+        self.resumeOffsets = try c.decodeIfPresent([String: Int64].self, forKey: .resumeOffsets) ?? [:]
+        self.alreadyCommittedSegmentIds = try c.decodeIfPresent([String].self, forKey: .alreadyCommittedSegmentIds) ?? []
+        self.message = try c.decodeIfPresent(String.self, forKey: .message) ?? "OK"
+    }
+}
+
+public struct PushAudioChunkGattRequestPayload: Codable, Sendable, Equatable {
+    public let sessionId: String
+    public let segmentId: String
+    public let byteOffset: Int64
+    public let totalBytes: Int64
+    public let sha256Checksum: String
+    public let dataBase64: String
+    public let isLastChunk: Bool
+
+    public init(
+        sessionId: String,
+        segmentId: String,
+        byteOffset: Int64,
+        totalBytes: Int64,
+        sha256Checksum: String,
+        dataBase64: String,
+        isLastChunk: Bool = false
+    ) {
+        self.sessionId = sessionId
+        self.segmentId = segmentId
+        self.byteOffset = byteOffset
+        self.totalBytes = totalBytes
+        self.sha256Checksum = sha256Checksum
+        self.dataBase64 = dataBase64
+        self.isLastChunk = isLastChunk
+    }
+}
+
+public struct PushAudioChunkGattResponsePayload: Codable, Sendable, Equatable {
+    public let sessionId: String
+    public let segmentId: String
+    public let acceptedBytes: Int64
+    public let committed: Bool
+    public let message: String
+
+    public init(sessionId: String, segmentId: String, acceptedBytes: Int64, committed: Bool = false, message: String = "OK") {
+        self.sessionId = sessionId
+        self.segmentId = segmentId
+        self.acceptedBytes = acceptedBytes
+        self.committed = committed
+        self.message = message
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.sessionId = try c.decode(String.self, forKey: .sessionId)
+        self.segmentId = try c.decode(String.self, forKey: .segmentId)
+        self.acceptedBytes = try c.decode(Int64.self, forKey: .acceptedBytes)
+        self.committed = try c.decodeIfPresent(Bool.self, forKey: .committed) ?? false
+        self.message = try c.decodeIfPresent(String.self, forKey: .message) ?? "OK"
+    }
+}
+
+public struct CommitIphoneSegmentRequestPayload: Codable, Sendable, Equatable {
+    public let sessionId: String
+    public let segmentId: String
+    public let expectedSha256: String
+
+    public init(sessionId: String, segmentId: String, expectedSha256: String) {
+        self.sessionId = sessionId
+        self.segmentId = segmentId
+        self.expectedSha256 = expectedSha256
+    }
+}
+
+public struct CommitIphoneSegmentResponsePayload: Codable, Sendable, Equatable {
+    public let sessionId: String
+    public let segmentId: String
+    public let verified: Bool
+    public let alreadyCommitted: Bool
+    public let message: String
+
+    public init(sessionId: String, segmentId: String, verified: Bool, alreadyCommitted: Bool = false, message: String = "OK") {
+        self.sessionId = sessionId
+        self.segmentId = segmentId
+        self.verified = verified
+        self.alreadyCommitted = alreadyCommitted
+        self.message = message
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.sessionId = try c.decode(String.self, forKey: .sessionId)
+        self.segmentId = try c.decode(String.self, forKey: .segmentId)
+        self.verified = try c.decode(Bool.self, forKey: .verified)
+        self.alreadyCommitted = try c.decodeIfPresent(Bool.self, forKey: .alreadyCommitted) ?? false
+        self.message = try c.decodeIfPresent(String.self, forKey: .message) ?? "OK"
     }
 }
 

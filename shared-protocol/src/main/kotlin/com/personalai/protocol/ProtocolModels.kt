@@ -42,7 +42,11 @@ enum class CommandType(val opCode: Byte) {
     SV_SYNC_DELTA(0x38),
     SV_FETCH_AUDIO_CLIP(0x39),
     SV_GET_MODELS_STATE(0x3A),
-    SV_MANAGE_MODEL(0x3B);
+    SV_MANAGE_MODEL(0x3B),
+    SV_SWITCH_CAPTURE_MODE(0x3C),
+    SV_REGISTER_IPHONE_AUDIO(0x3D),
+    SV_PUSH_AUDIO_CHUNK_GATT(0x3E),
+    SV_COMMIT_IPHONE_SEGMENT(0x3F);
 
     val isSovereignCommand: Boolean
         get() = (opCode.toInt() and 0xFF) in 0x30..0x3F

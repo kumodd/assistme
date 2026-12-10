@@ -64,13 +64,17 @@ import com.personalai.primary.memory.LlmProviderType
 import com.personalai.primary.memory.MemoryCoordinator
 import com.personalai.primary.memory.SecondMindInsightsEngine
 import com.personalai.primary.security.PrimaryCredentialsStore
+import com.personalai.primary.sovereign.AndroidRecordingSessionManager
 import com.personalai.primary.sovereign.SovereignCaptureEvent
+import com.personalai.primary.sovereign.SovereignCaptureState
 import com.personalai.primary.sovereign.SovereignPipelineCoordinator
 import com.personalai.primary.sovereign.SovereignRoomCommandDedupeStore
 import com.personalai.primary.sovereign.SovereignSettingsRepository
 import com.personalai.primary.sovereign.SovereignStateMachine
 import com.personalai.primary.sovereign.SovereignVaultService
 import com.personalai.primary.sovereign.SovereignVaultSyncExporter
+import com.personalai.primary.sovereign.StartSessionOutcome
+import com.personalai.primary.sovereign.UnifiedAudioIngestionCoordinator
 import com.personalai.protocol.AcknowledgementPayload
 import com.personalai.protocol.AuthChallengePayload
 import com.personalai.protocol.AuthVerifyPayload
@@ -79,9 +83,11 @@ import com.personalai.protocol.BleChunkFraming
 import com.personalai.protocol.BleConnectionState
 import com.personalai.protocol.BleMessageType
 import com.personalai.protocol.BleProtocolConstants
+import com.personalai.protocol.CaptureModePolicy
 import com.personalai.protocol.CommandReplayGuard
 import com.personalai.protocol.CommandType
 import com.personalai.protocol.CommandValidationResult
+import com.personalai.protocol.CommitIphoneSegmentRequestPayload
 import com.personalai.protocol.DeviceInfoPayload
 import com.personalai.protocol.FetchSegmentChunkRequestPayload
 import com.personalai.protocol.FetchSegmentChunkResponsePayload
@@ -95,7 +101,9 @@ import com.personalai.protocol.PingResponsePayload
 import com.personalai.protocol.ProtocolCrypto
 import com.personalai.protocol.ProtocolEnvelope
 import com.personalai.protocol.ProtocolErrorCode
+import com.personalai.protocol.PushAudioChunkGattRequestPayload
 import com.personalai.protocol.RecorderState
+import com.personalai.protocol.RegisterIphoneAudioSessionRequestPayload
 import com.personalai.protocol.RemoteModelItemDto
 import com.personalai.protocol.SessionKeys
 import com.personalai.protocol.SovereignAskCancelPayload
@@ -119,11 +127,13 @@ import com.personalai.protocol.SovereignPipelineTriggerPayload
 import com.personalai.protocol.SovereignReportRequestPayload
 import com.personalai.protocol.SovereignReportResponsePayload
 import com.personalai.protocol.SovereignReportType
+import com.personalai.protocol.SovereignSwitchCaptureModePayload
 import com.personalai.protocol.SovereignSyncDeltaRequestPayload
 import com.personalai.protocol.SovereignSyncDeltaResponsePayload
 import com.personalai.protocol.SovereignVaultMutationPayload
 import com.personalai.protocol.StatusEventType
 import com.personalai.protocol.SyncTransportMode
+import com.personalai.protocol.UnifiedRecordingMode
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -195,7 +205,9 @@ class SovereignBleHostManager @Inject constructor(
     private val dedupeStore: SovereignRoomCommandDedupeStore,
     private val l2capServer: SovereignL2capServer,
     private val executiveDao: ExecutiveIntelligenceDao,
-    private val executiveGraphDao: ExecutiveGraphDao
+    private val executiveGraphDao: ExecutiveGraphDao,
+    private val sessionManager: AndroidRecordingSessionManager,
+    private val ingestionCoordinator: UnifiedAudioIngestionCoordinator
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -988,6 +1000,10 @@ class SovereignBleHostManager @Inject constructor(
                 dataJson = json.encodeToString(buildModelsStatePayload())
             )
             CommandType.SV_MANAGE_MODEL -> handleManageModel(envelope)
+            CommandType.SV_SWITCH_CAPTURE_MODE -> handleSwitchCaptureMode(envelope)
+            CommandType.SV_REGISTER_IPHONE_AUDIO -> handleRegisterIphoneAudio(envelope)
+            CommandType.SV_PUSH_AUDIO_CHUNK_GATT -> handlePushAudioChunkGatt(envelope)
+            CommandType.SV_COMMIT_IPHONE_SEGMENT -> handleCommitIphoneSegment(envelope)
             else -> buildAck(
                 envelope.commandId,
                 commandType,
@@ -1153,95 +1169,242 @@ class SovereignBleHostManager @Inject constructor(
 
         return when (req.action) {
             SovereignCaptureAction.PAUSE_STANDBY -> {
-                if (!SovereignVaultService.isServiceRunning) {
-                    buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, true, message = "Sovereign Vault already stopped")
-                } else {
-                    SovereignVaultService.pauseStandby(context)
-                    buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, true, message = "Mic paused in standby (instant remote resume ready)")
-                }
+                sessionManager.pauseSession()
+                buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, true, message = "Mic paused in standby (instant remote resume ready)")
             }
             SovereignCaptureAction.RESUME_STANDBY -> {
-                if (!SovereignVaultService.isServiceRunning) {
-                    postTapToArmNotification()
-                    buildAck(
-                        envelope.commandId,
-                        CommandType.SV_CONTROL_CAPTURE,
-                        false,
-                        ProtocolErrorCode.SERVICE_NOT_RUNNING,
-                        "Sovereign Vault mic service is stopped. Tap Arm on the Sovereign device (use Pause Mic instead of Stop for instant remote restart)."
-                    )
+                val res = sessionManager.resumeSession()
+                if (res.isSuccess) {
+                    buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, true, message = "Resumed live listening on Android")
                 } else {
-                    SovereignVaultService.resumeStandby(context)
-                    buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, true, message = "Resumed live listening on Sovereign Vault")
+                    val waitMode = stateMachine.captureSnapshot.value.captureMode
+                    if (stateMachine.captureSnapshot.value.state == SovereignCaptureState.IDLE) {
+                        sessionManager.startOrRequestSession(
+                            captureMode = waitMode,
+                            title = req.meetingTitle.orEmpty(),
+                            category = req.meetingCategory.orEmpty(),
+                            participantsCsv = req.participantsCsv.orEmpty(),
+                            consentConfirmed = true
+                        ).fold(
+                            onSuccess = { outcome ->
+                                when (outcome) {
+                                    is StartSessionOutcome.WaitingForUserAction -> buildAck(
+                                        envelope.commandId,
+                                        CommandType.SV_CONTROL_CAPTURE,
+                                        false,
+                                        ProtocolErrorCode.USER_INTERACTION_REQUIRED,
+                                        outcome.reason
+                                    )
+                                    else -> buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, true, message = "Resumed live listening")
+                                }
+                            },
+                            onFailure = { err ->
+                                buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, false, ProtocolErrorCode.SERVICE_NOT_RUNNING, err.message ?: "Unable to resume mic")
+                            }
+                        )
+                    } else {
+                        buildAck(
+                            envelope.commandId,
+                            CommandType.SV_CONTROL_CAPTURE,
+                            false,
+                            ProtocolErrorCode.USER_INTERACTION_REQUIRED,
+                            res.exceptionOrNull()?.message ?: "Tap notification on Android phone to arm mic."
+                        )
+                    }
                 }
             }
             SovereignCaptureAction.START -> {
-                val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                if (!hasMic) {
+                val requestedModeName = req.captureModeName?.trim()?.uppercase()
+                if (!requestedModeName.isNullOrEmpty() && !CaptureModePolicy.canAndroidCapture(requestedModeName)) {
                     return buildAck(
                         envelope.commandId,
                         CommandType.SV_CONTROL_CAPTURE,
                         false,
-                        ProtocolErrorCode.PERMISSION_MISSING,
-                        "Grant Microphone permission on Sovereign Vault first."
+                        ProtocolErrorCode.INVALID_ARGUMENT,
+                        "$requestedModeName captures exclusively on iPhone and cannot start on Android."
                     )
                 }
-                if (SovereignVaultService.isServiceRunning) {
-                    SovereignVaultService.resumeStandby(context)
-                    buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, true, message = "Resumed live listening")
-                } else if (!isAppVisibleInForeground()) {
-                    // Android 14+ throws SecurityException inside startForeground(MICROPHONE) when started
-                    // from PROC_STATE_FGS (background). Avoid triggering an ugly error state and instead
-                    // post a 1-tap notification on Sovereign Vault to arm the mic cleanly.
-                    postTapToArmNotification()
-                    buildAck(
-                        envelope.commandId,
-                        CommandType.SV_CONTROL_CAPTURE,
-                        false,
-                        ProtocolErrorCode.SERVICE_NOT_RUNNING,
-                        "Android blocks starting a stopped mic from background. Tap the notification on your Sovereign Vault phone once — then use Pause Mic (Standby) for instant remote resume."
-                    )
-                } else {
-                    val requestedMode = req.captureModeName
-                        ?.let { runCatching { CaptureMode.valueOf(it.trim().uppercase()) }.getOrNull() }
-                        ?: CaptureMode.AMBIENT
-                    val startIntent = Intent(context, SovereignVaultService::class.java).apply {
-                        action = SovereignVaultService.ACTION_START
-                        putExtra(SovereignVaultService.EXTRA_CAPTURE_MODE, requestedMode.name)
-                        putExtra(SovereignVaultService.EXTRA_CAPTURE_TITLE, req.meetingTitle.orEmpty())
-                        putExtra(SovereignVaultService.EXTRA_MEETING_CATEGORY, req.meetingCategory.orEmpty())
-                        putExtra(SovereignVaultService.EXTRA_MEETING_PARTICIPANTS_CSV, req.participantsCsv.orEmpty())
-                        putExtra(SovereignVaultService.EXTRA_CONSENT_CONFIRMED, true)
-                    }
-                    try {
-                        context.startForegroundService(startIntent)
-                        val modeLabel = if (req.meetingTitle.isNullOrBlank()) {
-                            requestedMode.displayName
-                        } else {
-                            "${requestedMode.displayName}: ${req.meetingTitle}"
-                        }
-                        buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, true, message = "Started $modeLabel on Sovereign Vault")
-                    } catch (e: Throwable) {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
-                            postTapToArmNotification()
-                            buildAck(
+                val requestedMode = requestedModeName
+                    ?.let { runCatching { CaptureMode.valueOf(it) }.getOrNull() }
+                    ?: CaptureMode.AMBIENT
+                val outcomeRes = sessionManager.startOrRequestSession(
+                    captureMode = requestedMode,
+                    title = req.meetingTitle.orEmpty(),
+                    category = req.meetingCategory.orEmpty(),
+                    participantsCsv = req.participantsCsv.orEmpty(),
+                    consentConfirmed = true
+                )
+                outcomeRes.fold(
+                    onSuccess = { outcome ->
+                        when (outcome) {
+                            is StartSessionOutcome.Started,
+                            is StartSessionOutcome.ResumedExisting,
+                            is StartSessionOutcome.SwitchedToNew,
+                            is StartSessionOutcome.AlreadyActive -> {
+                                val modeLabel = if (req.meetingTitle.isNullOrBlank()) requestedMode.displayName else "${requestedMode.displayName}: ${req.meetingTitle}"
+                                buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, true, message = "Started $modeLabel on Android")
+                            }
+                            is StartSessionOutcome.WaitingForUserAction -> buildAck(
                                 envelope.commandId,
                                 CommandType.SV_CONTROL_CAPTURE,
                                 false,
-                                ProtocolErrorCode.SERVICE_NOT_RUNNING,
-                                "Android requires tapping Arm on the Sovereign device once after full Stop. Use Pause Mic for instant remote resume."
+                                ProtocolErrorCode.USER_INTERACTION_REQUIRED,
+                                outcome.reason
                             )
-                        } else {
-                            buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, false, ProtocolErrorCode.INTERNAL_ERROR, "Unable to start mic on Sovereign Vault.")
                         }
+                    },
+                    onFailure = { err ->
+                        val code = if (err is SecurityException) ProtocolErrorCode.PERMISSION_MISSING else ProtocolErrorCode.INVALID_ARGUMENT
+                        buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, false, code, err.message ?: "Unable to start Android mic")
                     }
-                }
+                )
             }
             SovereignCaptureAction.STOP -> {
-                SovereignVaultService.stop(context)
-                buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, true, message = "Stopped listening on Sovereign Vault")
+                sessionManager.stopSession()
+                buildAck(envelope.commandId, CommandType.SV_CONTROL_CAPTURE, true, message = "Stopped listening on Android")
+            }
+            SovereignCaptureAction.SWITCH_MODE -> {
+                performAndroidModeSwitch(
+                    commandId = envelope.commandId,
+                    commandType = CommandType.SV_CONTROL_CAPTURE,
+                    targetModeName = req.captureModeName,
+                    title = req.meetingTitle.orEmpty(),
+                    category = req.meetingCategory.orEmpty(),
+                    participantsCsv = req.participantsCsv.orEmpty()
+                )
             }
         }
+    }
+
+    private fun handleSwitchCaptureMode(envelope: ProtocolEnvelope): AcknowledgementPayload {
+        val req = runCatching {
+            json.decodeFromString<SovereignSwitchCaptureModePayload>(envelope.payload.toString(Charsets.UTF_8))
+        }.getOrElse {
+            return buildAck(envelope.commandId, CommandType.SV_SWITCH_CAPTURE_MODE, false, ProtocolErrorCode.INVALID_ARGUMENT, "Invalid switch-mode payload")
+        }
+        return performAndroidModeSwitch(
+            commandId = envelope.commandId,
+            commandType = CommandType.SV_SWITCH_CAPTURE_MODE,
+            targetModeName = req.targetModeName,
+            title = req.meetingTitle.orEmpty(),
+            category = req.meetingCategory.orEmpty(),
+            participantsCsv = req.participantsCsv.orEmpty()
+        )
+    }
+
+    private fun performAndroidModeSwitch(
+        commandId: String,
+        commandType: CommandType,
+        targetModeName: String?,
+        title: String,
+        category: String,
+        participantsCsv: String
+    ): AcknowledgementPayload {
+        val cleanName = targetModeName?.trim()?.uppercase().orEmpty()
+        if (!CaptureModePolicy.canAndroidCapture(cleanName)) {
+            return buildAck(
+                commandId,
+                commandType,
+                false,
+                ProtocolErrorCode.INVALID_ARGUMENT,
+                "${cleanName.ifEmpty { "Requested mode" }} records exclusively on iPhone mic."
+            )
+        }
+        val targetMode = CaptureMode.valueOf(cleanName)
+        return sessionManager.switchMode(
+            targetMode = targetMode,
+            title = title,
+            category = category,
+            participantsCsv = participantsCsv,
+            consentConfirmed = true
+        ).fold(
+            onSuccess = {
+                val cur = stateMachine.captureSnapshot.value
+                if (cur.state == SovereignCaptureState.WAITING_FOR_USER_ACTION) {
+                    buildAck(
+                        commandId,
+                        commandType,
+                        false,
+                        ProtocolErrorCode.USER_INTERACTION_REQUIRED,
+                        cur.waitingReason ?: "Tap notification on Android phone to start ${targetMode.displayName}."
+                    )
+                } else {
+                    buildAck(commandId, commandType, true, message = "Switched Android recording to ${targetMode.displayName}")
+                }
+            },
+            onFailure = { err ->
+                buildAck(commandId, commandType, false, ProtocolErrorCode.INTERNAL_ERROR, err.message ?: "Mode switch failed")
+            }
+        )
+    }
+
+    private suspend fun handleRegisterIphoneAudio(envelope: ProtocolEnvelope): AcknowledgementPayload {
+        val req = runCatching {
+            json.decodeFromString<RegisterIphoneAudioSessionRequestPayload>(envelope.payload.toString(Charsets.UTF_8))
+        }.getOrElse {
+            return buildAck(envelope.commandId, CommandType.SV_REGISTER_IPHONE_AUDIO, false, ProtocolErrorCode.INVALID_ARGUMENT, "Invalid register audio payload")
+        }
+        val adapter = bluetoothAdapter
+        val keys = currentSessionKeys
+        val psm = if (req.preferL2cap && adapter != null && keys != null) {
+            l2capServer.openChannelForSession(
+                adapter = adapter,
+                sessionEncryptionKey = keys.encryptionKey,
+                sessionHmacKey = keys.hmacKey,
+                sessionContext = currentSessionContext,
+                requireAuth = true
+            )
+        } else null
+
+        val sourceId = credentialsStore.getOrCreateIdentity().pairedClientDeviceId ?: req.sourceDeviceId
+        val res = ingestionCoordinator.registerIphoneSession(
+            request = req,
+            sourceDeviceId = sourceId,
+            transportMode = if (psm != null) SyncTransportMode.L2CAP_COC else SyncTransportMode.GATT_CHUNKED,
+            l2capPsm = psm
+        )
+        return res.fold(
+            onSuccess = { resp ->
+                buildAck(envelope.commandId, CommandType.SV_REGISTER_IPHONE_AUDIO, true, dataJson = json.encodeToString(resp))
+            },
+            onFailure = { err ->
+                buildAck(envelope.commandId, CommandType.SV_REGISTER_IPHONE_AUDIO, false, ProtocolErrorCode.INVALID_ARGUMENT, err.message ?: "Rejected iPhone session")
+            }
+        )
+    }
+
+    private suspend fun handlePushAudioChunkGatt(envelope: ProtocolEnvelope): AcknowledgementPayload {
+        val req = runCatching {
+            json.decodeFromString<PushAudioChunkGattRequestPayload>(envelope.payload.toString(Charsets.UTF_8))
+        }.getOrElse {
+            return buildAck(envelope.commandId, CommandType.SV_PUSH_AUDIO_CHUNK_GATT, false, ProtocolErrorCode.INVALID_ARGUMENT, "Invalid push chunk payload")
+        }
+        val rawBytes = runCatching { Base64.decode(req.dataBase64, Base64.NO_WRAP) }.getOrNull()
+            ?: return buildAck(envelope.commandId, CommandType.SV_PUSH_AUDIO_CHUNK_GATT, false, ProtocolErrorCode.INVALID_ARGUMENT, "Invalid chunk Base64")
+        return ingestionCoordinator.handleGattPushChunk(req, rawBytes).fold(
+            onSuccess = { resp ->
+                buildAck(envelope.commandId, CommandType.SV_PUSH_AUDIO_CHUNK_GATT, true, dataJson = json.encodeToString(resp))
+            },
+            onFailure = { err ->
+                buildAck(envelope.commandId, CommandType.SV_PUSH_AUDIO_CHUNK_GATT, false, ProtocolErrorCode.INTERNAL_ERROR, err.message ?: "Chunk write failed")
+            }
+        )
+    }
+
+    private suspend fun handleCommitIphoneSegment(envelope: ProtocolEnvelope): AcknowledgementPayload {
+        val req = runCatching {
+            json.decodeFromString<CommitIphoneSegmentRequestPayload>(envelope.payload.toString(Charsets.UTF_8))
+        }.getOrElse {
+            return buildAck(envelope.commandId, CommandType.SV_COMMIT_IPHONE_SEGMENT, false, ProtocolErrorCode.INVALID_ARGUMENT, "Invalid commit payload")
+        }
+        return ingestionCoordinator.commitStagedPartFile(req.sessionId, req.segmentId, req.expectedSha256).fold(
+            onSuccess = { resp ->
+                buildAck(envelope.commandId, CommandType.SV_COMMIT_IPHONE_SEGMENT, resp.verified, dataJson = json.encodeToString(resp), message = resp.message)
+            },
+            onFailure = { err ->
+                buildAck(envelope.commandId, CommandType.SV_COMMIT_IPHONE_SEGMENT, false, ProtocolErrorCode.INTERNAL_ERROR, err.message ?: "Segment verification failed")
+            }
+        )
     }
 
     private suspend fun handleConfigUpdate(envelope: ProtocolEnvelope): AcknowledgementPayload {
@@ -1403,7 +1566,8 @@ class SovereignBleHostManager @Inject constructor(
                         speakerLabel = src.speakerLabel,
                         relativeTimestampLabel = src.relativeTimestampLabel,
                         recordType = src.recordType,
-                        verificationLabel = src.verificationLabel
+                        verificationLabel = src.verificationLabel,
+                        sourceCaptureMode = src.sourceCaptureMode
                     )
                 }
                 pushAskStreamEvent(
@@ -1861,7 +2025,28 @@ class SovereignBleHostManager @Inject constructor(
             vaultRevision = syncExporter.currentRevision(),
             timestampMs = System.currentTimeMillis(),
             activeCaptureModeName = cap.captureMode.name,
-            activeCaptureTitle = cap.captureTitle.ifBlank { null }
+            activeCaptureTitle = cap.captureTitle.ifBlank { null },
+            activeRecordingStateName = when (cap.state) {
+                SovereignCaptureState.LISTENING,
+                SovereignCaptureState.SPEECH_DETECTED,
+                SovereignCaptureState.TRAILING_SILENCE -> "RECORDING"
+                SovereignCaptureState.PAUSED_STANDBY,
+                SovereignCaptureState.PLAYBACK_GATED,
+                SovereignCaptureState.AUDIO_SILENCED -> "PAUSED"
+                SovereignCaptureState.WAITING_FOR_USER_ACTION -> "WAITING_FOR_USER_ACTION"
+                SovereignCaptureState.STARTING -> "STARTING"
+                else -> "IDLE"
+            },
+            waitingForUserActionReason = cap.waitingReason,
+            waitingForUserActionModeName = if (cap.state == SovereignCaptureState.WAITING_FOR_USER_ACTION) cap.captureMode.name else null,
+            waitingForUserActionTitle = if (cap.state == SovereignCaptureState.WAITING_FOR_USER_ACTION) cap.captureTitle.ifBlank { null } else null,
+            activeSessionStartedAtMs = cap.startedAtMs.takeIf { it > 0L },
+            micPermissionGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED,
+            lastFinalizedSessionId = sessionManager.completedMeetingSessionId.value,
+            importedIphonePendingCount = segs.count {
+                (it.segment.sourceDeviceId.startsWith("iphone", ignoreCase = true) || it.segment.sessionId.startsWith("ip_")) &&
+                    (it.segment.asrStatus == AsrProcessingStatus.PENDING || it.segment.asrStatus == AsrProcessingStatus.PROCESSING)
+            }
         )
     }
 

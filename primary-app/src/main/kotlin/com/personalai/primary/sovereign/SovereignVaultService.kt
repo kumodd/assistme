@@ -24,9 +24,8 @@ import androidx.lifecycle.lifecycleScope
 import com.personalai.primary.MainActivity
 import com.personalai.primary.audio.AudioPlaybackHelper
 import com.personalai.primary.data.db.CaptureMode
-import com.personalai.primary.data.db.ConversationSessionEntity
-import com.personalai.primary.data.db.ExecutiveIntelligenceDao
-import com.personalai.primary.speaker.MeetingIntelligenceCoordinator
+import com.personalai.protocol.CaptureDeviceType
+import com.personalai.protocol.CaptureModePolicy
 import com.personalai.protocol.RecorderConfigPayload
 import com.personalai.recorder.audio.CompletedSpeechSegment
 import com.personalai.recorder.audio.SegmentCloseReason
@@ -58,12 +57,13 @@ class SovereignVaultService : LifecycleService() {
     @Inject lateinit var stateMachine: SovereignStateMachine
     @Inject lateinit var capturer: SovereignAudioCapturer
     @Inject lateinit var pipelineCoordinator: SovereignPipelineCoordinator
+    @Inject lateinit var ingestionCoordinator: UnifiedAudioIngestionCoordinator
+    @Inject lateinit var sessionManager: AndroidRecordingSessionManager
     @Inject lateinit var sovereignSettingsRepo: SovereignSettingsRepository
     @Inject lateinit var audioPlaybackHelper: AudioPlaybackHelper
-    @Inject lateinit var executiveDao: ExecutiveIntelligenceDao
-    @Inject lateinit var meetingCoordinator: MeetingIntelligenceCoordinator
 
     private var activeSessionId: String? = null
+    private var activeCaptureMode: CaptureMode = CaptureMode.AMBIENT
     private var speechSegmenter: SpeechSegmenter? = null
     private var currentConfig: RecorderConfigPayload = RecorderConfigPayload()
 
@@ -96,29 +96,54 @@ class SovereignVaultService : LifecycleService() {
             ACTION_RESUME -> {
                 lifecycleScope.launch { resumeFromStandby() }
             }
+            ACTION_SWITCH_MODE -> {
+                val newSessionId = intent.getStringExtra(EXTRA_SESSION_ID)?.takeIf { it.isNotBlank() }
+                    ?: "sv_${UUID.randomUUID()}"
+                val modeName = intent.getStringExtra(EXTRA_CAPTURE_MODE)
+                val mode = runCatching { CaptureMode.valueOf(modeName.orEmpty()) }.getOrDefault(CaptureMode.AMBIENT)
+                val title = intent.getStringExtra(EXTRA_CAPTURE_TITLE).orEmpty().trim()
+                val category = intent.getStringExtra(EXTRA_MEETING_CATEGORY).orEmpty().trim()
+                val participantsCsv = intent.getStringExtra(EXTRA_MEETING_PARTICIPANTS_CSV).orEmpty().trim()
+                val consent = intent.getBooleanExtra(EXTRA_CONSENT_CONFIRMED, true)
+                lifecycleScope.launch {
+                    switchModeInPlace(newSessionId, mode, title, category, participantsCsv, consent)
+                }
+            }
             ACTION_START, null -> {
+                val explicitSessionId = intent?.getStringExtra(EXTRA_SESSION_ID)?.takeIf { it.isNotBlank() }
+                    ?: "sv_${UUID.randomUUID()}"
                 val modeName = intent?.getStringExtra(EXTRA_CAPTURE_MODE)
                 val mode = runCatching { CaptureMode.valueOf(modeName.orEmpty()) }.getOrDefault(CaptureMode.AMBIENT)
                 val title = intent?.getStringExtra(EXTRA_CAPTURE_TITLE).orEmpty().trim()
                 val category = intent?.getStringExtra(EXTRA_MEETING_CATEGORY).orEmpty().trim()
                 val participantsCsv = intent?.getStringExtra(EXTRA_MEETING_PARTICIPANTS_CSV).orEmpty().trim()
                 val consent = intent?.getBooleanExtra(EXTRA_CONSENT_CONFIRMED, true) ?: true
-                startSovereignCapture(mode, title, category, participantsCsv, consent)
+                startSovereignCapture(explicitSessionId, mode, title, category, participantsCsv, consent)
             }
         }
         return START_NOT_STICKY
     }
 
     private fun startSovereignCapture(
+        sessionId: String = "sv_${UUID.randomUUID()}",
         captureMode: CaptureMode = CaptureMode.AMBIENT,
         captureTitle: String = "",
         meetingCategory: String = "",
         participantsCsv: String = "",
         consentConfirmed: Boolean = true
     ) {
+        if (!CaptureModePolicy.canAndroidCapture(captureMode.name)) {
+            Log.w(TAG, "Rejected unsupported Android capture mode ${captureMode.name}; stopping service")
+            stopSelf()
+            return
+        }
         val curState = stateMachine.captureSnapshot.value.state
         if (activeSessionId != null && curState.isActiveSession) {
-            if (curState == SovereignCaptureState.PAUSED_STANDBY) {
+            if (activeCaptureMode != captureMode) {
+                lifecycleScope.launch {
+                    switchModeInPlace(sessionId, captureMode, captureTitle, meetingCategory, participantsCsv, consentConfirmed)
+                }
+            } else if (curState == SovereignCaptureState.PAUSED_STANDBY) {
                 lifecycleScope.launch { resumeFromStandby() }
             }
             return
@@ -131,7 +156,7 @@ class SovereignVaultService : LifecycleService() {
             return
         }
 
-        val sessionId = "sv_${UUID.randomUUID()}"
+        val startedAtMs = System.currentTimeMillis()
         stateMachine.dispatch(
             SovereignCaptureEvent.SessionStarting(
                 sessionId = sessionId,
@@ -139,7 +164,8 @@ class SovereignVaultService : LifecycleService() {
                 captureTitle = captureTitle,
                 meetingCategory = meetingCategory,
                 participantsCsv = participantsCsv,
-                consentConfirmed = consentConfirmed
+                consentConfirmed = consentConfirmed,
+                startedAtMs = startedAtMs
             )
         )
 
@@ -165,16 +191,33 @@ class SovereignVaultService : LifecycleService() {
             } else {
                 "Microphone permission or foreground access was denied. Tap Start Listening while Sunbo is open."
             }
-            stateMachine.dispatch(SovereignCaptureEvent.ErrorOccurred(friendly))
+            sessionManager.onForegroundMicBlockedByOs(
+                sessionId = sessionId,
+                mode = captureMode,
+                title = captureTitle,
+                category = meetingCategory,
+                participantsCsv = participantsCsv,
+                consentConfirmed = consentConfirmed,
+                reason = friendly
+            )
             stopSelf()
             return
         } catch (e: Throwable) {
             Log.w(TAG, "Unable to start foreground capture: ${e.message}")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
-                stateMachine.dispatch(SovereignCaptureEvent.ErrorOccurred("Android requires tapping Start Listening while Sunbo is open."))
+            val msg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
+                "Android requires tapping Start Listening while Sunbo is open."
             } else {
-                stateMachine.dispatch(SovereignCaptureEvent.ErrorOccurred("Unable to start live listening. Tap Start Listening again."))
+                "Unable to start live listening. Tap Start Listening again."
             }
+            sessionManager.onForegroundMicBlockedByOs(
+                sessionId = sessionId,
+                mode = captureMode,
+                title = captureTitle,
+                category = meetingCategory,
+                participantsCsv = participantsCsv,
+                consentConfirmed = consentConfirmed,
+                reason = msg
+            )
             stopSelf()
             return
         }
@@ -206,31 +249,16 @@ class SovereignVaultService : LifecycleService() {
 
             currentConfig = svSettings.toRecorderConfig()
             activeSessionId = sessionId
-            val nowMs = System.currentTimeMillis()
+            activeCaptureMode = captureMode
             runCatching {
-                if (captureMode == CaptureMode.MEETING) {
-                    meetingCoordinator.ensureSessionCreatedForMeeting(
-                        sessionId = sessionId,
-                        title = captureTitle.ifBlank { "Meeting" },
-                        category = meetingCategory,
-                        participantsCsv = participantsCsv,
-                        consentConfirmed = consentConfirmed
-                    )
-                } else {
-                    executiveDao.upsertConversationSession(
-                        ConversationSessionEntity(
-                            sessionId = sessionId,
-                            captureMode = captureMode,
-                            title = captureTitle,
-                            category = meetingCategory,
-                            participantsCsv = participantsCsv,
-                            consentConfirmed = consentConfirmed,
-                            preserveAudio = false,
-                            createdAtMs = nowMs,
-                            updatedAtMs = nowMs
-                        )
-                    )
-                }
+                sessionManager.onServiceSessionStarted(
+                    sessionId = sessionId,
+                    mode = captureMode,
+                    title = captureTitle,
+                    category = meetingCategory,
+                    participantsCsv = participantsCsv,
+                    consentConfirmed = consentConfirmed
+                )
             }
             speechSegmenter = SpeechSegmenter(sessionId = sessionId, config = currentConfig)
             segmentChannel = Channel(capacity = 32)
@@ -309,8 +337,9 @@ class SovereignVaultService : LifecycleService() {
                                 // Channel saturated — fallback to IO launch so we never drop speech.
                                 lifecycleScope.launch(Dispatchers.IO) {
                                     runCatching {
-                                        pipelineCoordinator.ingestCapturedSegment(
+                                        ingestionCoordinator.ingestAndroidMicSegment(
                                             segment = completed,
+                                            captureMode = activeCaptureMode,
                                             sampleRateHz = currentConfig.sampleRateHz,
                                             channels = currentConfig.channels
                                         )
@@ -359,12 +388,14 @@ class SovereignVaultService : LifecycleService() {
     }
 
     private fun startSegmentConsumer() {
+        val sessionMode = activeCaptureMode
         segmentConsumerJob?.cancel()
         segmentConsumerJob = lifecycleScope.launch(Dispatchers.IO) {
             for (segment in segmentChannel) {
                 runCatching {
-                    pipelineCoordinator.ingestCapturedSegment(
+                    ingestionCoordinator.ingestAndroidMicSegment(
                         segment = segment,
+                        captureMode = sessionMode,
                         sampleRateHz = currentConfig.sampleRateHz,
                         channels = currentConfig.channels
                     )
@@ -464,8 +495,88 @@ class SovereignVaultService : LifecycleService() {
         startAudioEventCollector(sid)
     }
 
+    private suspend fun switchModeInPlace(
+        newSessionId: String,
+        targetMode: CaptureMode,
+        title: String,
+        category: String,
+        participantsCsv: String,
+        consentConfirmed: Boolean
+    ) {
+        if (!CaptureModePolicy.canAndroidCapture(targetMode.name)) {
+            Log.w(TAG, "Blocked invalid in-place mode switch to $targetMode on Android")
+            return
+        }
+        val prevSessionId = activeSessionId
+        val prevMode = activeCaptureMode
+        if (prevSessionId == null || !stateMachine.captureSnapshot.value.state.isActiveSession) {
+            startSovereignCapture(newSessionId, targetMode, title, category, participantsCsv, consentConfirmed)
+            return
+        }
+        if (prevMode == targetMode && stateMachine.captureSnapshot.value.state == SovereignCaptureState.PAUSED_STANDBY) {
+            resumeFromStandby()
+            return
+        }
+
+        // 1. Finalize old session cleanly without tearing down live microphone FGS
+        audioCollectorJob?.cancel()
+        flushCurrentSegmentSync(SegmentCloseReason.MANUAL_FLUSH)
+        segmentChannel.close()
+        segmentConsumerJob?.join()
+        sessionManager.onServiceSessionFinalized(prevSessionId, prevMode)
+
+        // 2. Start new session ID and metadata on the live service
+        val svSettings = sovereignSettingsRepo.getSettings()
+        if (svSettings.privacyKillSwitch) {
+            stateMachine.dispatch(SovereignCaptureEvent.PrivacyDisabledChanged(true))
+            stopSessionAndSelf()
+            return
+        }
+        currentConfig = svSettings.toRecorderConfig()
+        activeSessionId = newSessionId
+        activeCaptureMode = targetMode
+        val startedAtMs = System.currentTimeMillis()
+        stateMachine.dispatch(
+            SovereignCaptureEvent.SessionStarting(
+                sessionId = newSessionId,
+                captureMode = targetMode,
+                captureTitle = title,
+                meetingCategory = category,
+                participantsCsv = participantsCsv,
+                consentConfirmed = consentConfirmed,
+                startedAtMs = startedAtMs
+            )
+        )
+        runCatching {
+            sessionManager.onServiceSessionStarted(
+                sessionId = newSessionId,
+                mode = targetMode,
+                title = title,
+                category = category,
+                participantsCsv = participantsCsv,
+                consentConfirmed = consentConfirmed
+            )
+        }
+        speechSegmenter = SpeechSegmenter(sessionId = newSessionId, config = currentConfig)
+        segmentChannel = Channel(capacity = 32)
+        startSegmentConsumer()
+
+        val captureRes = capturer.startCapture(currentConfig)
+        if (captureRes.isFailure) {
+            stateMachine.dispatch(
+                SovereignCaptureEvent.ErrorOccurred(captureRes.exceptionOrNull()?.message ?: "Failed switching mode")
+            )
+            stopSessionAndSelf()
+            return
+        }
+        stateMachine.dispatch(SovereignCaptureEvent.ListeningActive)
+        startAudioEventCollector(newSessionId)
+    }
+
     private suspend fun stopSessionAndSelf() {
         if (!stopping.compareAndSet(false, true)) return
+        val finishedSessionId = activeSessionId
+        val finishedMode = activeCaptureMode
         audioCollectorJob?.cancel()
         playbackObserverJob?.cancel()
         settingsObserverJob?.cancel()
@@ -477,7 +588,12 @@ class SovereignVaultService : LifecycleService() {
         segmentChannel.close()
         segmentConsumerJob?.join()
 
+        if (finishedSessionId != null) {
+            sessionManager.onServiceSessionFinalized(finishedSessionId, finishedMode)
+        }
+
         activeSessionId = null
+        activeCaptureMode = CaptureMode.AMBIENT
         speechSegmenter = null
         stateMachine.dispatch(SovereignCaptureEvent.Stopped)
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -486,11 +602,13 @@ class SovereignVaultService : LifecycleService() {
 
     private fun flushCurrentSegmentAsync(reason: SegmentCloseReason) {
         val pending = speechSegmenter?.flush(reason) ?: return
+        val modeSnapshot = activeCaptureMode
         stateMachine.dispatch(SovereignCaptureEvent.SegmentSealed)
         lifecycleScope.launch(Dispatchers.IO) {
             runCatching {
-                pipelineCoordinator.ingestCapturedSegment(
+                ingestionCoordinator.ingestAndroidMicSegment(
                     segment = pending,
+                    captureMode = modeSnapshot,
                     sampleRateHz = currentConfig.sampleRateHz,
                     channels = currentConfig.channels
                 )
@@ -500,11 +618,13 @@ class SovereignVaultService : LifecycleService() {
 
     private suspend fun flushCurrentSegmentSync(reason: SegmentCloseReason) {
         val pending = speechSegmenter?.flush(reason) ?: return
+        val modeSnapshot = activeCaptureMode
         stateMachine.dispatch(SovereignCaptureEvent.SegmentSealed)
         withContext(Dispatchers.IO) {
             runCatching {
-                pipelineCoordinator.ingestCapturedSegment(
+                ingestionCoordinator.ingestAndroidMicSegment(
                     segment = pending,
+                    captureMode = modeSnapshot,
                     sampleRateHz = currentConfig.sampleRateHz,
                     channels = currentConfig.channels
                 )
@@ -621,9 +741,11 @@ class SovereignVaultService : LifecycleService() {
         const val NOTIFICATION_ID = 3001
 
         const val ACTION_START = "com.personalai.primary.sovereign.ACTION_START"
+        const val ACTION_SWITCH_MODE = "com.personalai.primary.sovereign.ACTION_SWITCH_MODE"
         const val ACTION_PAUSE_STANDBY = "com.personalai.primary.sovereign.ACTION_PAUSE_STANDBY"
         const val ACTION_RESUME = "com.personalai.primary.sovereign.ACTION_RESUME"
         const val ACTION_STOP = "com.personalai.primary.sovereign.ACTION_STOP"
+        const val EXTRA_SESSION_ID = "extra_session_id"
         const val EXTRA_CAPTURE_MODE = "extra_capture_mode"
         const val EXTRA_CAPTURE_TITLE = "extra_capture_title"
         const val EXTRA_MEETING_CATEGORY = "extra_meeting_category"
@@ -642,15 +764,76 @@ class SovereignVaultService : LifecycleService() {
             participantsCsv: String = "",
             consentConfirmed: Boolean = true
         ) {
+            startSession(
+                context = context,
+                sessionId = "sv_${UUID.randomUUID()}",
+                captureMode = captureMode,
+                captureTitle = captureTitle,
+                meetingCategory = meetingCategory,
+                participantsCsv = participantsCsv,
+                consentConfirmed = consentConfirmed
+            )
+        }
+
+        fun startSession(
+            context: Context,
+            sessionId: String,
+            captureMode: CaptureMode = CaptureMode.AMBIENT,
+            captureTitle: String = "",
+            meetingCategory: String = "",
+            participantsCsv: String = "",
+            consentConfirmed: Boolean = true
+        ): Result<Unit> {
+            if (!CaptureModePolicy.canAndroidCapture(captureMode.name)) {
+                return Result.failure(
+                    IllegalArgumentException("${captureMode.displayName} is captured on iPhone only.")
+                )
+            }
             val intent = Intent(context, SovereignVaultService::class.java).apply {
                 action = ACTION_START
+                putExtra(EXTRA_SESSION_ID, sessionId)
                 putExtra(EXTRA_CAPTURE_MODE, captureMode.name)
                 putExtra(EXTRA_CAPTURE_TITLE, captureTitle)
                 putExtra(EXTRA_MEETING_CATEGORY, meetingCategory)
                 putExtra(EXTRA_MEETING_PARTICIPANTS_CSV, participantsCsv)
                 putExtra(EXTRA_CONSENT_CONFIRMED, consentConfirmed)
             }
-            context.startForegroundService(intent)
+            return runCatching {
+                context.startForegroundService(intent)
+                Unit
+            }
+        }
+
+        fun switchMode(
+            context: Context,
+            newSessionId: String,
+            captureMode: CaptureMode,
+            captureTitle: String = "",
+            meetingCategory: String = "",
+            participantsCsv: String = "",
+            consentConfirmed: Boolean = true
+        ): Result<Unit> {
+            if (!CaptureModePolicy.canAndroidCapture(captureMode.name)) {
+                return Result.failure(
+                    IllegalArgumentException("${captureMode.displayName} is captured on iPhone only.")
+                )
+            }
+            if (!isServiceRunning) {
+                return startSession(context, newSessionId, captureMode, captureTitle, meetingCategory, participantsCsv, consentConfirmed)
+            }
+            val intent = Intent(context, SovereignVaultService::class.java).apply {
+                action = ACTION_SWITCH_MODE
+                putExtra(EXTRA_SESSION_ID, newSessionId)
+                putExtra(EXTRA_CAPTURE_MODE, captureMode.name)
+                putExtra(EXTRA_CAPTURE_TITLE, captureTitle)
+                putExtra(EXTRA_MEETING_CATEGORY, meetingCategory)
+                putExtra(EXTRA_MEETING_PARTICIPANTS_CSV, participantsCsv)
+                putExtra(EXTRA_CONSENT_CONFIRMED, consentConfirmed)
+            }
+            return runCatching {
+                context.startService(intent)
+                Unit
+            }
         }
 
         fun pauseStandby(context: Context) {

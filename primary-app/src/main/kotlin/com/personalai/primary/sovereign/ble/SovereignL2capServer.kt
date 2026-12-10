@@ -4,9 +4,12 @@ import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothServerSocket
 import android.util.Log
+import com.personalai.primary.data.db.ExecutiveIntelligenceDao
 import com.personalai.primary.data.db.SyncedContentDao
 import com.personalai.primary.security.PrimaryEncryptedAudioStorage
 import com.personalai.primary.sovereign.SovereignVaultSyncExporter
+import com.personalai.primary.sovereign.UnifiedAudioIngestionCoordinator
+import com.personalai.protocol.CaptureModePolicy
 import com.personalai.protocol.SovereignL2capFraming
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -16,18 +19,22 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.FileOutputStream
 import java.security.GeneralSecurityException
 import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
  * Serves GZIP-compressed, AES-256-GCM encrypted Sovereign Vault delta sync bundles and
- * on-demand single-clip WAV playback payloads over BLE L2CAP CoC (with GATT chunk fallback cache).
+ * bidirectional AES-256-GCM WAV audio streams (pull playback + iPhone->Android push ingestion)
+ * over BLE L2CAP CoC (with GATT chunk fallback).
  */
 @Singleton
 class SovereignL2capServer @Inject constructor(
     private val syncExporter: SovereignVaultSyncExporter,
     private val syncedContentDao: SyncedContentDao,
+    private val executiveDao: ExecutiveIntelligenceDao,
+    private val ingestionCoordinator: UnifiedAudioIngestionCoordinator,
     private val audioStorage: PrimaryEncryptedAudioStorage
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -129,6 +136,14 @@ class SovereignL2capServer @Inject constructor(
                                     sessionEncryptionKey = sessionEncryptionKey
                                 )
                             }
+                            is SovereignL2capFraming.Request.PushAudioSegment -> {
+                                handleInboundPushAudioSegment(
+                                    req = req,
+                                    input = input,
+                                    output = output,
+                                    sessionEncryptionKey = sessionEncryptionKey
+                                )
+                            }
                         }
                     }
                 }
@@ -192,6 +207,83 @@ class SovereignL2capServer @Inject constructor(
             cachedPayloadBytes = wav
         }
         wav
+    }
+
+    private suspend fun handleInboundPushAudioSegment(
+        req: SovereignL2capFraming.Request.PushAudioSegment,
+        input: java.io.InputStream,
+        output: java.io.OutputStream,
+        sessionEncryptionKey: ByteArray
+    ) {
+        val meta = ingestionCoordinator.getPendingSegmentMeta(req.segmentId)
+        val conv = executiveDao.getConversationSession(req.sessionId)
+        val resolvedModeName = meta?.captureModeName ?: conv?.captureMode?.name
+        if (resolvedModeName != null && !CaptureModePolicy.canIphoneCapture(resolvedModeName)) {
+            Log.w(TAG, "Rejected L2CAP push for non-iPhone mode=$resolvedModeName session=${req.sessionId}")
+            SovereignL2capFraming.writeStatusLong(output, SovereignL2capFraming.STATUS_UNAUTHORIZED, 0L)
+            return
+        }
+        if (ingestionCoordinator.isSegmentAlreadyCommitted(req.segmentId, req.sha256Hex)) {
+            SovereignL2capFraming.writeStatusLong(output, SovereignL2capFraming.STATUS_ALREADY_COMMITTED, req.totalBytes)
+            return
+        }
+
+        val serverResumeOffset = ingestionCoordinator.getResumeOffsetForPush(
+            sessionId = req.sessionId,
+            segmentId = req.segmentId,
+            expectedTotalBytes = req.totalBytes,
+            expectedShaHex = req.sha256Hex
+        )
+        val effectiveOffset = minOf(serverResumeOffset, req.resumeOffsetBytes.coerceAtLeast(0L))
+        val partFile = audioStorage.getPartFile(req.segmentId)
+        partFile.parentFile?.mkdirs()
+        if (effectiveOffset == 0L && partFile.exists()) {
+            audioStorage.deletePartFile(req.segmentId)
+        }
+
+        SovereignL2capFraming.writeStatusLong(output, SovereignL2capFraming.STATUS_OK, effectiveOffset)
+
+        val receiveRes = runCatching {
+            FileOutputStream(partFile, effectiveOffset > 0L).use { fos ->
+                SovereignL2capFraming.receiveEncryptedPayload(
+                    input = input,
+                    aadContext = "sv_push|${req.sessionId}|${req.segmentId}",
+                    resumeOffsetBytes = effectiveOffset,
+                    sessionEncryptionKey = sessionEncryptionKey,
+                    onChunk = { chunk ->
+                        fos.write(chunk)
+                    }
+                )
+                fos.flush()
+            }
+        }
+        if (receiveRes.isFailure) {
+            Log.w(TAG, "L2CAP push stream failed for ${req.segmentId}: ${receiveRes.exceptionOrNull()?.message}")
+            runCatching {
+                SovereignL2capFraming.writeStatusLong(output, SovereignL2capFraming.STATUS_ERROR, if (partFile.exists()) partFile.length() else 0L)
+            }
+            return
+        }
+
+        val commitRes = ingestionCoordinator.commitStagedPartFile(
+            sessionId = req.sessionId,
+            segmentId = req.segmentId,
+            expectedSha256Hex = req.sha256Hex
+        )
+        commitRes.fold(
+            onSuccess = { resp ->
+                if (resp.verified) {
+                    SovereignL2capFraming.writeStatusLong(output, SovereignL2capFraming.STATUS_OK, req.totalBytes)
+                } else {
+                    SovereignL2capFraming.writeStatusLong(output, SovereignL2capFraming.STATUS_ERROR, 0L)
+                }
+            },
+            onFailure = { err ->
+                Log.w(TAG, "L2CAP push verification failed for ${req.segmentId}: ${err.message}")
+                audioStorage.deletePartFile(req.segmentId)
+                SovereignL2capFraming.writeStatusLong(output, SovereignL2capFraming.STATUS_CHECKSUM_MISMATCH, 0L)
+            }
+        )
     }
 
     private suspend fun loadOrBuildDeltaGzip(sinceRevision: Long, sinceTimestampMs: Long): ByteArray {

@@ -3,11 +3,91 @@ package com.personalai.protocol
 import kotlinx.serialization.Serializable
 
 @Serializable
+enum class CaptureDeviceType {
+    ANDROID,
+    IPHONE
+}
+
+@Serializable
+enum class UnifiedRecordingMode(val displayName: String, val requiredDevice: CaptureDeviceType) {
+    AMBIENT("Ambient", CaptureDeviceType.ANDROID),
+    MEETING("Meeting", CaptureDeviceType.ANDROID),
+    VOICE_JOURNAL("Voice Journal", CaptureDeviceType.IPHONE),
+    QUICK_CAPTURE("Quick Capture", CaptureDeviceType.IPHONE);
+
+    companion object {
+        fun fromWire(raw: String?): UnifiedRecordingMode? {
+            if (raw.isNullOrBlank()) return null
+            return runCatching { valueOf(raw.trim().uppercase()) }.getOrNull()
+        }
+    }
+}
+
+@Serializable
+enum class UnifiedSessionState {
+    IDLE,
+    REQUESTED,
+    WAITING_FOR_USER_ACTION,
+    STARTING,
+    RECORDING,
+    PAUSED,
+    STOPPING,
+    FINALIZING,
+    SAVED_LOCALLY,
+    TRANSFERRING,
+    TRANSFERRED,
+    PROCESSING,
+    COMPLETED,
+    FAILED;
+
+    val isTerminalRecordingState: Boolean
+        get() = this == SAVED_LOCALLY || this == TRANSFERRING || this == TRANSFERRED ||
+            this == PROCESSING || this == COMPLETED || this == FAILED
+
+    fun canResumeRecording(): Boolean = this == PAUSED
+}
+
+@Serializable
+enum class AudioTransferState {
+    NOT_APPLICABLE,
+    QUEUED,
+    TRANSFERRING,
+    PAUSED_RETRY,
+    TRANSFERRED,
+    FAILED
+}
+
+@Serializable
+enum class AudioProcessingState {
+    NONE,
+    PENDING_ASR,
+    PROCESSING,
+    COMPLETED,
+    FAILED
+}
+
+object CaptureModePolicy {
+    fun isDeviceAllowedForNewSession(mode: UnifiedRecordingMode, device: CaptureDeviceType): Boolean =
+        mode.requiredDevice == device
+
+    fun canAndroidCapture(modeName: String?): Boolean {
+        val parsed = UnifiedRecordingMode.fromWire(modeName) ?: return false
+        return parsed.requiredDevice == CaptureDeviceType.ANDROID
+    }
+
+    fun canIphoneCapture(modeName: String?): Boolean {
+        val parsed = UnifiedRecordingMode.fromWire(modeName) ?: return false
+        return parsed.requiredDevice == CaptureDeviceType.IPHONE
+    }
+}
+
+@Serializable
 enum class SovereignCaptureAction {
     START,
     PAUSE_STANDBY,
     RESUME_STANDBY,
-    STOP
+    STOP,
+    SWITCH_MODE
 }
 
 @Serializable
@@ -16,7 +96,19 @@ data class SovereignCaptureControlPayload(
     val captureModeName: String? = null,
     val meetingTitle: String? = null,
     val meetingCategory: String? = null,
-    val participantsCsv: String? = null
+    val participantsCsv: String? = null,
+    val sessionIdHint: String? = null,
+    val protocolVersion: Int = 2
+)
+
+@Serializable
+data class SovereignSwitchCaptureModePayload(
+    val targetModeName: String,
+    val newSessionId: String? = null,
+    val meetingTitle: String? = null,
+    val meetingCategory: String? = null,
+    val participantsCsv: String? = null,
+    val protocolVersion: Int = 2
 )
 
 @Serializable
@@ -82,7 +174,16 @@ data class SovereignLiveStatusPayload(
     val vaultRevision: Long = 0L,
     val timestampMs: Long = 0L,
     val activeCaptureModeName: String? = null,
-    val activeCaptureTitle: String? = null
+    val activeCaptureTitle: String? = null,
+    val activeRecordingStateName: String? = null,
+    val waitingForUserActionReason: String? = null,
+    val waitingForUserActionModeName: String? = null,
+    val waitingForUserActionTitle: String? = null,
+    val activeSessionStartedAtMs: Long? = null,
+    val micPermissionGranted: Boolean = true,
+    val standbyReadyAfterStop: Boolean = false,
+    val lastFinalizedSessionId: String? = null,
+    val importedIphonePendingCount: Int = 0
 )
 
 @Serializable
@@ -144,7 +245,8 @@ data class SovereignCitedSourceDto(
     val speakerLabel: String? = null,
     val relativeTimestampLabel: String? = null,
     val recordType: String? = null,
-    val verificationLabel: String? = null
+    val verificationLabel: String? = null,
+    val sourceCaptureMode: String? = null
 )
 
 @Serializable
@@ -308,7 +410,10 @@ data class RemoteSegmentDto(
     val asrStatusName: String,
     val asrError: String? = null,
     val audioDeleted: Boolean = false,
-    val audioDeletedAtMs: Long? = null
+    val audioDeletedAtMs: Long? = null,
+    val captureModeName: String = "AMBIENT",
+    val sourceDeviceId: String = "sovereign_local",
+    val transferStateName: String = "LOCAL"
 )
 
 @Serializable
@@ -424,7 +529,88 @@ data class RemoteConversationSessionDto(
     val diarizationStatusName: String = "PENDING",
     val diarizationNote: String = "",
     val createdAtMs: Long = 0L,
-    val updatedAtMs: Long = 0L
+    val updatedAtMs: Long = 0L,
+    val captureDeviceName: String = "ANDROID",
+    val sourceDeviceId: String = "sovereign_local",
+    val recordingStateName: String = "COMPLETED",
+    val transferStateName: String = "NOT_APPLICABLE",
+    val processingStateName: String = "COMPLETED",
+    val startTimestampMs: Long = 0L,
+    val endTimestampMs: Long? = null,
+    val userContext: String = ""
+)
+
+@Serializable
+data class IphoneAudioSegmentDescriptor(
+    val segmentId: String,
+    val sessionId: String,
+    val sequenceNumber: Long,
+    val startTimestampMs: Long,
+    val endTimestampMs: Long,
+    val durationMs: Long,
+    val wavSizeBytes: Long,
+    val sha256Checksum: String
+)
+
+@Serializable
+data class RegisterIphoneAudioSessionRequestPayload(
+    val sessionId: String,
+    val captureModeName: String,
+    val sourceDeviceId: String,
+    val title: String = "",
+    val userContext: String = "",
+    val startTimestampMs: Long,
+    val endTimestampMs: Long? = null,
+    val segments: List<IphoneAudioSegmentDescriptor> = emptyList(),
+    val preferL2cap: Boolean = true,
+    val protocolVersion: Int = 2
+)
+
+@Serializable
+data class RegisterIphoneAudioSessionResponsePayload(
+    val sessionId: String,
+    val accepted: Boolean,
+    val transportMode: SyncTransportMode = SyncTransportMode.L2CAP_COC,
+    val l2capPsm: Int? = null,
+    val resumeOffsets: Map<String, Long> = emptyMap(),
+    val alreadyCommittedSegmentIds: List<String> = emptyList(),
+    val message: String = "OK"
+)
+
+@Serializable
+data class PushAudioChunkGattRequestPayload(
+    val sessionId: String,
+    val segmentId: String,
+    val byteOffset: Long,
+    val totalBytes: Long,
+    val sha256Checksum: String,
+    val dataBase64: String,
+    val isLastChunk: Boolean = false
+)
+
+@Serializable
+data class PushAudioChunkGattResponsePayload(
+    val sessionId: String,
+    val segmentId: String,
+    val acceptedBytes: Long,
+    val committed: Boolean = false,
+    val message: String = "OK"
+)
+
+@Serializable
+data class CommitIphoneSegmentRequestPayload(
+    val sessionId: String,
+    val segmentId: String,
+    val expectedSha256: String
+)
+
+@Serializable
+data class CommitIphoneSegmentResponsePayload(
+    val sessionId: String,
+    val segmentId: String,
+    val verified: Boolean,
+    val alreadyCommitted: Boolean = false,
+    val message: String = "OK"
 )
 
 @Serializable

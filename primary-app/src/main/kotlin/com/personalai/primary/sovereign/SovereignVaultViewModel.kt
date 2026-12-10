@@ -106,6 +106,8 @@ data class SovereignVaultUiState(
     val activeAudioBytes: Long = 0L,
     val searchQuery: String = "",
     val languageFilter: String = "ALL",
+    val modeFilter: String = "ALL",
+    val sessionMetadataById: Map<String, ConversationSessionEntity> = emptyMap(),
     val playingSegmentId: String? = null,
     val exportingSegmentId: String? = null,
     val lastExportedAudio: ExportedAudioResult? = null,
@@ -118,7 +120,6 @@ data class SovereignVaultUiState(
     val tasks: List<TaskReminderEntity> = emptyList(),
     val memories: List<MemoryItemEntity> = emptyList(),
     val selectedCaptureMode: CaptureMode = CaptureMode.AMBIENT,
-    val pendingQuickCaptureSessionId: String? = null,
     val completedMeetingSessionId: String? = null,
     val recentMeetings: List<ConversationSessionEntity> = emptyList(),
     val voiceProfiles: List<VoiceProfileEntity> = emptyList(),
@@ -158,7 +159,8 @@ class SovereignVaultViewModel @Inject constructor(
     private val deviceTierManager: DeviceTierManager,
     private val localModelRegistry: LocalModelRegistry,
     private val bleHostManager: SovereignBleHostManager,
-    private val syncExporter: SovereignVaultSyncExporter
+    private val syncExporter: SovereignVaultSyncExporter,
+    private val sessionManager: AndroidRecordingSessionManager
 ) : ViewModel() {
 
     val liveMeterFlow: StateFlow<SovereignLiveMeter> = stateMachine.liveMeter
@@ -167,6 +169,7 @@ class SovereignVaultViewModel @Inject constructor(
     private val _permissions = MutableStateFlow(readPermissions())
     private val _searchQuery = MutableStateFlow("")
     private val _languageFilter = MutableStateFlow("ALL")
+    private val _modeFilter = MutableStateFlow("ALL")
     private val _memoryVaultFilter = MutableStateFlow(MemoryVaultFilter.ACTIVE)
     private val _memorySearchQuery = MutableStateFlow("")
     private val _selectedMemoryCategory = MutableStateFlow<MemoryCategory?>(null)
@@ -178,13 +181,11 @@ class SovereignVaultViewModel @Inject constructor(
     private val _highlightedTranscriptId = MutableStateFlow<String?>(null)
     private val _localAiNotice = MutableStateFlow<String?>(null)
     private val _aiBrief = MutableStateFlow<String?>(null)
-    private val _isGeneratingBrief = MutableStateFlow(false)
+    private val _isGeneratingBrief = MutableStateFlow<Boolean>(false)
     private val _exportingSegmentId = MutableStateFlow<String?>(null)
     private val _lastExportedAudio = MutableStateFlow<ExportedAudioResult?>(null)
     private val _storageNotice = MutableStateFlow<String?>(null)
     private val _selectedCaptureMode = MutableStateFlow(CaptureMode.AMBIENT)
-    private val _pendingQuickCaptureSessionId = MutableStateFlow<String?>(null)
-    private val _completedMeetingSessionId = MutableStateFlow<String?>(null)
 
     private var memorySearchJob: Job? = null
     private var activeAskJob: Job? = null
@@ -201,15 +202,26 @@ class SovereignVaultViewModel @Inject constructor(
         .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), SecondMindInsightsSnapshot())
 
+    private val sessionsMapFlow: StateFlow<Map<String, ConversationSessionEntity>> =
+        executiveDao.observeRecentConversations(250)
+            .combine(_selectedCaptureMode) { sessions, _ -> sessions.associateBy { it.sessionId } }
+            .flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyMap())
+
     private val filteredSegmentsFlow = combine(
         syncedContentDao.observeSegmentsWithTranscripts(300),
         _searchQuery.debounce(110L),
-        _languageFilter
-    ) { list, q, lang ->
+        _languageFilter,
+        _modeFilter,
+        sessionsMapFlow
+    ) { list, q, lang, modeFilter, sessionMap ->
         val query = q.trim()
         list.filter { item ->
             val seg = item.segment
             val tr = item.transcript
+            val conv = sessionMap[seg.sessionId]
+            val segMode = conv?.captureMode ?: seg.captureMode
+            val segDev = conv?.captureDevice ?: if (seg.sourceDeviceId.startsWith("iphone", ignoreCase = true) || seg.sessionId.startsWith("ip_")) "IPHONE" else "ANDROID"
             val langOk = when (lang) {
                 "EN" -> tr?.language?.startsWith("en", ignoreCase = true) == true
                 "HI" -> tr?.language?.startsWith("hi", ignoreCase = true) == true
@@ -218,10 +230,19 @@ class SovereignVaultViewModel @Inject constructor(
                 "PENDING" -> seg.asrStatus == AsrProcessingStatus.PENDING || seg.asrStatus == AsrProcessingStatus.PROCESSING
                 else -> true
             }
+            val modeOk = when (modeFilter) {
+                "AMBIENT" -> segMode == CaptureMode.AMBIENT
+                "MEETING" -> segMode == CaptureMode.MEETING
+                "VOICE_JOURNAL" -> segMode == CaptureMode.VOICE_JOURNAL
+                "QUICK_CAPTURE" -> segMode == CaptureMode.QUICK_CAPTURE
+                "IPHONE" -> segDev.equals("IPHONE", ignoreCase = true)
+                else -> true
+            }
             val queryOk = query.isEmpty() ||
                 tr?.text?.contains(query, ignoreCase = true) == true ||
+                conv?.title?.contains(query, ignoreCase = true) == true ||
                 "#${seg.sequenceNumber}".contains(query, ignoreCase = true)
-            langOk && queryOk
+            langOk && modeOk && queryOk
         }
     }
         .flowOn(Dispatchers.Default)
@@ -298,6 +319,8 @@ class SovereignVaultViewModel @Inject constructor(
         syncedContentDao.observeActiveAudioBytes(),
         _searchQuery,
         _languageFilter,
+        _modeFilter,
+        sessionsMapFlow,
         audioPlaybackHelper.playingSegmentId,
         _exportingSegmentId,
         _lastExportedAudio,
@@ -308,6 +331,8 @@ class SovereignVaultViewModel @Inject constructor(
         val filtered = v[0] as List<SegmentWithTranscript>
         @Suppress("UNCHECKED_CAST")
         val rawAll = v[1] as List<SegmentWithTranscript>
+        @Suppress("UNCHECKED_CAST")
+        val sessionMap = v[9] as Map<String, ConversationSessionEntity>
         AudioBundle(
             filtered = filtered,
             spokenIds = rawAll.mapNotNull { it.transcript?.transcriptId }.toSet(),
@@ -318,11 +343,13 @@ class SovereignVaultViewModel @Inject constructor(
             activeAudioBytes = v[5] as Long,
             searchQuery = v[6] as String,
             languageFilter = v[7] as String,
-            playingSegId = v[8] as String?,
-            exportingSegId = v[9] as String?,
-            lastExported = v[10] as ExportedAudioResult?,
-            storageNotice = v[11] as String?,
-            highlightedTrId = v[12] as String?
+            modeFilter = v[8] as String,
+            sessionMetadataById = sessionMap,
+            playingSegId = v[10] as String?,
+            exportingSegId = v[11] as String?,
+            lastExported = v[12] as ExportedAudioResult?,
+            storageNotice = v[13] as String?,
+            highlightedTrId = v[14] as String?
         )
     }
 
@@ -414,24 +441,21 @@ class SovereignVaultViewModel @Inject constructor(
 
     private val captureModeBundleFlow = combine(
         _selectedCaptureMode,
-        _pendingQuickCaptureSessionId,
-        _completedMeetingSessionId,
+        sessionManager.completedMeetingSessionId,
         executiveDao.observeSessionsByMode(CaptureMode.MEETING, 25),
         speakerMeetingDao.observeVoiceProfiles(),
         graphCountsFlow
     ) { vals ->
         val mode = vals[0] as CaptureMode
-        val pendingQcId = vals[1] as String?
-        val completedMeetingId = vals[2] as String?
+        val completedMeetingId = vals[1] as String?
         @Suppress("UNCHECKED_CAST")
-        val meetings = vals[3] as List<ConversationSessionEntity>
+        val meetings = vals[2] as List<ConversationSessionEntity>
         @Suppress("UNCHECKED_CAST")
-        val profiles = vals[4] as List<VoiceProfileEntity>
+        val profiles = vals[3] as List<VoiceProfileEntity>
         @Suppress("UNCHECKED_CAST")
-        val triple = vals[5] as Triple<Int, Int, ExecutiveCountsSnapshot>
+        val triple = vals[4] as Triple<Int, Int, ExecutiveCountsSnapshot>
         MeetingAndModeBundle(
             selectedMode = mode,
-            pendingQuickSessionId = pendingQcId,
             completedMeetingSessionId = completedMeetingId,
             meetings = meetings,
             profiles = profiles,
@@ -499,6 +523,8 @@ class SovereignVaultViewModel @Inject constructor(
             activeAudioBytes = audB.activeAudioBytes,
             searchQuery = audB.searchQuery,
             languageFilter = audB.languageFilter,
+            modeFilter = audB.modeFilter,
+            sessionMetadataById = audB.sessionMetadataById,
             playingSegmentId = audB.playingSegId,
             exportingSegmentId = audB.exportingSegId,
             lastExportedAudio = audB.lastExported,
@@ -511,7 +537,6 @@ class SovereignVaultViewModel @Inject constructor(
             tasks = memB.tasks,
             memories = memB.memories,
             selectedCaptureMode = modeBundle.selectedMode,
-            pendingQuickCaptureSessionId = modeBundle.pendingQuickSessionId,
             completedMeetingSessionId = modeBundle.completedMeetingSessionId,
             recentMeetings = modeBundle.meetings,
             voiceProfiles = modeBundle.profiles,
@@ -629,8 +654,12 @@ class SovereignVaultViewModel @Inject constructor(
         Uri.parse("package:${context.packageName}")
     )
 
-    // --- Sovereign Live Capture Controls ---
+    // --- Sovereign Live Capture Controls (Ambient & Meeting ONLY on Android) ---
     fun setSelectedCaptureMode(mode: CaptureMode) {
+        if (!sessionManager.isModeAllowedOnAndroid(mode)) {
+            _storageNotice.value = "${mode.displayName} captures on iPhone only."
+            return
+        }
         _selectedCaptureMode.value = mode
     }
 
@@ -642,61 +671,74 @@ class SovereignVaultViewModel @Inject constructor(
         consentConfirmed: Boolean = true
     ) {
         refreshPermissions()
+        if (!sessionManager.isModeAllowedOnAndroid(captureMode)) {
+            _storageNotice.value = "${captureMode.displayName} records on iPhone mic only."
+            return
+        }
         if (!_permissions.value.hasMicPermission) {
             stateMachine.dispatch(SovereignCaptureEvent.ErrorOccurred("Grant Microphone permission first."))
             return
         }
-        stateMachine.clearError()
         _selectedCaptureMode.value = captureMode
-        _completedMeetingSessionId.value = null
-        SovereignVaultService.start(
-            context = context,
+        sessionManager.startOrRequestSession(
             captureMode = captureMode,
-            captureTitle = title.trim(),
-            meetingCategory = meetingCategory.trim(),
-            participantsCsv = participantsCsv.trim(),
+            title = title,
+            category = meetingCategory,
+            participantsCsv = participantsCsv,
             consentConfirmed = consentConfirmed
-        )
+        ).onFailure { err ->
+            _storageNotice.value = err.message ?: "Unable to start recording."
+        }
     }
 
-    fun pauseStandby() = SovereignVaultService.pauseStandby(context)
-    fun resumeStandby() = SovereignVaultService.resumeStandby(context)
-    fun stopListening() {
-        val snap = stateMachine.captureSnapshot.value
-        if (snap.captureMode == CaptureMode.QUICK_CAPTURE && snap.sessionId != null) {
-            _pendingQuickCaptureSessionId.value = snap.sessionId
-        } else if (snap.captureMode == CaptureMode.MEETING && snap.sessionId != null) {
-            val sid = snap.sessionId
-            _completedMeetingSessionId.value = sid
-            viewModelScope.launch(Dispatchers.IO) {
-                delay(1_200L)
-                runCatching { pipelineCoordinator.drainPendingQueue() }
-                runCatching { meetingCoordinator.runSessionDiarization(sid) }
-            }
+    fun switchMode(
+        targetMode: CaptureMode,
+        title: String = "",
+        meetingCategory: String = "",
+        participantsCsv: String = "",
+        consentConfirmed: Boolean = true
+    ) {
+        refreshPermissions()
+        if (!sessionManager.isModeAllowedOnAndroid(targetMode)) {
+            _storageNotice.value = "${targetMode.displayName} records on iPhone mic only."
+            return
         }
-        SovereignVaultService.stop(context)
+        _selectedCaptureMode.value = targetMode
+        sessionManager.switchMode(
+            targetMode = targetMode,
+            title = title,
+            category = meetingCategory,
+            participantsCsv = participantsCsv,
+            consentConfirmed = consentConfirmed
+        ).onFailure { err ->
+            _storageNotice.value = err.message ?: "Unable to switch mode."
+        }
+    }
+
+    fun armPendingOrStart() {
+        refreshPermissions()
+        if (!_permissions.value.hasMicPermission) {
+            stateMachine.dispatch(SovereignCaptureEvent.ErrorOccurred("Grant Microphone permission first."))
+            return
+        }
+        sessionManager.armPendingSessionFromForeground()
+            .onFailure { err -> _storageNotice.value = err.message }
+    }
+
+    fun pauseStandby() {
+        sessionManager.pauseSession()
+    }
+
+    fun resumeStandby() {
+        sessionManager.resumeSession()
+    }
+
+    fun stopListening() {
+        sessionManager.stopSession()
     }
 
     fun dismissCompletedMeetingBanner() {
-        _completedMeetingSessionId.value = null
-    }
-
-    fun reclassifyQuickCaptureSession(sessionId: String, targetMode: CaptureMode, title: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            executiveDao.updateConversationSessionClassification(
-                sessionId = sessionId,
-                captureMode = targetMode,
-                title = title.trim(),
-                preserveAudio = targetMode == CaptureMode.MEETING,
-                updatedAtMs = System.currentTimeMillis()
-            )
-            _pendingQuickCaptureSessionId.value = null
-            _storageNotice.value = "Saved capture as ${targetMode.displayName}."
-        }
-    }
-
-    fun dismissQuickCaptureClassification() {
-        _pendingQuickCaptureSessionId.value = null
+        sessionManager.dismissCompletedMeetingBanner()
     }
 
     fun clearCaptureError() = stateMachine.clearError()
@@ -789,6 +831,7 @@ class SovereignVaultViewModel @Inject constructor(
     // --- Audio Playback, Export, Retention & Filters ---
     fun setSearchQuery(q: String) { _searchQuery.value = q }
     fun setLanguageFilter(f: String) { _languageFilter.value = f }
+    fun setModeFilter(f: String) { _modeFilter.value = f }
     fun highlightTranscript(id: String?) { _highlightedTranscriptId.value = id }
     fun toggleAudioPlayback(segment: SyncedSegmentEntity) = audioPlaybackHelper.togglePlayback(segment)
 
@@ -1112,6 +1155,8 @@ class SovereignVaultViewModel @Inject constructor(
         val activeAudioBytes: Long,
         val searchQuery: String,
         val languageFilter: String,
+        val modeFilter: String,
+        val sessionMetadataById: Map<String, ConversationSessionEntity>,
         val playingSegId: String?,
         val exportingSegId: String?,
         val lastExported: ExportedAudioResult?,
@@ -1156,7 +1201,6 @@ class SovereignVaultViewModel @Inject constructor(
 
     private data class MeetingAndModeBundle(
         val selectedMode: CaptureMode,
-        val pendingQuickSessionId: String?,
         val completedMeetingSessionId: String?,
         val meetings: List<ConversationSessionEntity>,
         val profiles: List<VoiceProfileEntity>,

@@ -156,8 +156,8 @@ fun SovereignVaultShell(
     onStartListening: () -> Unit,
     onSelectCaptureMode: (CaptureMode) -> Unit = {},
     onStartListeningWithMode: (CaptureMode, String, String, String, Boolean) -> Unit = { _, _, _, _, _ -> onStartListening() },
-    onReclassifyQuickCapture: (String, CaptureMode, String) -> Unit = { _, _, _ -> },
-    onDismissQuickCapturePrompt: () -> Unit = {},
+    onSwitchCaptureMode: (CaptureMode, String, String, String, Boolean) -> Unit = { _, _, _, _, _ -> },
+    onArmPendingCapture: () -> Unit = onStartListening,
     onDismissCompletedMeeting: () -> Unit = {},
     onOpenMeetingDetail: (String) -> Unit = {},
     onOpenVoiceProfiles: () -> Unit = {},
@@ -181,6 +181,7 @@ fun SovereignVaultShell(
     onRetryAllFailedAsr: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onLanguageFilterChange: (String) -> Unit,
+    onModeFilterChange: (String) -> Unit = {},
     onToggleAudioPlayback: (SyncedSegmentEntity) -> Unit,
     onDownloadSpecificChunk: (SyncedSegmentEntity) -> Unit,
     onShareExportedAudio: (ExportedAudioResult) -> Unit,
@@ -515,6 +516,8 @@ fun SovereignVaultShell(
                     onRequestPermissions = onRequestPermissions,
                     onSelectCaptureMode = onSelectCaptureMode,
                     onStartListening = onStartListeningWithMode,
+                    onSwitchCaptureMode = onSwitchCaptureMode,
+                    onArmPendingCapture = onArmPendingCapture,
                     onDismissCompletedMeeting = onDismissCompletedMeeting,
                     onOpenMeetingDetail = onOpenMeetingDetail,
                     onOpenVoiceProfiles = onOpenVoiceProfiles,
@@ -618,6 +621,7 @@ fun SovereignVaultShell(
                     playbackProgressFlow = playbackProgressFlow,
                     onSearchQueryChange = onSearchQueryChange,
                     onLanguageFilterChange = onLanguageFilterChange,
+                    onModeFilterChange = onModeFilterChange,
                     onToggleAudioPlayback = onToggleAudioPlayback,
                     onDownloadSpecificChunk = onDownloadSpecificChunk,
                     onDeleteSpecificChunkAudio = onDeleteSpecificChunkAudio,
@@ -701,56 +705,6 @@ fun SovereignVaultShell(
             }
         )
     }
-
-    uiState.pendingQuickCaptureSessionId?.let { pendingSessionId ->
-        var qcTitle by remember(pendingSessionId) { mutableStateOf(uiState.capture.captureTitle) }
-        var qcMode by remember(pendingSessionId) { mutableStateOf(CaptureMode.VOICE_JOURNAL) }
-        AlertDialog(
-            onDismissRequest = onDismissQuickCapturePrompt,
-            containerColor = SecondMindColors.CardSurface,
-            title = { Text("Classify Quick Capture") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        "Save this recording as a Voice Journal note, Meeting, or General Memory.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = SecondMindColors.SecondaryInk
-                    )
-                    OutlinedTextField(
-                        value = qcTitle,
-                        onValueChange = { qcTitle = it },
-                        label = { Text("Optional title or context") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        listOf(
-                            CaptureMode.VOICE_JOURNAL to "Voice Note",
-                            CaptureMode.MEETING to "Meeting",
-                            CaptureMode.AMBIENT to "Memory"
-                        ).forEach { (mode, label) ->
-                            FilterChip(
-                                selected = qcMode == mode,
-                                onClick = { qcMode = mode },
-                                label = { Text(label, maxLines = 1) }
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    onReclassifyQuickCapture(pendingSessionId, qcMode, qcTitle)
-                }) { Text("Save") }
-            },
-            dismissButton = {
-                TextButton(onClick = onDismissQuickCapturePrompt) { Text("Keep Quick Capture") }
-            }
-        )
-    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -761,6 +715,8 @@ private fun SovereignLiveTab(
     onRequestPermissions: () -> Unit,
     onSelectCaptureMode: (CaptureMode) -> Unit,
     onStartListening: (CaptureMode, String, String, String, Boolean) -> Unit,
+    onSwitchCaptureMode: (CaptureMode, String, String, String, Boolean) -> Unit,
+    onArmPendingCapture: () -> Unit,
     onDismissCompletedMeeting: () -> Unit,
     onOpenMeetingDetail: (String) -> Unit,
     onOpenVoiceProfiles: () -> Unit,
@@ -857,6 +813,7 @@ private fun SovereignLiveTab(
                         Text(
                             text = when (cap.state) {
                                 SovereignCaptureState.IDLE -> "Ready to Listen"
+                                SovereignCaptureState.WAITING_FOR_USER_ACTION -> "Tap to Arm Android Mic"
                                 SovereignCaptureState.SPEECH_DETECTED -> "Capturing Speech"
                                 SovereignCaptureState.LISTENING -> "Listening (Silero VAD)"
                                 SovereignCaptureState.TRAILING_SILENCE -> "Sealing Speech Clip..."
@@ -913,6 +870,30 @@ private fun SovereignLiveTab(
                 }
             }
 
+            if (!cap.waitingReason.isNullOrBlank() && cap.state == SovereignCaptureState.WAITING_FOR_USER_ACTION) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = SecondMindColors.AmberHighlight.copy(alpha = 0.14f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            cap.waitingReason,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SecondMindColors.PrimaryInk
+                        )
+                        SoftPillButton(
+                            text = "Tap to Start ${cap.captureMode.displayName}",
+                            icon = Icons.Default.Mic,
+                            containerColor = SecondMindColors.HeroCoral,
+                            contentColor = Color.White,
+                            onClick = onArmPendingCapture,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
+
             if (!hasMic) {
                 SoftPillButton(
                     text = "Grant Microphone Permission",
@@ -929,26 +910,32 @@ private fun SovereignLiveTab(
                 var meetingConsentChecked by rememberSaveable { mutableStateOf(true) }
 
                 val modeChoices = listOf(
-                    CaptureMode.AMBIENT to "Ambient",
-                    CaptureMode.MEETING to "Meeting",
-                    CaptureMode.VOICE_JOURNAL to "Voice Journal",
-                    CaptureMode.QUICK_CAPTURE to "Quick Capture"
+                    CaptureMode.AMBIENT to "Ambient (Android)",
+                    CaptureMode.MEETING to "Meeting (Android)"
                 )
-                FlowRow(
+                val activeAndroidMode = if (uiState.selectedCaptureMode == CaptureMode.MEETING) {
+                    CaptureMode.MEETING
+                } else {
+                    CaptureMode.AMBIENT
+                }
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                    maxItemsInEachRow = 2
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     modeChoices.forEach { (mode, label) ->
                         FilterChip(
-                            selected = uiState.selectedCaptureMode == mode,
+                            selected = activeAndroidMode == mode,
                             onClick = { onSelectCaptureMode(mode) },
                             label = { Text(label, maxLines = 1, style = MaterialTheme.typography.labelSmall) },
                             modifier = Modifier.weight(1f)
                         )
                     }
                 }
+                Text(
+                    "Voice Journal & Quick Capture record from iPhone mic and sync securely over Bluetooth.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SecondMindColors.MutedText
+                )
                 if (uiState.selectedCaptureMode == CaptureMode.MEETING) {
                     OutlinedTextField(
                         value = captureTitleDraft,
@@ -1021,32 +1008,14 @@ private fun SovereignLiveTab(
                             color = SecondMindColors.SecondaryInk
                         )
                     }
-                } else if (uiState.selectedCaptureMode != CaptureMode.AMBIENT) {
-                    OutlinedTextField(
-                        value = captureTitleDraft,
-                        onValueChange = { captureTitleDraft = it },
-                        label = {
-                            Text(
-                                if (uiState.selectedCaptureMode == CaptureMode.VOICE_JOURNAL) {
-                                    "Voice Journal note context (optional)"
-                                } else {
-                                    "Quick Capture context (optional)"
-                                }
-                            )
-                        },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
                 }
                 val startButtonLabel = when {
                     uiState.sovereignSettings.privacyKillSwitch -> "Privacy Kill-Switch Active"
-                    uiState.selectedCaptureMode == CaptureMode.MEETING -> "Start Meeting Recording"
-                    uiState.selectedCaptureMode == CaptureMode.VOICE_JOURNAL -> "Record Voice Journal"
-                    uiState.selectedCaptureMode == CaptureMode.QUICK_CAPTURE -> "Start Quick Capture"
-                    else -> "Start Listening & Processing"
+                    activeAndroidMode == CaptureMode.MEETING -> "Start Meeting Recording"
+                    else -> "Start Ambient Listening"
                 }
                 val canStartNow = !uiState.sovereignSettings.privacyKillSwitch &&
-                    (uiState.selectedCaptureMode != CaptureMode.MEETING || meetingConsentChecked)
+                    (activeAndroidMode != CaptureMode.MEETING || meetingConsentChecked)
                 SoftPillButton(
                     text = startButtonLabel,
                     icon = Icons.Default.Mic,
@@ -1055,32 +1024,49 @@ private fun SovereignLiveTab(
                     contentColor = Color.White,
                     onClick = {
                         val title = captureTitleDraft.trim()
-                        val cat = if (uiState.selectedCaptureMode == CaptureMode.MEETING) meetingCategoryDraft else ""
-                        val parts = if (uiState.selectedCaptureMode == CaptureMode.MEETING) meetingParticipantsDraft.trim() else ""
-                        val consent = if (uiState.selectedCaptureMode == CaptureMode.MEETING) meetingConsentChecked else true
-                        onStartListening(uiState.selectedCaptureMode, title, cat, parts, consent)
+                        val cat = if (activeAndroidMode == CaptureMode.MEETING) meetingCategoryDraft else ""
+                        val parts = if (activeAndroidMode == CaptureMode.MEETING) meetingParticipantsDraft.trim() else ""
+                        val consent = if (activeAndroidMode == CaptureMode.MEETING) meetingConsentChecked else true
+                        onStartListening(activeAndroidMode, title, cat, parts, consent)
                         if (title.isNotEmpty()) captureTitleDraft = ""
                     },
                     modifier = Modifier.fillMaxWidth()
                 )
             } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        SoftPillButton(
+                            text = if (isPaused) "Resume Mic" else "Pause Mic",
+                            icon = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                            onClick = { if (isPaused) onResumeStandby() else onPauseStandby() },
+                            modifier = Modifier.weight(1f)
+                        )
+                        SoftPillButton(
+                            text = "Stop",
+                            icon = Icons.Default.Stop,
+                            containerColor = SecondMindColors.HeroCoralSoft,
+                            contentColor = SecondMindColors.CoralAlert,
+                            onClick = onRequestStopListening,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    val nextSwitchMode = if (cap.captureMode == CaptureMode.MEETING) CaptureMode.AMBIENT else CaptureMode.MEETING
                     SoftPillButton(
-                        text = if (isPaused) "Resume Mic" else "Pause Mic",
-                        icon = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
-                        onClick = { if (isPaused) onResumeStandby() else onPauseStandby() },
-                        modifier = Modifier.weight(1f)
-                    )
-                    SoftPillButton(
-                        text = "Stop",
-                        icon = Icons.Default.Stop,
-                        containerColor = SecondMindColors.HeroCoralSoft,
-                        contentColor = SecondMindColors.CoralAlert,
-                        onClick = onRequestStopListening,
-                        modifier = Modifier.weight(1f)
+                        text = "Switch to ${nextSwitchMode.displayName} (New Session)",
+                        compact = true,
+                        onClick = {
+                            onSwitchCaptureMode(
+                                nextSwitchMode,
+                                if (nextSwitchMode == CaptureMode.MEETING) "Meeting" else "",
+                                "General",
+                                "",
+                                true
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
             }
@@ -1619,6 +1605,7 @@ private fun SovereignAudioTab(
     playbackProgressFlow: StateFlow<Float>,
     onSearchQueryChange: (String) -> Unit,
     onLanguageFilterChange: (String) -> Unit,
+    onModeFilterChange: (String) -> Unit,
     onToggleAudioPlayback: (SyncedSegmentEntity) -> Unit,
     onDownloadSpecificChunk: (SyncedSegmentEntity) -> Unit,
     onDeleteSpecificChunkAudio: (SyncedSegmentEntity) -> Unit,
@@ -1728,6 +1715,37 @@ private fun SovereignAudioTab(
                 }
             }
 
+            Row(
+                modifier = Modifier
+                    .padding(top = 6.dp)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf(
+                    "ALL" to "All Modes",
+                    "AMBIENT" to "Ambient",
+                    "MEETING" to "Meetings",
+                    "IPHONE" to "iPhone Sync",
+                    "VOICE_JOURNAL" to "Journal (Hist/iOS)",
+                    "QUICK_CAPTURE" to "Quick (Hist/iOS)"
+                ).forEach { (key, label) ->
+                    FilterChip(
+                        selected = uiState.modeFilter == key,
+                        onClick = { onModeFilterChange(key) },
+                        colors = chipColors,
+                        border = null,
+                        shape = RoundedCornerShape(50),
+                        label = {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1
+                            )
+                        }
+                    )
+                }
+            }
+
             FlowRow(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1773,7 +1791,7 @@ private fun SovereignAudioTab(
 
         if (uiState.segmentsWithTranscripts.isEmpty()) {
             item {
-                val hasFilters = uiState.searchQuery.isNotBlank() || uiState.languageFilter != "ALL"
+                val hasFilters = uiState.searchQuery.isNotBlank() || uiState.languageFilter != "ALL" || uiState.modeFilter != "ALL"
                 MindSurfaceCard {
                     if (uiState.totalSyncedCount > 0 && hasFilters) {
                         Text("No clips match your current filter.", fontWeight = FontWeight.SemiBold, color = SecondMindColors.PrimaryInk)
@@ -1783,6 +1801,7 @@ private fun SovereignAudioTab(
                             onClick = {
                                 onSearchQueryChange("")
                                 onLanguageFilterChange("ALL")
+                                onModeFilterChange("ALL")
                             }
                         )
                     } else {
@@ -1809,6 +1828,22 @@ private fun SovereignAudioTab(
                 val isPlaying = uiState.playingSegmentId == seg.segmentId
                 val isExporting = uiState.exportingSegmentId == seg.segmentId
                 val isHighlighted = tr != null && tr.transcriptId == uiState.highlightedTranscriptId
+                val convSession = uiState.sessionMetadataById[seg.sessionId]
+                val effectiveMode = convSession?.captureMode ?: seg.captureMode
+                val isFromIphone = convSession?.captureDevice.equals("IPHONE", ignoreCase = true) ||
+                    seg.sourceDeviceId.startsWith("iphone", ignoreCase = true) ||
+                    seg.sessionId.startsWith("ip_")
+                val modeOriginLabel = buildString {
+                    append(effectiveMode.displayName)
+                    append(" • ")
+                    append(
+                        when {
+                            isFromIphone -> "iPhone"
+                            effectiveMode == CaptureMode.VOICE_JOURNAL || effectiveMode == CaptureMode.QUICK_CAPTURE -> "Historical"
+                            else -> "Android"
+                        }
+                    )
+                }
 
                 MindSurfaceCard(
                     containerColor = if (isHighlighted) SecondMindColors.BlueSoftContainer else SecondMindColors.CardSurface,
@@ -1828,10 +1863,11 @@ private fun SovereignAudioTab(
                                 maxLines = 1
                             )
                             Text(
-                                text = formatter.format(Date(seg.startTimestampMs)),
+                                text = "${formatter.format(Date(seg.startTimestampMs))} • $modeOriginLabel",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = SecondMindColors.MutedText,
-                                maxLines = 1
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {

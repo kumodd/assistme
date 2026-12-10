@@ -15,6 +15,9 @@ public final class AppEnvironment {
     public let mirrorStore: SovereignMirrorStore
     public let bleManager: SovereignBleCentralManager
     public let audioPlayer: RemoteAudioPlayer
+    public let iosAudioDb: IosAudioSessionDatabase
+    public let iosRecorder: IosRecordingSessionManager
+    public let iosTransferManager: IphoneAudioTransferManager
     public let controller: RemoteSovereignController
 
     public init() {
@@ -41,17 +44,35 @@ public final class AppEnvironment {
 
         let ble = SovereignBleCentralManager(credentialsStore: credentials)
         let player = RemoteAudioPlayer()
+        let audioDb: IosAudioSessionDatabase
+        do {
+            audioDb = try IosAudioSessionDatabase()
+        } catch {
+            audioDb = try! IosAudioSessionDatabase(inMemory: true)
+        }
+        let recorder = IosRecordingSessionManager(database: audioDb)
+        let transferManager = IphoneAudioTransferManager(
+            database: audioDb,
+            recordingManager: recorder,
+            bleManager: ble,
+            credentialsStore: credentials
+        )
         let ctrl = RemoteSovereignController(
             credentialsStore: credentials,
             mirrorStore: store,
             bleManager: ble,
-            audioPlayer: player
+            audioPlayer: player,
+            iosRecorder: recorder,
+            iosTransferManager: transferManager
         )
 
         self.credentialsStore = credentials
         self.mirrorStore = store
         self.bleManager = ble
         self.audioPlayer = player
+        self.iosAudioDb = audioDb
+        self.iosRecorder = recorder
+        self.iosTransferManager = transferManager
         self.controller = ctrl
     }
 

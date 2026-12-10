@@ -473,4 +473,40 @@ final class SunboProtocolTests: XCTestCase {
         XCTAssertTrue(SovereignL2capFraming.verifyDeltaBundleSha256(plainJsonData: payload, expectedSha256Hex: sha))
         XCTAssertFalse(SovereignL2capFraming.verifyDeltaBundleSha256(plainJsonData: payload + Data([0x20]), expectedSha256Hex: sha))
     }
+
+    func testDeviceModePolicyAndPushAudioAuthFraming() throws {
+        XCTAssertTrue(CaptureModePolicy.isDeviceAllowedForNewSession(mode: .ambient, device: .android))
+        XCTAssertTrue(CaptureModePolicy.isDeviceAllowedForNewSession(mode: .meeting, device: .android))
+        XCTAssertFalse(CaptureModePolicy.isDeviceAllowedForNewSession(mode: .voiceJournal, device: .android))
+        XCTAssertFalse(CaptureModePolicy.isDeviceAllowedForNewSession(mode: .quickCapture, device: .android))
+        XCTAssertTrue(CaptureModePolicy.isDeviceAllowedForNewSession(mode: .voiceJournal, device: .iphone))
+        XCTAssertTrue(CaptureModePolicy.isDeviceAllowedForNewSession(mode: .quickCapture, device: .iphone))
+        XCTAssertFalse(CaptureModePolicy.canIphoneCapture(modeName: "MEETING"))
+        XCTAssertFalse(CaptureModePolicy.canAndroidCapture(modeName: "VOICE_JOURNAL"))
+
+        let hmacKey = ProtocolCrypto.randomBytes(count: 32)
+        let sessionCtx = Data("srv-push|cli-push".utf8)
+        let fakeWav = Data(repeating: 0x2B, count: 4096)
+        let sha = ProtocolCrypto.sha256Hex(fakeWav)
+        let req = SovereignL2capFraming.buildAuthenticatedPushAudioRequest(
+            sessionId: "ip_sess_1",
+            segmentId: "ip_seg_1",
+            resumeOffsetBytes: 512,
+            totalBytes: Int64(fakeWav.count),
+            sha256Hex: sha,
+            sessionHmacKey: hmacKey,
+            sessionContext: sessionCtx
+        )
+        XCTAssertEqual(req[0], SovereignL2capFraming.reqPushAudioAuth)
+        let expectedMac = SovereignL2capFraming.computePushAudioRequestMac(
+            sessionId: "ip_sess_1",
+            segmentId: "ip_seg_1",
+            resumeOffsetBytes: 512,
+            totalBytes: Int64(fakeWav.count),
+            sha256Hex: sha,
+            sessionHmacKey: hmacKey,
+            sessionContext: sessionCtx
+        )
+        XCTAssertEqual(Data(req.suffix(32)), expectedMac)
+    }
 }

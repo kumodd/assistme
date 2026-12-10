@@ -120,8 +120,14 @@ class SovereignPipelineCoordinator @Inject constructor(
     suspend fun ingestCapturedSegment(
         segment: CompletedSpeechSegment,
         sampleRateHz: Int,
-        channels: Int
+        channels: Int,
+        captureMode: CaptureMode = CaptureMode.AMBIENT,
+        sourceDeviceId: String = SOVEREIGN_DEVICE_ID,
+        transferState: String = "LOCAL"
     ): SyncedSegmentEntity {
+        syncedContentDao.getSegment(segment.segmentId)?.let { existing ->
+            return existing
+        }
         val wavBytes = WavHeaderWriter.pcm16ShortsToWavBytes(
             samples = segment.samples,
             sampleRateHz = sampleRateHz,
@@ -145,7 +151,7 @@ class SovereignPipelineCoordinator @Inject constructor(
         val existingSession = syncedContentDao.getSession(segment.sessionId)
         val updatedSession = SyncedSessionEntity(
             sessionId = segment.sessionId,
-            deviceId = SOVEREIGN_DEVICE_ID,
+            deviceId = sourceDeviceId,
             firstSegmentAtMs = existingSession?.firstSegmentAtMs ?: segment.startTimestampMs,
             lastSegmentAtMs = maxOf(existingSession?.lastSegmentAtMs ?: 0L, segment.endTimestampMs),
             segmentCount = (existingSession?.segmentCount ?: 0) + 1
@@ -164,7 +170,10 @@ class SovereignPipelineCoordinator @Inject constructor(
             checksum = checksum,
             syncedAtMs = now,
             asrStatus = AsrProcessingStatus.PENDING,
-            asrError = null
+            asrError = null,
+            captureMode = captureMode,
+            sourceDeviceId = sourceDeviceId,
+            transferState = transferState
         )
         syncedContentDao.insertSegment(entity)
         Log.d(TAG, "Ingested Sovereign segment #$sequenceNumber (${segment.durationMs}ms, ${wavSizeBytes}B)")
@@ -429,6 +438,16 @@ class SovereignPipelineCoordinator @Inject constructor(
                 }
 
                 syncedContentDao.updateAsrStatus(segment.segmentId, AsrProcessingStatus.COMPLETED, null)
+                val remainingForSession = syncedContentDao.getIncompleteAsrCountForSession(segment.sessionId)
+                if (remainingForSession == 0) {
+                    runCatching {
+                        executiveDao.updateConversationSessionProcessingState(
+                            sessionId = segment.sessionId,
+                            processingState = "COMPLETED",
+                            updatedAtMs = now
+                        )
+                    }
+                }
                 _pipelineSnapshot.value = _pipelineSnapshot.value.copy(
                     isTranscribing = false,
                     activeSegmentSequence = null,

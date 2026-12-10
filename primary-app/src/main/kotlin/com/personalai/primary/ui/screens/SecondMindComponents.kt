@@ -896,6 +896,8 @@ fun AudioRetentionBarCard(
 
         if (!compact) {
             val detailCopy = when (policy) {
+                AudioRetentionPolicy.SHRED_60_SECONDS ->
+                    "Zero-overwrites and deletes encrypted raw audio immediately after transcription, with a hard 60-second auto-shred ceiling. Transcripts, memories, and tasks remain intact."
                 AudioRetentionPolicy.AFTER_TRANSCRIPTION ->
                     "Deletes encrypted audio immediately once a non-empty offline transcript is verified saved. Failed, pending, or inaudible clips keep their audio safely for retry."
                 AudioRetentionPolicy.KEEP_FOREVER ->

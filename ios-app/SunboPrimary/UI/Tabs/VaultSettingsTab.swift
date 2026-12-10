@@ -39,6 +39,7 @@ public struct VaultSettingsTab: View {
     ]
 
     private let retentionOptions: [(id: String, label: String)] = [
+        ("SHRED_60_SECONDS", "60s Shred"),
         ("AFTER_TRANSCRIPTION", "After ASR"),
         ("HOURS_1", "1 Hr"),
         ("HOURS_6", "6 Hrs"),
@@ -333,11 +334,26 @@ public struct VaultSettingsTab: View {
     }
 
     private var iphoneCompanionInfoCard: some View {
-        MindSurfaceCard(background: SunboPalette.surfaceMuted, borderColor: SunboPalette.borderSubtle, padding: 14) {
-            Text("Sunbo iOS Primary Companion")
-                .font(.caption.weight(.bold))
-                .foregroundStyle(SunboPalette.inkPrimary)
-            Text("Bundle ID: com.personalai.sunbo • Keychain-isolated AES-256-GCM + HMAC-SHA256 BLE link • CoreBluetooth State Restoration enabled • Zero cloud telemetry.")
+        MindSurfaceCard(background: SunboPalette.surface, borderColor: SunboPalette.border) {
+            GallerySectionLabel("iPhone Stateless Storage", subtitle: "Zero iCloud Backups • Zero Disk Audio")
+            Toggle(isOn: Binding(
+                get: { controller.keyBundle.isStatelessMode },
+                set: { controller.setStatelessMode($0) }
+            )) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Stateless RAM-Only Mode")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                    Text("Keeps transcripts, memories, and streamed audio strictly in RAM — zero user files written to iPhone flash. Only the hardware Keychain BLE key (ThisDeviceOnly) is stored.")
+                        .font(.caption)
+                        .foregroundStyle(SunboPalette.inkSecondary)
+                }
+            }
+            .tint(SunboPalette.emerald)
+
+            Divider()
+
+            Text("Bundle ID: com.personalai.sunbo • Zero IP networking (`URLSession` absent) • AES-256-GCM + HMAC-SHA256 BLE tunnel • Keychain `AfterFirstUnlockThisDeviceOnly` (never synced to iCloud).")
                 .font(.caption2)
                 .foregroundStyle(SunboPalette.inkMuted)
         }

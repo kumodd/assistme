@@ -2,8 +2,9 @@ import AVFoundation
 import Foundation
 import Observation
 
-/// Lightweight on-demand WAV cache & native AVAudioPlayer for single clips streamed over L2CAP
-/// from the paired Sovereign Vault device (25 MB LRU cache inside app Caches directory).
+/// Strictly stateless, RAM-only on-demand WAV audio player for single clips streamed over
+/// encrypted BLE L2CAP CoC from the paired Sovereign Vault.
+/// Zero raw WAV bytes ever touch the iPhone filesystem; memory buffers are released immediately on stop.
 @MainActor
 @Observable
 public final class RemoteAudioPlayer: NSObject, AVAudioPlayerDelegate {
@@ -12,31 +13,13 @@ public final class RemoteAudioPlayer: NSObject, AVAudioPlayerDelegate {
 
     private var player: AVAudioPlayer?
     private var progressTimer: Timer?
-    private let maxCacheBytes: Int64 = 25 * 1024 * 1024
 
-    private var cacheDir: URL {
-        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let dir = base.appendingPathComponent("sv_remote_audio", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
+    public override init() {
+        super.init()
+        Self.shredLegacyDiskCache()
     }
 
-    public func cachedWavURL(for segmentId: String) -> URL? {
-        let url = cacheDir.appendingPathComponent("\(segmentId).wav")
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
-        return url
-    }
-
-    public func cacheWav(_ wavData: Data, for segmentId: String) throws -> URL {
-        let url = cacheDir.appendingPathComponent("\(segmentId).wav")
-        try wavData.write(to: url, options: .atomic)
-        pruneCacheLru()
-        return url
-    }
-
-    public func play(segmentId: String, fileURL: URL) {
+    public func playInMemory(segmentId: String, wavData: Data) {
         if playingSegmentId == segmentId {
             stop()
             return
@@ -46,7 +29,7 @@ public final class RemoteAudioPlayer: NSObject, AVAudioPlayerDelegate {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
             try session.setActive(true)
-            let p = try AVAudioPlayer(contentsOf: fileURL)
+            let p = try AVAudioPlayer(data: wavData, fileTypeHint: AVFileType.wav.rawValue)
             p.delegate = self
             p.prepareToPlay()
             guard p.play() else { return }
@@ -71,37 +54,51 @@ public final class RemoteAudioPlayer: NSObject, AVAudioPlayerDelegate {
         player = nil
         playingSegmentId = nil
         playbackProgress = 0
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     public func clearCache() {
         stop()
-        if let files = try? FileManager.default.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: nil) {
-            for f in files { try? FileManager.default.removeItem(at: f) }
-        }
+        Self.shredLegacyDiskCache()
     }
 
     nonisolated public func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         Task { @MainActor in self.stop() }
     }
 
-    private func pruneCacheLru() {
-        guard let urls = try? FileManager.default.contentsOfDirectory(
-            at: cacheDir,
-            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]
-        ) else { return }
-        let sorted = urls.sorted { a, b in
-            let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            return da < db
+    /// Overwrites and deletes any legacy audio cache directory from earlier versions.
+    public static func shredLegacyDiskCache() {
+        let fm = FileManager.default
+        guard let base = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
+        let dir = base.appendingPathComponent("sv_remote_audio", isDirectory: true)
+        guard fm.fileExists(atPath: dir.path) else { return }
+        if let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for f in files {
+                secureShredFile(at: f)
+            }
         }
-        var total: Int64 = sorted.reduce(0) { sum, u in
-            sum + Int64((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        try? fm.removeItem(at: dir)
+    }
+
+    public static func secureShredFile(at url: URL) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return }
+        if let attrs = try? fm.attributesOfItem(atPath: url.path),
+           let size = (attrs[.size] as? NSNumber)?.intValue,
+           size > 0,
+           let handle = try? FileHandle(forWritingTo: url) {
+            let zeros = Data(repeating: 0, count: min(size, 65_536))
+            var remaining = size
+            try? handle.seek(toOffset: 0)
+            while remaining > 0 {
+                let n = min(remaining, zeros.count)
+                try? handle.write(contentsOf: n == zeros.count ? zeros : zeros.prefix(n))
+                remaining -= n
+            }
+            try? handle.synchronize()
+            try? handle.truncate(atOffset: 0)
+            try? handle.close()
         }
-        for u in sorted {
-            if total <= maxCacheBytes { break }
-            let sz = Int64((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-            try? FileManager.default.removeItem(at: u)
-            total -= sz
-        }
+        try? fm.removeItem(at: url)
     }
 }

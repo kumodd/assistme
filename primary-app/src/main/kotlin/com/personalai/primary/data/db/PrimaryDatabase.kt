@@ -514,6 +514,16 @@ interface SyncedContentDao {
         """
         SELECT * FROM synced_segments
         WHERE audioDeleted = 0
+          AND MAX(syncedAtMs, startTimestampMs) <= :cutoffMs
+        ORDER BY syncedAtMs ASC
+        """
+    )
+    suspend fun getAudioSegmentsOlderThan(cutoffMs: Long): List<SyncedSegmentEntity>
+
+    @Query(
+        """
+        SELECT * FROM synced_segments
+        WHERE audioDeleted = 0
           AND asrStatus = 'COMPLETED'
           AND MAX(syncedAtMs, startTimestampMs) < :cutoffMs
           AND EXISTS (

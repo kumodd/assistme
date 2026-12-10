@@ -45,7 +45,7 @@ data class PrimaryAppSettings(
     val uoaiAsrScript: UoaiAsrScript = UoaiAsrScript.CANONICAL,
     val localWhisperBaseUrl: String = "http://127.0.0.1:8080",
     val llmProviderType: LlmProviderType = LlmProviderType.UOAI_OFFLINE,
-    val audioRetentionPolicy: AudioRetentionPolicy = AudioRetentionPolicy.DAYS_3,
+    val audioRetentionPolicy: AudioRetentionPolicy = AudioRetentionPolicy.SHRED_60_SECONDS,
     val keepBackgroundLinkAlive: Boolean = true,
     val autoSyncOnReconnect: Boolean = true,
     val autoTranscribeSynced: Boolean = true,
@@ -89,7 +89,7 @@ class PrimarySettingsRepository @Inject constructor(
         } ?: LlmProviderType.UOAI_OFFLINE
         val retention = prefs[Keys.AUDIO_RETENTION]?.let {
             runCatching { AudioRetentionPolicy.valueOf(it) }.getOrNull()
-        } ?: AudioRetentionPolicy.DAYS_3
+        } ?: AudioRetentionPolicy.SHRED_60_SECONDS
 
         PrimaryAppSettings(
             asrProviderType = asrProvider,

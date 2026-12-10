@@ -13,9 +13,15 @@ public struct SunboIosKeyBundle: Codable, Sendable, Equatable {
     public var pairedAtMs: Int64?
     public var lastVaultRevision: Int64
     public var lastSyncTimestampMs: Int64?
+    public var statelessModeEnabled: Bool?
 
     public var isPaired: Bool {
         !(pairedServerDeviceId ?? "").isEmpty && !(masterKeyBase64 ?? "").isEmpty
+    }
+
+    /// True by default: zero transcripts, memories, tasks, or raw audio written to iPhone flash.
+    public var isStatelessMode: Bool {
+        statelessModeEnabled ?? true
     }
 }
 
@@ -112,6 +118,24 @@ public final class KeychainCredentialsStore: @unchecked Sendable {
         cur.lastSyncTimestampMs = nil
         saveToKeychainLocked(cur)
         cached = cur
+    }
+
+    public func setStatelessMode(_ enabled: Bool) -> SunboIosKeyBundle {
+        lock.lock()
+        defer { lock.unlock() }
+        var cur = cached ?? loadFromKeychainLocked() ?? SunboIosKeyBundle(
+            clientDeviceId: UUID().uuidString.lowercased(),
+            clientDeviceName: "iPhone",
+            lastVaultRevision: 0
+        )
+        cur.statelessModeEnabled = enabled
+        if enabled {
+            cur.lastVaultRevision = 0
+            cur.lastSyncTimestampMs = nil
+        }
+        saveToKeychainLocked(cur)
+        cached = cur
+        return cur
     }
 
     public func getMasterKey(forServerId serverId: String? = nil) -> Data? {

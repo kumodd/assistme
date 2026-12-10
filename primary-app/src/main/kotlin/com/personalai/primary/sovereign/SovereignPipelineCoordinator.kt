@@ -130,16 +130,15 @@ class SovereignPipelineCoordinator @Inject constructor(
         val sequenceNumber = sovereignSettingsRepo.nextSequenceNumber()
         val now = System.currentTimeMillis()
 
-        val tempWav = File(context.cacheDir, "sv_${segment.segmentId}.wav")
+        val wavSizeBytes = wavBytes.size.toLong()
         val relativePath = try {
-            tempWav.writeBytes(wavBytes)
-            audioStorage.encryptFromWavFile(
+            audioStorage.encryptWavBytes(
                 sessionId = segment.sessionId,
                 segmentId = segment.segmentId,
-                wavFile = tempWav
+                wavBytes = wavBytes
             )
         } finally {
-            runCatching { tempWav.delete() }
+            wavBytes.fill(0)
         }
 
         val existingSession = syncedContentDao.getSession(segment.sessionId)
@@ -160,14 +159,15 @@ class SovereignPipelineCoordinator @Inject constructor(
             endTimestampMs = segment.endTimestampMs,
             durationMs = segment.durationMs,
             localEncryptedAudioPath = relativePath,
-            wavSizeBytes = wavBytes.size.toLong(),
+            wavSizeBytes = wavSizeBytes,
             checksum = checksum,
             syncedAtMs = now,
             asrStatus = AsrProcessingStatus.PENDING,
             asrError = null
         )
         syncedContentDao.insertSegment(entity)
-        Log.d(TAG, "Ingested Sovereign segment #$sequenceNumber (${segment.durationMs}ms, ${wavBytes.size}B)")
+        Log.d(TAG, "Ingested Sovereign segment #$sequenceNumber (${segment.durationMs}ms, ${wavSizeBytes}B)")
+        audioRetentionManager.schedule60sShredForSegment(entity.segmentId)
         syncExporter.notifyVaultMutated("segment_ingested")
 
         triggerDrainAsync()

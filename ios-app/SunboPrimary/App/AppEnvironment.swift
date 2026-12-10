@@ -1,8 +1,10 @@
 import Foundation
 import SunboProtocol
 
-/// Composition root wiring Keychain credentials, actor-isolated SQLite3+FTS5 mirror store,
-/// CoreBluetooth Sovereign Central Manager, on-demand AVAudioPlayer, and `RemoteSovereignController`.
+/// Composition root wiring hardware Keychain credentials (`ThisDeviceOnly`), actor-isolated
+/// SQLite3+FTS5 store (RAM-only `:memory:` by default in Stateless Mode, or `NSFileProtectionComplete`
+/// + `isExcludedFromBackup = true` when optional offline mirror is enabled), CoreBluetooth Central,
+/// RAM-only `RemoteAudioPlayer`, and `RemoteSovereignController`.
 @MainActor
 public final class AppEnvironment {
     public let credentialsStore: KeychainCredentialsStore
@@ -13,12 +15,24 @@ public final class AppEnvironment {
 
     public init() {
         let credentials = KeychainCredentialsStore()
-        let dbPath = Self.resolveMirrorDatabasePath()
+        let identity = credentials.getOrCreateIdentity()
+
         let store: SovereignMirrorStore
-        if let opened = try? SovereignMirrorStore(path: dbPath) {
-            store = opened
-        } else {
+        if identity.isStatelessMode {
+            // Strictly stateless RAM-only mode: shred any legacy mirror DB files and force fresh sync in RAM.
+            Self.shredOnDiskMirrorFiles()
+            RemoteAudioPlayer.shredLegacyDiskCache()
+            if identity.lastVaultRevision != 0 {
+                credentials.resetVaultRevision()
+            }
             store = try! SovereignMirrorStore(path: ":memory:")
+        } else {
+            let dbPath = Self.resolveProtectedMirrorDatabasePath()
+            if let opened = try? SovereignMirrorStore(path: dbPath) {
+                store = opened
+            } else {
+                store = try! SovereignMirrorStore(path: ":memory:")
+            }
         }
 
         let ble = SovereignBleCentralManager(credentialsStore: credentials)
@@ -37,18 +51,35 @@ public final class AppEnvironment {
         self.controller = ctrl
     }
 
-    private static func resolveMirrorDatabasePath() -> String {
+    public static func shredOnDiskMirrorFiles() {
+        let fm = FileManager.default
+        guard let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return }
+        let dir = appSupport.appendingPathComponent("Sunbo", isDirectory: true)
+        guard fm.fileExists(atPath: dir.path) else { return }
+        if let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for f in files {
+                RemoteAudioPlayer.secureShredFile(at: f)
+            }
+        }
+        try? fm.removeItem(at: dir)
+    }
+
+    private static func resolveProtectedMirrorDatabasePath() -> String {
         let fm = FileManager.default
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fm.temporaryDirectory
         let dir = appSupport.appendingPathComponent("Sunbo", isDirectory: true)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        let dbUrl = dir.appendingPathComponent("sovereign_mirror.sqlite")
-        // Exclude local mirror DB from iCloud Backup to maintain 100% local-only privacy.
+        // Strictly exclude from iCloud / iTunes backups and enforce Complete File Protection while locked.
         var resourceValues = URLResourceValues()
         resourceValues.isExcludedFromBackup = true
         var mutableDir = dir
         try? mutableDir.setResourceValues(resourceValues)
+        try? fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: dir.path)
+        let dbUrl = dir.appendingPathComponent("sovereign_mirror.sqlite")
+        if fm.fileExists(atPath: dbUrl.path) {
+            try? fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: dbUrl.path)
+        }
         return dbUrl.path
     }
 }

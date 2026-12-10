@@ -10,6 +10,7 @@ import java.io.DataOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -38,7 +39,7 @@ class PrimaryEncryptedAudioStorage @Inject constructor(
     fun getPartFile(segmentId: String): File = File(stagingDir, "$segmentId.wav.part")
 
     fun deletePartFile(segmentId: String) {
-        getPartFile(segmentId).delete()
+        secureShredFile(getPartFile(segmentId))
     }
 
     fun sha256FileHex(file: File): String {
@@ -56,6 +57,18 @@ class PrimaryEncryptedAudioStorage @Inject constructor(
 
     fun encryptFromWavFile(sessionId: String, segmentId: String, wavFile: File): String {
         val wavBytes = wavFile.readBytes()
+        return try {
+            encryptWavBytes(sessionId, segmentId, wavBytes)
+        } finally {
+            wavBytes.fill(0)
+        }
+    }
+
+    /**
+     * Encrypts raw WAV bytes directly from RAM into Android Keystore envelope-encrypted `.enc` storage
+     * without ever writing plaintext WAV bytes to flash.
+     */
+    fun encryptWavBytes(sessionId: String, segmentId: String, wavBytes: ByteArray): String {
         val sessionDir = File(audioBaseDir, sessionId).apply { mkdirs() }
         val finalFile = File(sessionDir, "$segmentId.enc")
         val tempFile = File(sessionDir, "$segmentId.enc.tmp")
@@ -90,10 +103,10 @@ class PrimaryEncryptedAudioStorage @Inject constructor(
                 dos.flush()
                 runCatching { fos.fd.sync() }
             }
-            if (finalFile.exists()) finalFile.delete()
+            if (finalFile.exists()) secureShredFile(finalFile)
             check(tempFile.renameTo(finalFile)) { "Failed renaming encrypted synced audio" }
         } catch (t: Throwable) {
-            tempFile.delete()
+            secureShredFile(tempFile)
             throw t
         }
         return "$sessionId/${finalFile.name}"
@@ -127,13 +140,40 @@ class PrimaryEncryptedAudioStorage @Inject constructor(
         val target = File(audioBaseDir, relativePath)
         val freed = if (target.exists()) target.length() else 0L
         if (target.exists()) {
-            target.delete()
+            secureShredFile(target)
         }
         val parent = target.parentFile
         if (parent != null && parent != audioBaseDir && parent.isDirectory && parent.listFiles().isNullOrEmpty()) {
             parent.delete()
         }
         return freed
+    }
+
+    /**
+     * Overwrites the wrapped DEK header and AES-GCM ciphertext bytes in-place with zeros,
+     * flushes to storage (`rws` + `fd.sync()`), truncates to 0 bytes, and unlinks the file.
+     */
+    fun secureShredFile(file: File): Boolean {
+        if (!file.exists()) return true
+        runCatching {
+            val len = file.length()
+            if (len > 0L) {
+                RandomAccessFile(file, "rws").use { raf ->
+                    val zeros = ByteArray(16_384)
+                    var remaining = len
+                    raf.seek(0L)
+                    while (remaining > 0L) {
+                        val toWrite = minOf(remaining, zeros.size.toLong()).toInt()
+                        raf.write(zeros, 0, toWrite)
+                        remaining -= toWrite
+                    }
+                    runCatching { raf.fd.sync() }
+                    raf.setLength(0L)
+                    runCatching { raf.fd.sync() }
+                }
+            }
+        }
+        return file.delete()
     }
 
     fun hasEncryptedAudio(relativePath: String): Boolean {
@@ -148,6 +188,8 @@ class PrimaryEncryptedAudioStorage @Inject constructor(
     }
 
     fun wipeAllSyncedAudio() {
+        audioBaseDir.walkBottomUp().filter { it.isFile }.forEach { secureShredFile(it) }
+        stagingDir.walkBottomUp().filter { it.isFile }.forEach { secureShredFile(it) }
         audioBaseDir.deleteRecursively()
         stagingDir.deleteRecursively()
         audioBaseDir.mkdirs()

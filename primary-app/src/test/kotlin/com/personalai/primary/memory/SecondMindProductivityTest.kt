@@ -29,7 +29,11 @@ class SecondMindProductivityTest {
     @Test
     fun `audio retention policies calculate exact immediate, hourly, and daily cutoffs and null for Keep Forever`() {
         val nowMs = 1_760_000_000_000L
+        assertTrue(AudioRetentionPolicy.SHRED_60_SECONDS.isImmediateAfterTranscription)
+        assertTrue(AudioRetentionPolicy.SHRED_60_SECONDS.isHard60SecondShred)
+        assertEquals(nowMs - TimeUnit.SECONDS.toMillis(60), AudioRetentionPolicy.SHRED_60_SECONDS.cutoffTimestampMs(nowMs))
         assertTrue(AudioRetentionPolicy.AFTER_TRANSCRIPTION.isImmediateAfterTranscription)
+        assertFalse(AudioRetentionPolicy.AFTER_TRANSCRIPTION.isHard60SecondShred)
         assertEquals(nowMs, AudioRetentionPolicy.AFTER_TRANSCRIPTION.cutoffTimestampMs(nowMs))
         assertEquals(nowMs - TimeUnit.HOURS.toMillis(1), AudioRetentionPolicy.HOURS_1.cutoffTimestampMs(nowMs))
         assertEquals(nowMs - TimeUnit.HOURS.toMillis(6), AudioRetentionPolicy.HOURS_6.cutoffTimestampMs(nowMs))

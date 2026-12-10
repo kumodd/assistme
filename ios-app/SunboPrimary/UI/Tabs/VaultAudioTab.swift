@@ -172,7 +172,6 @@ public struct VaultAudioTab: View {
         let isHighlighted = (tr?.transcriptId != nil && tr?.transcriptId == controller.highlightedTranscriptId)
         let isPlaying = controller.audioPlayer.playingSegmentId == seg.segmentId
         let isFetching = controller.fetchingAudioSegmentId == seg.segmentId
-        let isCached = controller.audioPlayer.cachedWavURL(for: seg.segmentId) != nil
 
         let (asrLabel, asrFg, asrBg): (String, Color, Color) = switch seg.asrStatusName {
         case "COMPLETED", "DONE": ("Transcribed", SunboPalette.emerald, SunboPalette.emeraldSoft)
@@ -267,15 +266,15 @@ public struct VaultAudioTab: View {
 
             HStack(spacing: 10) {
                 if seg.audioDeleted {
-                    StatusPill("Raw Audio Pruned", fg: SunboPalette.inkMuted, bg: SunboPalette.surfaceMuted, systemImage: "checkmark.shield")
+                    StatusPill("Raw Audio Auto-Shredded", fg: SunboPalette.inkMuted, bg: SunboPalette.surfaceMuted, systemImage: "checkmark.shield")
                 } else {
                     SoftPillButton(
-                        isPlaying ? "Stop" : (isCached ? "Play (Cached)" : "Play Over BLE"),
+                        isPlaying ? "Stop" : "Stream Over BLE",
                         systemImage: isPlaying ? "stop.fill" : "play.fill",
                         fg: isPlaying ? .white : SunboPalette.linkBlue,
                         bg: isPlaying ? SunboPalette.heroCoral : SunboPalette.linkBlueSoft,
                         border: nil,
-                        disabled: isFetching || (!isCached && !controller.isReady)
+                        disabled: isFetching || !controller.isReady
                     ) {
                         controller.togglePlayClip(seg)
                     }

@@ -527,12 +527,8 @@ public final class RemoteSovereignController {
             audioPlayer.stop()
             return
         }
-        if let cached = audioPlayer.cachedWavURL(for: segment.segmentId) {
-            audioPlayer.play(segmentId: segment.segmentId, fileURL: cached)
-            return
-        }
         if segment.audioDeleted {
-            showNotice("Raw audio for clip #\(segment.sequenceNumber) was pruned on Sovereign Vault.")
+            showNotice("Raw audio for clip #\(segment.sequenceNumber) was auto-shredded on Sovereign Vault.")
             return
         }
         guard isReady else {
@@ -578,11 +574,22 @@ public final class RemoteSovereignController {
                     }
                 }
 
-                let cachedUrl = try audioPlayer.cacheWav(wavBytes, for: segment.segmentId)
-                audioPlayer.play(segmentId: segment.segmentId, fileURL: cachedUrl)
+                // Play directly from RAM — zero temporary WAV bytes ever touch iPhone flash.
+                audioPlayer.playInMemory(segmentId: segment.segmentId, wavData: wavBytes)
             } catch {
                 showNotice("Audio fetch failed: \(error.localizedDescription)")
             }
+        }
+    }
+
+    public func setStatelessMode(_ enabled: Bool) {
+        keyBundle = credentialsStore.setStatelessMode(enabled)
+        if enabled {
+            AppEnvironment.shredOnDiskMirrorFiles()
+            audioPlayer.clearCache()
+            showNotice("Stateless RAM-only mode active — local mirror files shredded. Takes full effect on next relaunch.")
+        } else {
+            showNotice("Offline mirror (zero-iCloud, FileProtectionComplete) enabled for next relaunch.")
         }
     }
 
@@ -758,7 +765,9 @@ public final class RemoteSovereignController {
                 guard let self else { return }
                 self.keyBundle = self.credentialsStore.getOrCreateIdentity()
                 await self.flushOutboxQueue()
-                await self.syncDeltaNow(forceFull: self.keyBundle.lastVaultRevision <= 0)
+                let needsFull = self.keyBundle.lastVaultRevision <= 0
+                    || (self.keyBundle.isStatelessMode && self.snapshot.segmentsWithTranscripts.isEmpty && self.snapshot.activeMemories.isEmpty)
+                await self.syncDeltaNow(forceFull: needsFull)
                 await self.refreshLiveStatus()
             }
         }

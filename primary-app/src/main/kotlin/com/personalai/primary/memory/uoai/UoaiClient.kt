@@ -50,11 +50,20 @@ class UoaiClient @Inject constructor(
         explicitNulls = false
     }
 
-    // Dedicated OkHttpClient with 300s read timeout matching UOAI Provider generation & external audio timeout.
+    // Dedicated loopback-only OkHttpClient (300s read timeout, redirects disabled, external hosts blocked).
     private val http: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(3, TimeUnit.SECONDS)
         .readTimeout(UoaiConstants.GENERATION_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .addInterceptor { chain ->
+            val host = chain.request().url.host
+            if (host != "127.0.0.1" && host != "localhost" && host != "::1") {
+                throw SecurityException("Sunbo air-gap guard blocked non-loopback host: $host")
+            }
+            chain.proceed(chain.request())
+        }
         .build()
 
     private val _connectionState = MutableStateFlow<UoaiConnectionState?>(null)

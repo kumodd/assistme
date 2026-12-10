@@ -15,7 +15,11 @@ import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -28,6 +32,7 @@ enum class AudioRetentionPolicy(
     val shortLabel: String,
     val retentionDurationMs: Long?
 ) {
+    SHRED_60_SECONDS("Auto-shred raw audio after 60s (or right after ASR)", "60s Shred", TimeUnit.SECONDS.toMillis(60)),
     AFTER_TRANSCRIPTION("Delete immediately after transcription", "After ASR", 0L),
     HOURS_1("Delete audio after 1 Hour", "1 Hr", TimeUnit.HOURS.toMillis(1)),
     HOURS_6("Delete audio after 6 Hours", "6 Hrs", TimeUnit.HOURS.toMillis(6)),
@@ -39,7 +44,10 @@ enum class AudioRetentionPolicy(
     KEEP_FOREVER("Keep all audio chunks", "Keep All", null);
 
     val isImmediateAfterTranscription: Boolean
-        get() = this == AFTER_TRANSCRIPTION
+        get() = this == SHRED_60_SECONDS || this == AFTER_TRANSCRIPTION
+
+    val isHard60SecondShred: Boolean
+        get() = this == SHRED_60_SECONDS
 
     fun cutoffTimestampMs(nowMs: Long): Long? {
         val dur = retentionDurationMs ?: return null
@@ -68,6 +76,31 @@ class AudioRetentionManager @Inject constructor(
     private val exportManager: AudioExportManager
 ) {
     private val cleanupMutex = Mutex()
+    private val shredScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /**
+     * Enforces the hard 60-second raw-audio auto-shred ceiling when `SHRED_60_SECONDS` is active.
+     * Even if transcription pauses or fails, the encrypted `.enc` payload is zero-overwritten and
+     * unlinked at the 60-second mark.
+     */
+    fun schedule60sShredForSegment(segmentId: String) {
+        shredScope.launch {
+            delay(TimeUnit.SECONDS.toMillis(60))
+            cleanupMutex.withLock {
+                val policy = settingsRepo.getSettings().audioRetentionPolicy
+                if (!policy.isHard60SecondShred) return@withLock
+                val seg = syncedContentDao.getSegment(segmentId) ?: return@withLock
+                if (seg.audioDeleted) return@withLock
+                if (exportManager.isExporting(segmentId)) return@withLock
+                if (playbackHelper.playingSegmentId.value == segmentId) {
+                    playbackHelper.stop()
+                }
+                val freed = audioStorage.deleteEncryptedAudio(seg.localEncryptedAudioPath)
+                syncedContentDao.markAudioDeleted(segmentId, System.currentTimeMillis())
+                Log.i(TAG, "60s auto-shredded raw audio for seg #${seg.sequenceNumber} (${freed}B wiped)")
+            }
+        }
+    }
 
     /**
      * Called right after a confirmed non-empty transcript has been saved to Room.
@@ -103,13 +136,20 @@ class AudioRetentionManager @Inject constructor(
                     return@withLock AudioCleanupReport(0, 0L, policy)
                 }
 
-                // Safety invariant: only auto-prune segments with confirmed non-empty transcripts in Room.
-                val eligible = if (policy.isImmediateAfterTranscription) {
-                    syncedContentDao.getAllVerifiedTranscribedAudioSegments()
-                } else {
-                    val cutoffMs = policy.cutoffTimestampMs(nowMs)
-                        ?: return@withLock AudioCleanupReport(0, 0L, policy)
-                    syncedContentDao.getRetentionEligibleAudioSegments(cutoffMs)
+                val eligible = when {
+                    policy.isHard60SecondShred -> {
+                        val verified = syncedContentDao.getAllVerifiedTranscribedAudioSegments()
+                        val expired = syncedContentDao.getAudioSegmentsOlderThan(nowMs - TimeUnit.SECONDS.toMillis(60))
+                        (verified + expired).distinctBy { it.segmentId }
+                    }
+                    policy.isImmediateAfterTranscription -> {
+                        syncedContentDao.getAllVerifiedTranscribedAudioSegments()
+                    }
+                    else -> {
+                        val cutoffMs = policy.cutoffTimestampMs(nowMs)
+                            ?: return@withLock AudioCleanupReport(0, 0L, policy)
+                        syncedContentDao.getRetentionEligibleAudioSegments(cutoffMs)
+                    }
                 }
 
                 var deleted = 0

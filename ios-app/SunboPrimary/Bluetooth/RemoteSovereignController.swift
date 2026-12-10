@@ -174,6 +174,8 @@ public final class RemoteSovereignController {
 
     public func onAppBecameActive() {
         keyBundle = credentialsStore.getOrCreateIdentity()
+        bleManager.setAppForegroundState(true)
+        startForegroundWatchdog()
         if keyBundle.isPaired {
             if bleState == .disconnected {
                 bleManager.connectToPairedVault()
@@ -185,6 +187,15 @@ public final class RemoteSovereignController {
                 }
             }
         }
+    }
+
+    public func onAppEnteredBackground() {
+        // Pause foreground watchdog so iOS app suspension never falsely counts missed pings,
+        // and let CoreBluetooth hold a zero-power non-expiring pending connect() if disconnected.
+        watchdogTask?.cancel()
+        watchdogTask = nil
+        consecutiveWatchdogMisses = 0
+        bleManager.setAppForegroundState(false)
     }
 
     public func startScan() {
@@ -823,8 +834,7 @@ public final class RemoteSovereignController {
                         self.consecutiveWatchdogMisses += 1
                         if self.consecutiveWatchdogMisses >= 2 {
                             self.consecutiveWatchdogMisses = 0
-                            self.bleManager.disconnect(userInitiated: false)
-                            self.bleManager.connectToPairedVault()
+                            self.bleManager.connectToPairedVault(forceReset: true)
                         }
                     }
                 }

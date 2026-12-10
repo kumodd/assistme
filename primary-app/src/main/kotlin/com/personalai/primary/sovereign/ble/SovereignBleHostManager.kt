@@ -196,6 +196,7 @@ class SovereignBleHostManager @Inject constructor(
     private var receiverRegistered = false
 
     private var connectedDevice: BluetoothDevice? = null
+    private var aclHoldAddress: String? = null
     private var negotiatedMtu: Int = BleChunkFraming.MIN_ATT_MTU
     private val cccdSubscriptions = mutableSetOf<UUID>()
 
@@ -666,6 +667,11 @@ class SovereignBleHostManager @Inject constructor(
     }
 
     private fun resetConnectionSession() {
+        val prevDevice = connectedDevice
+        if (prevDevice != null && aclHoldAddress == prevDevice.address) {
+            runCatching { gattServer?.cancelConnection(prevDevice) }
+        }
+        aclHoldAddress = null
         connectedDevice = null
         negotiatedMtu = BleChunkFraming.MIN_ATT_MTU
         cccdSubscriptions.clear()
@@ -690,12 +696,22 @@ class SovereignBleHostManager @Inject constructor(
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
+                    if (connectedDevice?.address == device.address && currentSessionKeys != null) {
+                        // Ignore duplicate STATE_CONNECTED callbacks emitted after gattServer.connect(device, false)
+                        return
+                    }
                     connectedDevice = device
                     currentSessionKeys = null
                     currentChallengeNonce = null
                     cccdSubscriptions.clear()
                     reassembler.clear()
                     replayGuard.resetSessionSequence()
+                    if (aclHoldAddress != device.address) {
+                        aclHoldAddress = device.address
+                        // Acquire Fluoride GATT server ACL hold (Hold link status size=1) so closing an
+                        // ephemeral L2CAP CoC socket does NOT arm Android's 4-second idle disconnect (Reason=22).
+                        runCatching { gattServer?.connect(device, false) }
+                    }
                     _hostState.value = _hostState.value.copy(
                         bleState = BleConnectionState.CONNECTING,
                         connectedDeviceAddress = device.address,
@@ -1415,8 +1431,9 @@ class SovereignBleHostManager @Inject constructor(
         val plainBytes = json.encodeToString(bundle).toByteArray(Charsets.UTF_8)
         val gzipBytes = SovereignL2capFraming.gzipCompress(plainBytes)
 
-        // Small incremental deltas (<= 3.5 KB GZIP) ride inline inside the encrypted ACK for <150ms latency!
-        if (gzipBytes.size <= 3_500) {
+        // Small & medium deltas (<= 12 KB GZIP, ~60 KB JSON) ride inline over 2M PHY GATT in <200ms
+        // without churning ephemeral L2CAP CoC channels.
+        if (gzipBytes.size <= 12_000) {
             val resp = SovereignSyncDeltaResponsePayload(
                 latestRevision = bundle.latestRevision,
                 transportMode = SyncTransportMode.GATT_CHUNKED,

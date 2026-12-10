@@ -7,6 +7,10 @@ import SunboProtocol
 /// RAM-only `RemoteAudioPlayer`, and `RemoteSovereignController`.
 @MainActor
 public final class AppEnvironment {
+    /// Singleton initialized early in `SunboAppDelegate.didFinishLaunchingWithOptions` so
+    /// CoreBluetooth State Restoration always receives `willRestoreState` even on background wakes.
+    public static let shared = AppEnvironment()
+
     public let credentialsStore: KeychainCredentialsStore
     public let mirrorStore: SovereignMirrorStore
     public let bleManager: SovereignBleCentralManager

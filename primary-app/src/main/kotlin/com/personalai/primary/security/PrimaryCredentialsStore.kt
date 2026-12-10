@@ -28,7 +28,8 @@ data class PrimaryKeyBundle(
     val clientDeviceId: String,
     val clientDeviceName: String,
     val pairedServerDeviceId: String? = null,
-    val masterKeyBase64: String? = null
+    val masterKeyBase64: String? = null,
+    val huggingFaceToken: String? = null
 )
 
 @Singleton
@@ -85,6 +86,20 @@ class PrimaryCredentialsStore @Inject constructor(
         saveToDisk(updated)
         cached = updated
     }
+
+    fun setHuggingFaceToken(token: String?) = synchronized(lock) {
+        val current = getOrCreateIdentity()
+        val clean = token?.trim()?.takeIf { it.isNotEmpty() }
+        val updated = current.copy(huggingFaceToken = clean)
+        saveToDisk(updated)
+        cached = updated
+    }
+
+    fun getHuggingFaceToken(): String? = synchronized(lock) {
+        getOrCreateIdentity().huggingFaceToken?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    fun hasHuggingFaceToken(): Boolean = getHuggingFaceToken() != null
 
     private fun getOrCreateKey(): SecretKey {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }

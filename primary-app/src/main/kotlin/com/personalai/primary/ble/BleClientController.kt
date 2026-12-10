@@ -52,6 +52,7 @@ import com.personalai.protocol.SessionKeys
 import com.personalai.protocol.SovereignAskStreamEventPayload
 import com.personalai.protocol.SovereignLiveCaptionPayload
 import com.personalai.protocol.SovereignLiveStatusPayload
+import com.personalai.protocol.SovereignModelsStatePayload
 import com.personalai.protocol.SovereignVaultRevisionPayload
 import com.personalai.protocol.StartRecordingPayload
 import com.personalai.protocol.StatusEventType
@@ -171,6 +172,9 @@ class BleClientController @Inject constructor(
 
     private val _sovereignVaultRevisionEvents = MutableSharedFlow<SovereignVaultRevisionPayload>(extraBufferCapacity = 32)
     val sovereignVaultRevisionEvents: SharedFlow<SovereignVaultRevisionPayload> = _sovereignVaultRevisionEvents.asSharedFlow()
+
+    private val _remoteModelsState = MutableStateFlow<SovereignModelsStatePayload?>(null)
+    val remoteModelsState: StateFlow<SovereignModelsStatePayload?> = _remoteModelsState.asStateFlow()
 
     private var activeGatt: BluetoothGatt? = null
     private var targetAddress: String? = null
@@ -1134,6 +1138,13 @@ class BleClientController @Inject constructor(
                     json.decodeFromString<SovereignVaultRevisionPayload>(decrypted.payload.toString(Charsets.UTF_8))
                 }.getOrNull() ?: return
                 _sovereignVaultRevisionEvents.emit(rev)
+            }
+            StatusEventType.SV_MODELS_STATE_PUSH -> {
+                val decrypted = verifyAndDecryptStatusEnvelope(env) ?: return
+                val modelsState = runCatching {
+                    json.decodeFromString<SovereignModelsStatePayload>(decrypted.payload.toString(Charsets.UTF_8))
+                }.getOrNull() ?: return
+                _remoteModelsState.value = modelsState
             }
             else -> Unit
         }

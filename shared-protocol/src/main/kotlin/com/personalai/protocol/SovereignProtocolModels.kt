@@ -399,3 +399,63 @@ data class SovereignSyncDeltaBundle(
     val askHistory: List<RemoteAskAuditDto> = emptyList(),
     val tombstones: List<RemoteTombstoneDto> = emptyList()
 )
+
+@Serializable
+enum class SovereignModelAction {
+    LOAD_MODEL,
+    UNLOAD_MODEL,
+    UNLOAD_ALL_TRANSIENT,
+    DOWNLOAD_MODEL,
+    DOWNLOAD_ALL_MISSING,
+    DOWNLOAD_RECOMMENDED_PACK,
+    CANCEL_DOWNLOAD,
+    DELETE_MODEL,
+    SET_PREFERRED_LLM,
+    SET_EMBEDDING_BACKEND,
+    SET_DEVICE_TIER_OVERRIDE,
+    SET_HF_TOKEN
+}
+
+@Serializable
+data class SovereignModelActionRequestPayload(
+    val action: SovereignModelAction,
+    val modelId: String? = null,
+    val categoryName: String? = null,
+    val value: String? = null
+)
+
+@Serializable
+data class RemoteModelItemDto(
+    val modelId: String,
+    val categoryName: String,
+    val displayName: String,
+    val recommendedTier: String,
+    val isPresent: Boolean,
+    val isLoaded: Boolean,
+    val sizeBytes: Long,
+    val approxDownloadMb: Int,
+    val requiresHfToken: Boolean = false,
+    val isVirtualSharedLlm: Boolean = false,
+    val downloadState: String = "IDLE",
+    val downloadProgress: Float = 0f,
+    val bytesDownloaded: Long = 0L,
+    val totalBytes: Long = 0L,
+    val errorMessage: String? = null
+)
+
+@Serializable
+data class SovereignModelsStatePayload(
+    val activeProfileLabel: String,
+    val tierOverrideName: String,
+    val detectedRamGb: Float,
+    val totalPssMb: Int,
+    val hardPssLimitMb: Int,
+    val freeStorageBytes: Long,
+    val preferredLlmModelId: String,
+    val activeAsrBackendId: String,
+    val activeEmbeddingBackendId: String,
+    val hasHfToken: Boolean = false,
+    val activeDownloadCount: Int = 0,
+    val models: List<RemoteModelItemDto> = emptyList(),
+    val timestampMs: Long = 0L
+)

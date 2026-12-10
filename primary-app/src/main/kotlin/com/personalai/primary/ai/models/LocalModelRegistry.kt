@@ -22,6 +22,12 @@ enum class ModelCategory(val folderName: String, val displayName: String) {
     EMBEDDINGS("embeddings", "Embeddings")
 }
 
+data class ModelDownloadFile(
+    val url: String,
+    val targetFileName: String,
+    val isTarBz2Archive: Boolean = false
+)
+
 data class ModelSlotSpec(
     val id: String,
     val category: ModelCategory,
@@ -34,7 +40,10 @@ data class ModelSlotSpec(
     val recommendedTier: String,
     val defaultContextTokens: Int = 4_096,
     val supportsAudioEncoder: Boolean = false,
-    val expectedSha256: String? = null
+    val expectedSha256: String? = null,
+    val downloadFiles: List<ModelDownloadFile> = emptyList(),
+    val approxDownloadSizeMb: Int = 0,
+    val requiresHfToken: Boolean = false
 )
 
 data class LocalModelStatus(
@@ -48,6 +57,93 @@ data class LocalModelStatus(
     val detailNote: String = ""
 )
 
+data class RecommendedPackItem(
+    val category: ModelCategory,
+    val modelId: String,
+    val reason: String
+)
+
+data class RecommendedPackPlan(
+    val tierTitle: String,
+    val capabilitySummary: String,
+    val items: List<RecommendedPackItem>
+)
+
+/**
+ * Picks 1 optimal LLM + 1 ASR + 1 Embedding model based on detected device RAM / flagship mode.
+ */
+object RecommendedPackResolver {
+
+    fun resolve(isModeA: Boolean, detectedRamGb: Float): RecommendedPackPlan {
+        val ramDisplay = "%.1f".format(if (detectedRamGb > 0f) detectedRamGb else 12f)
+        return when {
+            isModeA -> RecommendedPackPlan(
+                tierTitle = "Flagship Starter Pack",
+                capabilitySummary = "$ramDisplay GB RAM · Flagship Mode — simultaneous LLM, ASR & RAG",
+                items = listOf(
+                    RecommendedPackItem(
+                        category = ModelCategory.LLM,
+                        modelId = "gemma-4-e4b",
+                        reason = "Highest accuracy & 8K context; stays resident on GPU"
+                    ),
+                    RecommendedPackItem(
+                        category = ModelCategory.ASR,
+                        modelId = "maya_transcribe",
+                        reason = "Best English, Hindi & Hinglish accuracy pinned to CPU"
+                    ),
+                    RecommendedPackItem(
+                        category = ModelCategory.EMBEDDINGS,
+                        modelId = "embeddinggemma-2-740m",
+                        reason = "768-dim multilingual embeddings for full-day RAG"
+                    )
+                )
+            )
+            detectedRamGb in 0.1f..9.99f -> RecommendedPackPlan(
+                tierTitle = "Compact Starter Pack",
+                capabilitySummary = "$ramDisplay GB RAM · Lightweight picks sized to stay smooth on ≤8 GB devices",
+                items = listOf(
+                    RecommendedPackItem(
+                        category = ModelCategory.LLM,
+                        modelId = "qwen3-1.7b",
+                        reason = "Fast, low-RAM JSON & Hinglish LLM tailored for 8 GB phones"
+                    ),
+                    RecommendedPackItem(
+                        category = ModelCategory.ASR,
+                        modelId = "whisper_turbo",
+                        reason = "Lower-RAM English & Hindi speech recognition"
+                    ),
+                    RecommendedPackItem(
+                        category = ModelCategory.EMBEDDINGS,
+                        modelId = "multilingual-e5-small",
+                        reason = "Ultra-lightweight ONNX embeddings for local search"
+                    )
+                )
+            )
+            else -> RecommendedPackPlan(
+                tierTitle = "Balanced Starter Pack",
+                capabilitySummary = "$ramDisplay GB RAM · 12 GB Mode — keeps active usage under 3.8 GB RAM",
+                items = listOf(
+                    RecommendedPackItem(
+                        category = ModelCategory.LLM,
+                        modelId = "gemma-4-e2b",
+                        reason = "Balanced 2K–4K context LLM loaded on-demand within 12 GB RAM"
+                    ),
+                    RecommendedPackItem(
+                        category = ModelCategory.ASR,
+                        modelId = "maya_transcribe",
+                        reason = "Always-on Hinglish speech recognition pinned to CPU"
+                    ),
+                    RecommendedPackItem(
+                        category = ModelCategory.EMBEDDINGS,
+                        modelId = "embeddinggemma-2-740m",
+                        reason = "768-dim multilingual RAG loaded on-demand"
+                    )
+                )
+            )
+        }
+    }
+}
+
 /**
  * Pure JVM scanner & SHA-256 helper for Sunbo's local model directories.
  * Supports both app-private `files/models/...` and external sideload `Android/data/.../files/models/...`.
@@ -60,23 +156,37 @@ object LocalModelScanner {
             id = "gemma-4-e2b",
             category = ModelCategory.LLM,
             displayName = "Gemma 4 E2B-IT",
-            description = "Primary 12GB RAM model (~2.6 GB, 2K–4K ctx, multimodal audio capable)",
+            description = "Primary 12GB RAM model (~2.47 GB, 2K–4K ctx, multimodal audio capable)",
             relativePath = "gemma-4-E2B-it.litertlm",
             alternateFileNames = listOf("gemma-4-e2b-it.litertlm", "gemma4-e2b-it.litertlm"),
             recommendedTier = "Tier 1 (12GB)",
             defaultContextTokens = 4_096,
-            supportsAudioEncoder = true
+            supportsAudioEncoder = true,
+            downloadFiles = listOf(
+                ModelDownloadFile(
+                    url = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm",
+                    targetFileName = "gemma-4-E2B-it.litertlm"
+                )
+            ),
+            approxDownloadSizeMb = 2_468
         ),
         ModelSlotSpec(
             id = "gemma-4-e4b",
             category = ModelCategory.LLM,
             displayName = "Gemma 4 E4B-IT",
-            description = "Primary 16GB/24GB & 12GB Night Deep Brief (~3.65 GB, 4K–8K ctx)",
+            description = "Primary 16GB/24GB & 12GB Night Deep Brief (~3.49 GB, 4K–8K ctx)",
             relativePath = "gemma-4-E4B-it.litertlm",
             alternateFileNames = listOf("gemma-4-e4b-it.litertlm", "gemma4-e4b-it.litertlm"),
             recommendedTier = "Tier 2 (16–24GB) & 12GB Night",
             defaultContextTokens = 8_192,
-            supportsAudioEncoder = true
+            supportsAudioEncoder = true,
+            downloadFiles = listOf(
+                ModelDownloadFile(
+                    url = "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/resolve/main/gemma-4-E4B-it.litertlm",
+                    targetFileName = "gemma-4-E4B-it.litertlm"
+                )
+            ),
+            approxDownloadSizeMb = 3_490
         ),
         ModelSlotSpec(
             id = "qwen3-1.7b",
@@ -86,7 +196,14 @@ object LocalModelScanner {
             relativePath = "Qwen3-1.7B.litertlm",
             alternateFileNames = listOf("qwen3-1.7b.litertlm"),
             recommendedTier = "Benchmark",
-            defaultContextTokens = 4_096
+            defaultContextTokens = 4_096,
+            downloadFiles = listOf(
+                ModelDownloadFile(
+                    url = "https://huggingface.co/litert-community/Qwen3-1.7B/resolve/main/Qwen3-1.7B_dynamic_wi4b32_afp32.litertlm",
+                    targetFileName = "Qwen3-1.7B.litertlm"
+                )
+            ),
+            approxDownloadSizeMb = 932
         ),
         ModelSlotSpec(
             id = "lfm3-1.7b",
@@ -96,17 +213,32 @@ object LocalModelScanner {
             relativePath = "LFM3-1.7B-LiteRT.litertlm",
             alternateFileNames = listOf("LFM3-1.7B.litertlm", "lfm3-1.7b-litert.litertlm"),
             recommendedTier = "Benchmark",
-            defaultContextTokens = 4_096
+            defaultContextTokens = 4_096,
+            downloadFiles = listOf(
+                ModelDownloadFile(
+                    url = "https://huggingface.co/litert-community/LFM3-1.7B-LiteRT/resolve/main/LFM3-1.7B_mixed_int4_ekv4096.litertlm",
+                    targetFileName = "LFM3-1.7B-LiteRT.litertlm"
+                )
+            ),
+            approxDownloadSizeMb = 1_375
         ),
         ModelSlotSpec(
             id = "functiongemma-270m",
             category = ModelCategory.LLM,
             displayName = "FunctionGemma 270M Mobile Actions",
-            description = "Ultra-lightweight action-item & tool-calling test model",
+            description = "Ultra-lightweight action-item & tool-calling test model (gated HF repo)",
             relativePath = "functiongemma-270m-ft-mobile-actions.litertlm",
             alternateFileNames = listOf("functiongemma-270m.litertlm"),
             recommendedTier = "Tool Calling Test",
-            defaultContextTokens = 2_048
+            defaultContextTokens = 2_048,
+            downloadFiles = listOf(
+                ModelDownloadFile(
+                    url = "https://huggingface.co/litert-community/functiongemma-270m-ft-mobile-actions/resolve/main/mobile_actions_q8_ekv1024.litertlm",
+                    targetFileName = "functiongemma-270m-ft-mobile-actions.litertlm"
+                )
+            ),
+            approxDownloadSizeMb = 300,
+            requiresHfToken = true
         ),
 
         // --- ASR (CPU 4-thread / QNN, outside GPU LLM contention) ---
@@ -118,27 +250,58 @@ object LocalModelScanner {
             relativePath = "maya-transcribe-qwen3-asr-0.6b",
             alternateFileNames = listOf("qwen3-asr-0.6b", "maya-transcribe"),
             isDirectorySlot = true,
-            recommendedTier = "Primary Hinglish"
+            recommendedTier = "Primary Hinglish",
+            downloadFiles = listOf(
+                ModelDownloadFile(
+                    url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2",
+                    targetFileName = "archive.tar.bz2",
+                    isTarBz2Archive = true
+                )
+            ),
+            approxDownloadSizeMb = 838
         ),
         ModelSlotSpec(
             id = "whisper_turbo",
             category = ModelCategory.ASR,
             displayName = "Whisper Large v3 Turbo",
-            description = "Turnkey fallback (Q4_K_M/Q5_K_M/Q8_0 .bin or sherpa-onnx)",
+            description = "Turnkey fallback (Q5_0/Q4_K_M/Q8_0 .bin or sherpa-onnx)",
             relativePath = "whisper-large-v3-turbo",
-            alternateFileNames = listOf("whisper-v3-turbo", "ggml-large-v3-turbo-q4_k_m.bin", "ggml-large-v3-turbo-q8_0.bin"),
+            alternateFileNames = listOf(
+                "whisper-v3-turbo",
+                "ggml-large-v3-turbo-q5_0.bin",
+                "ggml-large-v3-turbo-q4_k_m.bin",
+                "ggml-large-v3-turbo-q8_0.bin"
+            ),
             isDirectorySlot = true,
-            recommendedTier = "Fallback"
+            recommendedTier = "Fallback",
+            downloadFiles = listOf(
+                ModelDownloadFile(
+                    url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+                    targetFileName = "ggml-large-v3-turbo-q5_0.bin"
+                )
+            ),
+            approxDownloadSizeMb = 547
         ),
         ModelSlotSpec(
             id = "indic_conformer",
             category = ModelCategory.ASR,
             displayName = "IndicConformer (AI4Bharat)",
-            description = "Ultra-low battery Hindi 120M / Multilingual 600M via sherpa-onnx",
+            description = "Ultra-low battery Hindi/Multilingual ONNX via sherpa-onnx",
             relativePath = "indic-conformer",
             alternateFileNames = listOf("indicconformer-hi-120m", "indicconformer-ml-600m"),
             isDirectorySlot = true,
-            recommendedTier = "Ultra-Low Battery"
+            recommendedTier = "Ultra-Low Battery",
+            downloadFiles = listOf(
+                ModelDownloadFile(
+                    url = "https://huggingface.co/meetsync/indic-conformer-onnx-sherpa/resolve/main/model.int8.onnx",
+                    targetFileName = "model.int8.onnx"
+                ),
+                ModelDownloadFile(
+                    url = "https://huggingface.co/meetsync/indic-conformer-onnx-sherpa/resolve/main/tokens.txt",
+                    targetFileName = "tokens.txt"
+                )
+            ),
+            approxDownloadSizeMb = 188
         ),
         ModelSlotSpec(
             id = "gemma4_native_audio",
@@ -159,7 +322,14 @@ object LocalModelScanner {
             description = "Primary LiteRT-LM multimodal/multilingual embedder (768-dim)",
             relativePath = "embeddinggemma-2-740m-litert-lm.litertlm",
             alternateFileNames = listOf("embeddinggemma-2-740m.litertlm", "embeddinggemma-2.litertlm"),
-            recommendedTier = "Primary RAG"
+            recommendedTier = "Primary RAG",
+            downloadFiles = listOf(
+                ModelDownloadFile(
+                    url = "https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm/resolve/main/embeddinggemma-2-740m.litertlm",
+                    targetFileName = "embeddinggemma-2-740m-litert-lm.litertlm"
+                )
+            ),
+            approxDownloadSizeMb = 462
         ),
         ModelSlotSpec(
             id = "multilingual-e5-small",
@@ -169,7 +339,18 @@ object LocalModelScanner {
             relativePath = "multilingual-e5-small",
             alternateFileNames = listOf("e5-small"),
             isDirectorySlot = true,
-            recommendedTier = "Benchmark RAG"
+            recommendedTier = "Benchmark RAG",
+            downloadFiles = listOf(
+                ModelDownloadFile(
+                    url = "https://huggingface.co/Xenova/multilingual-e5-small/resolve/main/onnx/model_int8.onnx",
+                    targetFileName = "model_int8.onnx"
+                ),
+                ModelDownloadFile(
+                    url = "https://huggingface.co/Xenova/multilingual-e5-small/resolve/main/tokenizer.json",
+                    targetFileName = "tokenizer.json"
+                )
+            ),
+            approxDownloadSizeMb = 129
         )
     )
 
@@ -447,5 +628,29 @@ class LocalModelRegistry @Inject constructor(
     fun sideloadDirectoryHint(): String {
         val base = sideloadModelsRoot?.absolutePath ?: "/sdcard/Android/data/${context.packageName}/files/models"
         return base
+    }
+
+    suspend fun deleteModel(modelId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val spec = LocalModelScanner.CATALOG.firstOrNull { it.id.equals(modelId, ignoreCase = true) }
+                ?: throw IllegalArgumentException("Unknown model '$modelId'")
+            require(!spec.isVirtualSharedLlm) { "Cannot delete virtual shared slot '$modelId'" }
+            val names = listOf(spec.relativePath) + spec.alternateFileNames
+            val roots = listOfNotNull(primaryModelsRoot, sideloadModelsRoot)
+            for (root in roots) {
+                val catDir = File(root, spec.category.folderName)
+                for (name in names) {
+                    val target = File(catDir, name)
+                    if (target.exists()) {
+                        target.deleteRecursively()
+                    }
+                    val partTarget = File(catDir, "$name.part")
+                    if (partTarget.exists()) partTarget.delete()
+                }
+            }
+            cachedSha256.remove(spec.id)
+            refreshSync()
+            Unit
+        }
     }
 }

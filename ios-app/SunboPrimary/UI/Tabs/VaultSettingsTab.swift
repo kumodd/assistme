@@ -65,6 +65,7 @@ public struct VaultSettingsTab: View {
                     pairedVaultCard
                     if let st = controller.liveStatus {
                         privacyKillSwitchCard(st)
+                        vaultModelsControlCard(st)
                         remoteAiSettingsCard(st)
                         remoteMicVadCard(st)
                         remoteRetentionCard(st)
@@ -199,6 +200,55 @@ public struct VaultSettingsTab: View {
                 }
             }
             .tint(SunboPalette.heroCoral)
+        }
+    }
+
+    private func vaultModelsControlCard(_ st: SovereignLiveStatusPayload) -> some View {
+        let m = controller.modelsState
+        let loadedCount = m?.models.filter(\.isLoaded).count ?? 0
+        let installedCount = m?.models.filter(\.isPresent).count ?? 0
+        let totalCount = m?.models.count ?? 0
+        let activeDownloads = m?.activeDownloadCount ?? 0
+
+        return MindSurfaceCard {
+            HStack {
+                GallerySectionLabel("Vault AI Models & Memory", subtitle: m?.activeProfileLabel ?? st.localAiStatusLabel)
+                Spacer()
+                if activeDownloads > 0 {
+                    StatusPill("\(activeDownloads) Downloading", fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft, systemImage: "arrow.down.circle.fill")
+                } else if let m {
+                    StatusPill("\(m.totalPssMb)/\(m.hardPssLimitMb) MB", fg: m.totalPssMb <= m.hardPssLimitMb ? SunboPalette.emerald : SunboPalette.heroCoral, bg: m.totalPssMb <= m.hardPssLimitMb ? SunboPalette.emeraldSoft : SunboPalette.heroCoralSoft)
+                }
+            }
+
+            if let m {
+                Text("Loaded in RAM: \(loadedCount) • Installed: \(installedCount)/\(totalCount) • Free Flash: \(SunboFormatters.formatStorageBytes(m.freeStorageBytes))")
+                    .font(.caption)
+                    .foregroundStyle(SunboPalette.inkSecondary)
+            } else {
+                Text("Load, unload, download over HTTPS once, or delete AI models directly on your Android Sovereign Vault.")
+                    .font(.caption)
+                    .foregroundStyle(SunboPalette.inkSecondary)
+            }
+
+            HStack(spacing: 8) {
+                NavigationLink {
+                    VaultModelManagerView(controller: controller)
+                } label: {
+                    Label("Manage Vault Models", systemImage: "cpu.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(SunboPalette.linkBlue)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+
+                SoftPillButton("Release RAM", systemImage: "memorychip", fg: SunboPalette.heroCoral, bg: SunboPalette.heroCoralSoft, border: SunboPalette.heroCoral.opacity(0.25), fullWidth: true, disabled: !controller.isReady) {
+                    controller.unloadAllTransientRemoteModels()
+                }
+            }
         }
     }
 
@@ -399,5 +449,553 @@ public struct VaultSettingsTab: View {
         silenceDraftMs = min(5000, max(800, Double(st.silenceTimeoutMs)))
         maxClipDraftSec = min(60, max(10, Double(st.maxSegmentDurationMs) / 1000.0))
         initializedSliders = true
+    }
+}
+
+private struct RemotePackItem: Identifiable {
+    let categoryLabel: String
+    let modelId: String
+    let reason: String
+    var id: String { modelId }
+}
+
+private struct RemotePackPlan {
+    let tierTitle: String
+    let capabilitySummary: String
+    let items: [RemotePackItem]
+}
+
+public struct VaultModelManagerView: View {
+    @Bindable public var controller: RemoteSovereignController
+
+    @State private var selectedTab: String = "LLM"
+    @State private var showRecommendedPackSheet = false
+    @State private var showHfTokenSheet = false
+    @State private var hfTokenInput = ""
+    @State private var deleteTarget: RemoteModelItemDto?
+    @State private var customUrlTarget: RemoteModelItemDto?
+    @State private var customUrlInput = ""
+
+    private let tabs: [(id: String, label: String)] = [
+        ("LLM", "LLM"),
+        ("ASR", "ASR"),
+        ("EMBEDDINGS", "Emb")
+    ]
+
+    private let tierOptions: [(id: String, label: String)] = [
+        ("AUTO", "Auto Detect"),
+        ("MODE_B_12GB", "Force Mode B (12GB)"),
+        ("MODE_A_16GB", "Force Mode A (16GB)"),
+        ("MODE_A_24GB", "Force Mode A (24GB)")
+    ]
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            if let m = controller.modelsState {
+                let pack = resolveRecommendedPack(m)
+                let recommendedIds = Set(pack.items.map { $0.modelId })
+
+                VStack(spacing: 10) {
+                    vaultSummaryCard(m, pack: pack)
+                    categoryTabBar(m)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 10)
+
+                let visibleModels = m.models.filter {
+                    $0.categoryName.caseInsensitiveCompare(selectedTab) == .orderedSame
+                }
+                ScrollView {
+                    LazyVStack(spacing: 10) {
+                        ForEach(visibleModels) { item in
+                            modelCard(
+                                item,
+                                modelsState: m,
+                                isRecommended: recommendedIds.contains(item.modelId)
+                            )
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 2)
+                    .padding(.bottom, 24)
+                }
+            } else {
+                MindSurfaceCard {
+                    ProgressView("Fetching Sovereign Vault model catalog...")
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }
+                .padding(16)
+                Spacer()
+            }
+        }
+        .background(SunboPalette.canvas.ignoresSafeArea())
+        .navigationTitle("Vault Models")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    Task { await controller.refreshRemoteModelsState() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .disabled(!controller.isReady)
+
+                Menu {
+                    Button("Recommended Pack", systemImage: "arrow.down.circle") {
+                        showRecommendedPackSheet = true
+                    }
+                    .disabled(!controller.isReady || controller.modelsState == nil)
+
+                    Button("Download All Missing", systemImage: "square.and.arrow.down.on.square") {
+                        controller.downloadAllMissingRemoteModels()
+                    }
+                    .disabled(!controller.isReady)
+
+                    Button(controller.modelsState?.hasHfToken == true ? "HF Token (Set)" : "Add HF Token", systemImage: "key") {
+                        hfTokenInput = ""
+                        showHfTokenSheet = true
+                    }
+                    .disabled(!controller.isReady)
+
+                    Menu("Device Tier") {
+                        ForEach(tierOptions, id: \.id) { opt in
+                            Button {
+                                controller.setRemoteDeviceTierOverride(opt.id)
+                            } label: {
+                                if controller.modelsState?.tierOverrideName == opt.id {
+                                    Label(opt.label, systemImage: "checkmark")
+                                } else {
+                                    Text(opt.label)
+                                }
+                            }
+                        }
+                    }
+                    .disabled(!controller.isReady)
+
+                    if controller.modelsState?.models.contains(where: { $0.isLoaded }) == true {
+                        Divider()
+                        Button("Release Transient RAM", systemImage: "memorychip") {
+                            controller.unloadAllTransientRemoteModels()
+                        }
+                        .disabled(!controller.isReady)
+                    }
+
+                    if let activeCount = controller.modelsState?.activeDownloadCount, activeCount > 0 {
+                        Divider()
+                        Button("Cancel Downloads (\(activeCount))", systemImage: "xmark.circle", role: .destructive) {
+                            controller.cancelRemoteDownload(nil)
+                        }
+                        .disabled(!controller.isReady)
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+            }
+        }
+        .task {
+            await controller.refreshRemoteModelsState()
+        }
+        .sheet(isPresented: $showRecommendedPackSheet) {
+            if let m = controller.modelsState {
+                recommendedPackSheet(m, pack: resolveRecommendedPack(m))
+            }
+        }
+        .alert("Delete Model on Vault?", isPresented: Binding(
+            get: { deleteTarget != nil },
+            set: { if !$0 { deleteTarget = nil } }
+        )) {
+            Button("Delete", role: .destructive) {
+                if let target = deleteTarget {
+                    controller.deleteRemoteModel(target.modelId)
+                }
+                deleteTarget = nil
+            }
+            Button("Cancel", role: .cancel) { deleteTarget = nil }
+        } message: {
+            Text("Unloads \(deleteTarget?.displayName ?? "model") if loaded and removes its weights from Android storage.")
+        }
+        .sheet(isPresented: $showHfTokenSheet) {
+            NavigationStack {
+                Form {
+                    Section("Hugging Face Token (Encrypted on Vault)") {
+                        SecureField("hf_...", text: $hfTokenInput)
+                        Text("Optional — required only for gated repos such as FunctionGemma 270M.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Section {
+                        Button("Save Token on Vault") {
+                            controller.setRemoteHfToken(hfTokenInput)
+                            showHfTokenSheet = false
+                        }
+                        if controller.modelsState?.hasHfToken == true {
+                            Button("Clear Vault Token", role: .destructive) {
+                                controller.setRemoteHfToken("")
+                                showHfTokenSheet = false
+                            }
+                        }
+                    }
+                }
+                .navigationTitle("HF Token")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Close") { showHfTokenSheet = false }
+                    }
+                }
+            }
+        }
+        .sheet(item: $customUrlTarget) { target in
+            NavigationStack {
+                Form {
+                    Section("Custom HTTPS URL for \(target.displayName)") {
+                        TextField("https://...", text: $customUrlInput)
+                            .keyboardType(.URL)
+                            .autocorrectionDisabled()
+                        Button("Start Download on Vault") {
+                            controller.downloadRemoteModel(target.modelId, customUrl: customUrlInput)
+                            customUrlTarget = nil
+                        }
+                        .disabled(customUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                .navigationTitle("Custom Model URL")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") { customUrlTarget = nil }
+                    }
+                }
+            }
+        }
+    }
+
+    private func resolveRecommendedPack(_ m: SovereignModelsStatePayload) -> RemotePackPlan {
+        let ramDisplay = String(format: "%.1f", m.detectedRamGb > 0 ? m.detectedRamGb : 12.0)
+        let isModeA = m.activeProfileLabel.contains("Mode A") || m.tierOverrideName.hasPrefix("MODE_A")
+        if isModeA {
+            return RemotePackPlan(
+                tierTitle: "Flagship Starter Pack",
+                capabilitySummary: "\(ramDisplay) GB RAM • Flagship Mode — simultaneous LLM, ASR & RAG",
+                items: [
+                    RemotePackItem(categoryLabel: "LLM", modelId: "gemma-4-e4b", reason: "Highest accuracy & 8K context; stays resident on GPU"),
+                    RemotePackItem(categoryLabel: "ASR", modelId: "maya_transcribe", reason: "Best English, Hindi & Hinglish accuracy pinned to CPU"),
+                    RemotePackItem(categoryLabel: "Emb", modelId: "embeddinggemma-2-740m", reason: "768-dim multilingual embeddings for full-day RAG")
+                ]
+            )
+        } else if m.detectedRamGb >= 0.1 && m.detectedRamGb < 10.0 {
+            return RemotePackPlan(
+                tierTitle: "Compact Starter Pack",
+                capabilitySummary: "\(ramDisplay) GB RAM • Lightweight picks sized to stay smooth on ≤8 GB devices",
+                items: [
+                    RemotePackItem(categoryLabel: "LLM", modelId: "qwen3-1.7b", reason: "Fast, low-RAM JSON & Hinglish LLM tailored for 8 GB phones"),
+                    RemotePackItem(categoryLabel: "ASR", modelId: "whisper_turbo", reason: "Lower-RAM English & Hindi speech recognition"),
+                    RemotePackItem(categoryLabel: "Emb", modelId: "multilingual-e5-small", reason: "Ultra-lightweight ONNX embeddings for local search")
+                ]
+            )
+        } else {
+            return RemotePackPlan(
+                tierTitle: "Balanced Starter Pack",
+                capabilitySummary: "\(ramDisplay) GB RAM • 12 GB Mode — keeps active usage under 3.8 GB RAM",
+                items: [
+                    RemotePackItem(categoryLabel: "LLM", modelId: "gemma-4-e2b", reason: "Balanced 2K–4K context LLM loaded on-demand within 12 GB RAM"),
+                    RemotePackItem(categoryLabel: "ASR", modelId: "maya_transcribe", reason: "Always-on Hinglish speech recognition pinned to CPU"),
+                    RemotePackItem(categoryLabel: "Emb", modelId: "embeddinggemma-2-740m", reason: "768-dim multilingual RAG loaded on-demand")
+                ]
+            )
+        }
+    }
+
+    private func recommendedPackSheet(_ m: SovereignModelsStatePayload, pack: RemotePackPlan) -> some View {
+        let byId = Dictionary(uniqueKeysWithValues: m.models.map { ($0.modelId, $0) })
+        let missing = pack.items.filter { byId[$0.modelId]?.isPresent != true }
+        let missingMb = missing.reduce(0) { $0 + (byId[$1.modelId]?.approxDownloadMb ?? 0) }
+
+        return NavigationStack {
+            List {
+                Section {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(pack.capabilitySummary)
+                            .font(.subheadline)
+                            .foregroundStyle(SunboPalette.inkSecondary)
+                        Text("Only 1 model is needed per category (LLM, ASR, Emb).")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(SunboPalette.inkPrimary)
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section("Tailored for Your Vault") {
+                    ForEach(pack.items) { item in
+                        let dto = byId[item.modelId]
+                        let isDownloading = dto.map { ["QUEUED", "DOWNLOADING", "EXTRACTING"].contains($0.downloadState) } ?? false
+                        let sizeText: String = {
+                            guard let dto else { return "—" }
+                            if dto.sizeBytes > 0 { return SunboFormatters.formatStorageBytes(dto.sizeBytes) }
+                            return dto.approxDownloadMb > 0 ? "~\(dto.approxDownloadMb) MB" : "—"
+                        }()
+                        let statusText = isDownloading ? "Downloading" : (dto?.isPresent == true ? "Installed" : "To download")
+                        let statusColor = isDownloading ? SunboPalette.linkBlue : (dto?.isPresent == true ? SunboPalette.emerald : SunboPalette.amber)
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("\(item.categoryLabel) • \(dto?.displayName ?? item.modelId)")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(SunboPalette.inkPrimary)
+                                Spacer()
+                                Text("\(statusText) • \(sizeText)")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(statusColor)
+                            }
+                            Text(item.reason)
+                                .font(.caption)
+                                .foregroundStyle(SunboPalette.inkSecondary)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
+                Section {
+                    if missing.isEmpty {
+                        Label("All recommended models are installed on Vault.", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(SunboPalette.emerald)
+                    } else {
+                        let totalText = missingMb >= 1024
+                            ? String(format: "%.2f GB", Double(missingMb) / 1024.0)
+                            : "~\(missingMb) MB"
+                        Button {
+                            controller.downloadRecommendedRemoteModels()
+                            showRecommendedPackSheet = false
+                        } label: {
+                            HStack {
+                                Label("Download Starter Pack on Vault", systemImage: "arrow.down.circle.fill")
+                                    .fontWeight(.semibold)
+                                Spacer()
+                                Text(totalText)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .disabled(!controller.isReady)
+                    }
+                }
+            }
+            .navigationTitle(pack.tierTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { showRecommendedPackSheet = false }
+                }
+            }
+        }
+    }
+
+    private func vaultSummaryCard(_ m: SovereignModelsStatePayload, pack: RemotePackPlan) -> some View {
+        let pssRatio = m.hardPssLimitMb > 0 ? min(1.0, Double(m.totalPssMb) / Double(m.hardPssLimitMb)) : 0
+        let withinBudget = m.totalPssMb <= m.hardPssLimitMb
+        let anyLoaded = m.models.contains { $0.isLoaded }
+        let allRecommendedReady = pack.items.all { item in
+            m.models.contains { $0.modelId == item.modelId && $0.isPresent }
+        }
+
+        return MindSurfaceCard {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("RAM \(m.totalPssMb) / \(m.hardPssLimitMb) MB")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                    Text("\(m.activeProfileLabel) • \(SunboFormatters.formatStorageBytes(m.freeStorageBytes)) free")
+                        .font(.caption)
+                        .foregroundStyle(SunboPalette.inkSecondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                if m.activeDownloadCount > 0 {
+                    SoftPillButton("Cancel (\(m.activeDownloadCount))", systemImage: "xmark", fg: SunboPalette.heroCoral, bg: SunboPalette.heroCoralSoft, border: nil, fullWidth: false, disabled: !controller.isReady) {
+                        controller.cancelRemoteDownload(nil)
+                    }
+                } else if anyLoaded {
+                    SoftPillButton("Free RAM", fg: SunboPalette.heroCoral, bg: SunboPalette.heroCoralSoft, border: nil, fullWidth: false, disabled: !controller.isReady) {
+                        controller.unloadAllTransientRemoteModels()
+                    }
+                } else if !allRecommendedReady {
+                    SoftPillButton("Starter Pack", systemImage: "arrow.down.circle", fg: .white, bg: SunboPalette.inkPrimary, border: nil, fullWidth: false, disabled: !controller.isReady) {
+                        showRecommendedPackSheet = true
+                    }
+                }
+            }
+
+            ProgressView(value: pssRatio)
+                .tint(withinBudget ? SunboPalette.emerald : SunboPalette.heroCoral)
+        }
+    }
+
+    private func categoryTabBar(_ m: SovereignModelsStatePayload) -> some View {
+        HStack(spacing: 4) {
+            ForEach(tabs, id: \.id) { tab in
+                let selected = selectedTab.caseInsensitiveCompare(tab.id) == .orderedSame
+                let group = m.models.filter { $0.categoryName.caseInsensitiveCompare(tab.id) == .orderedSame }
+                let hasReady = group.contains { $0.isPresent && !$0.isVirtualSharedLlm }
+                let hasLoaded = group.contains { $0.isLoaded }
+                let hasDownloading = group.contains { ["QUEUED", "DOWNLOADING", "EXTRACTING"].contains($0.downloadState) }
+
+                Button {
+                    selectedTab = tab.id
+                } label: {
+                    HStack(spacing: 5) {
+                        if hasDownloading {
+                            Circle()
+                                .fill(SunboPalette.linkBlue)
+                                .frame(width: 6, height: 6)
+                        } else if hasLoaded {
+                            Circle()
+                                .fill(SunboPalette.emerald)
+                                .frame(width: 6, height: 6)
+                        } else if hasReady {
+                            Image(systemName: "checkmark")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(selected ? Color.white.opacity(0.85) : SunboPalette.emerald)
+                        }
+                        Text(tab.label)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(selected ? .white : SunboPalette.inkPrimary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(selected ? SunboPalette.inkPrimary : Color.clear)
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(4)
+        .background(SunboPalette.tonalPill)
+        .clipShape(Capsule())
+    }
+
+    private func modelCard(
+        _ item: RemoteModelItemDto,
+        modelsState m: SovereignModelsStatePayload,
+        isRecommended: Bool
+    ) -> some View {
+        let isBusy = controller.busyModelIds.contains(item.modelId)
+        let isDownloading = ["QUEUED", "DOWNLOADING", "EXTRACTING"].contains(item.downloadState)
+        let isDefault = (item.categoryName == "LLM" && m.preferredLlmModelId == item.modelId) ||
+            (item.categoryName == "ASR" && m.activeAsrBackendId == item.modelId) ||
+            (item.categoryName == "EMBEDDINGS" && m.activeEmbeddingBackendId == item.modelId)
+        let sizeText = item.sizeBytes > 0
+            ? SunboFormatters.formatStorageBytes(item.sizeBytes)
+            : (item.approxDownloadMb > 0 ? "~\(item.approxDownloadMb) MB" : "Shared")
+
+        let stateLabel: String
+        let dotColor: Color
+        if isDownloading {
+            stateLabel = item.downloadState.capitalized
+            dotColor = SunboPalette.linkBlue
+        } else if item.isLoaded {
+            stateLabel = "Loaded"
+            dotColor = SunboPalette.emerald
+        } else if item.isVirtualSharedLlm {
+            stateLabel = "Shared"
+            dotColor = SunboPalette.inkMuted
+        } else if item.isPresent {
+            stateLabel = "Ready"
+            dotColor = SunboPalette.emerald
+        } else {
+            stateLabel = "Not installed"
+            dotColor = SunboPalette.amber
+        }
+
+        let tagSuffix = isDefault ? " • Default" : (isRecommended ? " • Recommended" : "")
+
+        return MindSurfaceCard(
+            background: item.isLoaded ? SunboPalette.emeraldSoft.opacity(0.55) : SunboPalette.surface,
+            borderColor: item.isLoaded ? SunboPalette.emerald.opacity(0.5) : (isRecommended ? SunboPalette.linkBlue.opacity(0.3) : SunboPalette.border)
+        ) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.displayName)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                        .lineLimit(1)
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: 6, height: 6)
+                        Text("\(stateLabel) • \(sizeText)\(tagSuffix)")
+                            .font(.caption)
+                            .foregroundStyle(isRecommended && !isDefault ? SunboPalette.linkBlue : SunboPalette.inkSecondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer()
+
+                HStack(spacing: 6) {
+                    if isDownloading {
+                        SoftPillButton("Cancel", systemImage: "xmark", fg: SunboPalette.heroCoral, bg: SunboPalette.heroCoralSoft, border: nil, fullWidth: false, disabled: !controller.isReady) {
+                            controller.cancelRemoteDownload(item.modelId)
+                        }
+                    } else if item.isVirtualSharedLlm {
+                        StatusPill("Shared", fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft)
+                    } else if !item.isPresent {
+                        SoftPillButton("Download", systemImage: "arrow.down.circle", fg: .white, bg: SunboPalette.inkPrimary, border: nil, fullWidth: false, disabled: !controller.isReady || isBusy) {
+                            controller.downloadRemoteModel(item.modelId)
+                        }
+                    } else if item.isLoaded {
+                        SoftPillButton("Unload", systemImage: "stop.fill", fg: SunboPalette.heroCoral, bg: SunboPalette.heroCoralSoft, border: nil, fullWidth: false, disabled: !controller.isReady || isBusy) {
+                            controller.unloadRemoteModel(item.modelId, categoryName: item.categoryName)
+                        }
+                    } else {
+                        SoftPillButton("Load", systemImage: "play.fill", fg: .white, bg: SunboPalette.inkPrimary, border: nil, fullWidth: false, disabled: !controller.isReady || isBusy) {
+                            controller.loadRemoteModel(item.modelId, categoryName: item.categoryName)
+                        }
+                    }
+
+                    if !item.isVirtualSharedLlm && !isDownloading {
+                        Menu {
+                            if item.isPresent && !isDefault {
+                                Button("Set as Default", systemImage: "checkmark.circle") {
+                                    switch item.categoryName {
+                                    case "LLM": controller.setRemotePreferredLlm(item.modelId)
+                                    case "ASR": controller.updateRemoteConfig(SovereignConfigUpdatePayload(asrBackendId: item.modelId))
+                                    default: controller.setRemoteEmbeddingBackend(item.modelId)
+                                    }
+                                }
+                            }
+                            Button("Custom HTTPS URL", systemImage: "link") {
+                                customUrlInput = ""
+                                customUrlTarget = item
+                            }
+                            if item.isPresent {
+                                Divider()
+                                Button("Delete Model", systemImage: "trash", role: .destructive) {
+                                    deleteTarget = item
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                                .font(.title3)
+                                .foregroundStyle(SunboPalette.inkSecondary)
+                                .frame(width: 28, height: 28)
+                        }
+                        .disabled(!controller.isReady || isBusy)
+                    }
+                }
+            }
+
+            if isDownloading {
+                ProgressView(value: Double(item.downloadProgress))
+                    .tint(SunboPalette.linkBlue)
+                let dlMb = Double(item.bytesDownloaded) / (1024 * 1024)
+                let totMb = Double(item.totalBytes) / (1024 * 1024)
+                Text(String(format: "%.1f / %.1f MB (%.0f%%)", dlMb, max(totMb, dlMb), item.downloadProgress * 100))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(SunboPalette.linkBlue)
+            } else if let err = item.errorMessage, !err.isEmpty, item.downloadState == "FAILED" {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundStyle(SunboPalette.heroCoral)
+            }
+        }
     }
 }

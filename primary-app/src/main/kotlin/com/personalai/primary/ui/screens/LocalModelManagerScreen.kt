@@ -8,11 +8,10 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -23,17 +22,21 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.filled.UploadFile
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -42,6 +45,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -49,9 +53,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -62,10 +69,21 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.personalai.primary.ai.models.LocalModelStatus
 import com.personalai.primary.ai.models.ModelCategory
+import com.personalai.primary.ai.models.ModelDownloadProgress
+import com.personalai.primary.ai.models.ModelDownloadState
 import com.personalai.primary.ai.models.ModelSlotSpec
+import com.personalai.primary.ai.models.RecommendedPackPlan
+import com.personalai.primary.ai.models.RecommendedPackResolver
+import com.personalai.primary.ai.runtime.RuntimeResidencySnapshot
 import com.personalai.primary.ui.theme.SecondMindColors
+import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalLayoutApi::class)
+private val MODEL_MANAGER_TABS = listOf(
+    ModelCategory.LLM to "LLM",
+    ModelCategory.ASR to "ASR",
+    ModelCategory.EMBEDDINGS to "Emb"
+)
+
 @Composable
 fun LocalModelManagerScreen(
     onBack: () -> Unit,
@@ -74,10 +92,20 @@ fun LocalModelManagerScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
+    val coroutineScope = rememberCoroutineScope()
+
+    var selectedCategory by rememberSaveable { mutableStateOf(ModelCategory.LLM) }
+    var showHeaderMenu by remember { mutableStateOf(false) }
+    var showRecommendedPackDialog by remember { mutableStateOf(false) }
 
     var pendingImportSlot by remember { mutableStateOf<ModelSlotSpec?>(null) }
     var shaDialogSlot by remember { mutableStateOf<LocalModelStatus?>(null) }
     var expectedHashInput by remember { mutableStateOf("") }
+    var showHfTokenDialog by remember { mutableStateOf(false) }
+    var hfTokenInput by remember { mutableStateOf("") }
+    var customUrlSlot by remember { mutableStateOf<LocalModelStatus?>(null) }
+    var customUrlInput by remember { mutableStateOf("") }
+    var deleteConfirmSlot by remember { mutableStateOf<LocalModelStatus?>(null) }
 
     BackHandler(onBack = onBack)
 
@@ -103,12 +131,27 @@ fun LocalModelManagerScreen(
         viewModel.clearNotice()
     }
 
+    val activeDownloads = uiState.downloads.values.count { it.state.isActive }
+    val res = uiState.residency
+    val recommendedPack = remember(res.activeProfile, res.detectedRamGb) {
+        RecommendedPackResolver.resolve(
+            isModeA = res.activeProfile.isModeA,
+            detectedRamGb = res.detectedRamGb
+        )
+    }
+    val recommendedIds = remember(recommendedPack) {
+        recommendedPack.items.map { it.modelId }.toSet()
+    }
+    val allRecommendedReady = recommendedPack.items.all { item ->
+        uiState.models.any { it.spec.id == item.modelId && it.isPresent }
+    }
+
     Scaffold(
         containerColor = SecondMindColors.Canvas,
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             GalleryTopBar(
-                title = "Local Model Manager",
+                title = "Models",
                 centered = false,
                 leading = {
                     IconButton(onClick = onBack) {
@@ -127,109 +170,157 @@ fun LocalModelManagerScreen(
                             tint = SecondMindColors.PrimaryInk
                         )
                     }
+                    Box {
+                        IconButton(onClick = { showHeaderMenu = true }) {
+                            Icon(
+                                imageVector = Icons.Default.MoreVert,
+                                contentDescription = "More actions",
+                                tint = SecondMindColors.PrimaryInk
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showHeaderMenu,
+                            onDismissRequest = { showHeaderMenu = false },
+                            containerColor = SecondMindColors.CardSurface
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Recommended Pack") },
+                                onClick = {
+                                    showHeaderMenu = false
+                                    showRecommendedPackDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Download All Missing") },
+                                onClick = {
+                                    showHeaderMenu = false
+                                    viewModel.downloadAllMissing()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (uiState.hasHfToken) "HF Token (Set)" else "Add HF Token") },
+                                onClick = {
+                                    showHeaderMenu = false
+                                    hfTokenInput = ""
+                                    showHfTokenDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Copy adb push Commands") },
+                                onClick = {
+                                    showHeaderMenu = false
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("Sunbo adb push", viewModel.buildAdbPushCommandBlock()))
+                                    coroutineScope.launch {
+                                        snackbarHostState.showSnackbar("Copied adb push commands")
+                                    }
+                                }
+                            )
+                            if (res.llmResident || res.embeddingResident) {
+                                DropdownMenuItem(
+                                    text = { Text("Release Transient RAM") },
+                                    onClick = {
+                                        showHeaderMenu = false
+                                        viewModel.unloadTransientModels()
+                                    }
+                                )
+                            }
+                            if (activeDownloads > 0) {
+                                DropdownMenuItem(
+                                    text = { Text("Cancel All Downloads ($activeDownloads)", color = SecondMindColors.CoralAlert) },
+                                    onClick = {
+                                        showHeaderMenu = false
+                                        viewModel.cancelAllDownloads()
+                                    }
+                                )
+                            }
+                        }
+                    }
                 }
             )
         }
     ) { innerPadding ->
-        LazyColumn(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .padding(horizontal = 16.dp),
-            contentPadding = PaddingValues(vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            item {
-                val res = uiState.residency
-                MindSurfaceCard(
-                    containerColor = SecondMindColors.EmeraldContainer,
-                    borderColor = SecondMindColors.EmeraldPrivacy.copy(alpha = 0.25f)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Icon(Icons.Default.Shield, contentDescription = null, tint = SecondMindColors.EmeraldPrivacy, modifier = Modifier.size(18.dp))
-                            Text("Zero-Network Local Storage", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = SecondMindColors.EmeraldPrivacy)
-                        }
-                        StatusPill(
-                            label = res.activeProfile.label.substringBefore(" "),
-                            dotColor = SecondMindColors.EmeraldPrivacy,
-                            containerColor = SecondMindColors.CardSurface
-                        )
-                    }
-                    Text(
-                        "Device RAM: ${"%.1f".format(res.detectedRamGb)} GB • Process PSS: ${res.totalPssMb} / ${res.activeProfile.hardPssLimitMb} MB",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = SecondMindColors.PrimaryInk
-                    )
-                    Text(
-                        "Sideload path: ${uiState.sideloadDirectoryHint}",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = SecondMindColors.SecondaryInk
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SoftPillButton(
-                            text = "Copy adb push cmds",
-                            icon = Icons.Default.ContentCopy,
-                            compact = true,
-                            containerColor = SecondMindColors.PrimaryInk,
-                            contentColor = Color.White,
-                            onClick = {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText("Sunbo adb push", viewModel.buildAdbPushCommandBlock()))
-                            }
-                        )
-                        if (res.llmResident || res.embeddingResident) {
-                            SoftPillButton(
-                                text = "Release RAM",
-                                icon = Icons.Default.DeleteOutline,
-                                compact = true,
-                                containerColor = SecondMindColors.HeroCoralSoft,
-                                contentColor = SecondMindColors.CoralAlert,
-                                onClick = viewModel::unloadTransientModels
-                            )
-                        }
-                    }
-                }
-            }
+            CompactRamStatusStrip(
+                residency = res,
+                activeDownloads = activeDownloads,
+                showStarterPackButton = !allRecommendedReady,
+                onCancelDownloads = viewModel::cancelAllDownloads,
+                onReleaseRam = viewModel::unloadTransientModels,
+                onOpenStarterPack = { showRecommendedPackDialog = true }
+            )
+
+            ModelCategoryTabs(
+                selectedCategory = selectedCategory,
+                models = uiState.models,
+                residency = res,
+                downloads = uiState.downloads,
+                onSelect = { selectedCategory = it }
+            )
 
             if (uiState.isImportingFile || uiState.isTestingModelLoad) {
-                item {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                }
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                )
             }
 
-            ModelCategory.entries.forEach { category ->
-                val group = uiState.models.filter { it.spec.category == category }
-                if (group.isNotEmpty()) {
-                    item {
-                        GallerySectionLabel("${category.displayName} Models (${group.count { it.isPresent }}/${group.size} Ready)")
-                    }
-                    items(group, key = { it.spec.id }) { status ->
-                        LocalModelSlotCard(
-                            status = status,
-                            isVerifying = uiState.verifyingModelIds.contains(status.spec.id),
-                            isBusy = uiState.isImportingFile || uiState.isTestingModelLoad,
-                            onImport = {
-                                pendingImportSlot = status.spec
-                                filePickerLauncher.launch(arrayOf("*/*"))
-                            },
-                            onVerifySha256 = {
-                                expectedHashInput = status.computedSha256.orEmpty()
-                                shaDialogSlot = status
-                            },
-                            onTestLoad = { viewModel.testLoadModel(status) }
-                        )
-                    }
+            val visibleModels = uiState.models.filter { it.spec.category == selectedCategory }
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+                contentPadding = PaddingValues(top = 10.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                items(visibleModels, key = { it.spec.id }) { status ->
+                    LocalModelSlotCard(
+                        status = status,
+                        isRecommended = recommendedIds.contains(status.spec.id),
+                        isLoadedInRam = isModelLoadedInRam(status, res),
+                        downloadProgress = uiState.downloads[status.spec.id],
+                        isVerifying = uiState.verifyingModelIds.contains(status.spec.id),
+                        isBusy = uiState.isImportingFile || uiState.isTestingModelLoad,
+                        onDownload = { viewModel.downloadModel(status.spec.id) },
+                        onDownloadCustomUrl = {
+                            customUrlInput = status.spec.downloadFiles.firstOrNull()?.url.orEmpty()
+                            customUrlSlot = status
+                        },
+                        onCancelDownload = { viewModel.cancelDownload(status.spec.id) },
+                        onImport = {
+                            pendingImportSlot = status.spec
+                            filePickerLauncher.launch(arrayOf("*/*"))
+                        },
+                        onVerifySha256 = {
+                            expectedHashInput = status.computedSha256.orEmpty()
+                            shaDialogSlot = status
+                        },
+                        onLoad = { viewModel.testLoadModel(status) },
+                        onUnload = { viewModel.unloadSpecificModel(status) },
+                        onDelete = { deleteConfirmSlot = status }
+                    )
                 }
             }
-
-            item { Spacer(Modifier.height(24.dp)) }
         }
+    }
+
+    if (showRecommendedPackDialog) {
+        RecommendedPackDialog(
+            plan = recommendedPack,
+            models = uiState.models,
+            downloads = uiState.downloads,
+            onDismiss = { showRecommendedPackDialog = false },
+            onDownloadPack = {
+                viewModel.downloadRecommendedPack()
+                showRecommendedPackDialog = false
+            }
+        )
     }
 
     shaDialogSlot?.let { target ->
@@ -267,69 +358,646 @@ fun LocalModelManagerScreen(
             }
         )
     }
+
+    if (showHfTokenDialog) {
+        AlertDialog(
+            onDismissRequest = { showHfTokenDialog = false },
+            containerColor = SecondMindColors.CardSurface,
+            title = { Text("Hugging Face Access Token") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Optional — only needed for gated repos such as FunctionGemma 270M. Stored encrypted in Android Keystore.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SecondMindColors.SecondaryInk
+                    )
+                    OutlinedTextField(
+                        value = hfTokenInput,
+                        onValueChange = { hfTokenInput = it },
+                        label = { Text("hf_...") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.saveHuggingFaceToken(hfTokenInput)
+                        showHfTokenDialog = false
+                    }
+                ) { Text("Save Token") }
+            },
+            dismissButton = {
+                Row {
+                    if (uiState.hasHfToken) {
+                        TextButton(onClick = {
+                            viewModel.saveHuggingFaceToken("")
+                            showHfTokenDialog = false
+                        }) { Text("Clear", color = SecondMindColors.CoralAlert) }
+                    }
+                    TextButton(onClick = { showHfTokenDialog = false }) { Text("Cancel") }
+                }
+            }
+        )
+    }
+
+    customUrlSlot?.let { target ->
+        AlertDialog(
+            onDismissRequest = { customUrlSlot = null },
+            containerColor = SecondMindColors.CardSurface,
+            title = { Text("Custom HTTPS URL: ${target.spec.displayName}") },
+            text = {
+                OutlinedTextField(
+                    value = customUrlInput,
+                    onValueChange = { customUrlInput = it },
+                    label = { Text("https://...") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.downloadModel(target.spec.id, customUrl = customUrlInput, forceRedownload = true)
+                    customUrlSlot = null
+                }) { Text("Download") }
+            },
+            dismissButton = {
+                TextButton(onClick = { customUrlSlot = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    deleteConfirmSlot?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteConfirmSlot = null },
+            containerColor = SecondMindColors.CardSurface,
+            title = { Text("Delete ${target.spec.displayName}?") },
+            text = { Text("Unloads the model if active and removes local weights from storage.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.deleteModel(target)
+                    deleteConfirmSlot = null
+                }) { Text("Delete", color = SecondMindColors.CoralAlert) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteConfirmSlot = null }) { Text("Cancel") }
+            }
+        )
+    }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RecommendedPackDialog(
+    plan: RecommendedPackPlan,
+    models: List<LocalModelStatus>,
+    downloads: Map<String, ModelDownloadProgress>,
+    onDismiss: () -> Unit,
+    onDownloadPack: () -> Unit
+) {
+    val modelsById = models.associateBy { it.spec.id }
+    val missingItems = plan.items.filter { modelsById[it.modelId]?.isPresent != true }
+    val missingDownloadMb = missingItems.sumOf { modelsById[it.modelId]?.spec?.approxDownloadSizeMb ?: 0 }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SecondMindColors.CardSurface,
+        title = { Text(plan.tierTitle) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = plan.capabilitySummary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SecondMindColors.SecondaryInk
+                )
+                Text(
+                    text = "Only 1 model is needed per category (LLM, ASR, Emb).",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Medium,
+                    color = SecondMindColors.PrimaryInk
+                )
+
+                HorizontalDivider(color = SecondMindColors.HairlineBorder)
+
+                plan.items.forEach { item ->
+                    val status = modelsById[item.modelId]
+                    val dl = downloads[item.modelId]
+                    val shortCategory = MODEL_MANAGER_TABS.firstOrNull { it.first == item.category }?.second ?: item.category.displayName
+                    val sizeText = formatModelSize(status)
+                    val stateText = when {
+                        dl?.state?.isActive == true -> dl.state.name.lowercase().replaceFirstChar { it.uppercase() }
+                        status?.isPresent == true -> "Installed"
+                        else -> "To download"
+                    }
+                    val stateColor = when {
+                        dl?.state?.isActive == true -> SecondMindColors.CyanAccent
+                        status?.isPresent == true -> SecondMindColors.EmeraldPrivacy
+                        else -> SecondMindColors.AmberHighlight
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "$shortCategory · ${status?.spec?.displayName ?: item.modelId}",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SecondMindColors.PrimaryInk,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "$stateText · $sizeText",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Medium,
+                                color = stateColor
+                            )
+                        }
+                        Text(
+                            text = item.reason,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SecondMindColors.SecondaryInk
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = SecondMindColors.HairlineBorder)
+
+                Text(
+                    text = if (missingItems.isEmpty()) {
+                        "All recommended models for your device are installed."
+                    } else {
+                        val sizeLabel = if (missingDownloadMb >= 1024) {
+                            "%.2f GB".format(missingDownloadMb / 1024.0)
+                        } else {
+                            "~$missingDownloadMb MB"
+                        }
+                        "One-time HTTPS download: $sizeLabel (${missingItems.size} model${if (missingItems.size == 1) "" else "s"})."
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SecondMindColors.MutedText
+                )
+            }
+        },
+        confirmButton = {
+            if (missingItems.isNotEmpty()) {
+                TextButton(onClick = onDownloadPack) {
+                    Text("Download Pack")
+                }
+            } else {
+                TextButton(onClick = onDismiss) {
+                    Text("Done")
+                }
+            }
+        },
+        dismissButton = {
+            if (missingItems.isNotEmpty()) {
+                TextButton(onClick = onDismiss) {
+                    Text("Close")
+                }
+            }
+        }
+    )
+}
+
+@Composable
+private fun CompactRamStatusStrip(
+    residency: RuntimeResidencySnapshot,
+    activeDownloads: Int,
+    showStarterPackButton: Boolean,
+    onCancelDownloads: () -> Unit,
+    onReleaseRam: () -> Unit,
+    onOpenStarterPack: () -> Unit
+) {
+    val limitMb = residency.activeProfile.hardPssLimitMb.coerceAtLeast(1)
+    val pssRatio = (residency.totalPssMb.toFloat() / limitMb).coerceIn(0f, 1f)
+    val withinBudget = residency.totalPssMb <= residency.activeProfile.hardPssLimitMb
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        shape = RoundedCornerShape(16.dp),
+        color = SecondMindColors.CardSurface
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "RAM ${residency.totalPssMb} / ${residency.activeProfile.hardPssLimitMb} MB",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = SecondMindColors.PrimaryInk
+                    )
+                    Text(
+                        text = "· ${residency.activeProfile.label.substringBefore(" ")} (${"%.0f".format(residency.detectedRamGb)}GB)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SecondMindColors.MutedText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                when {
+                    activeDownloads > 0 -> {
+                        SoftPillButton(
+                            text = "Cancel ($activeDownloads)",
+                            icon = Icons.Default.Close,
+                            compact = true,
+                            containerColor = SecondMindColors.HeroCoralSoft,
+                            contentColor = SecondMindColors.CoralAlert,
+                            onClick = onCancelDownloads
+                        )
+                    }
+                    residency.llmResident || residency.embeddingResident -> {
+                        SoftPillButton(
+                            text = "Free RAM",
+                            compact = true,
+                            containerColor = SecondMindColors.HeroCoralSoft,
+                            contentColor = SecondMindColors.CoralAlert,
+                            onClick = onReleaseRam
+                        )
+                    }
+                    showStarterPackButton -> {
+                        SoftPillButton(
+                            text = "Starter Pack",
+                            icon = Icons.Default.Download,
+                            compact = true,
+                            containerColor = SecondMindColors.PrimaryInk,
+                            contentColor = Color.White,
+                            onClick = onOpenStarterPack
+                        )
+                    }
+                }
+            }
+
+            LinearProgressIndicator(
+                progress = { pssRatio },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(2.dp)),
+                color = if (withinBudget) SecondMindColors.EmeraldPrivacy else SecondMindColors.CoralAlert,
+                trackColor = SecondMindColors.CardElevated
+            )
+        }
+    }
+}
+
+@Composable
+private fun ModelCategoryTabs(
+    selectedCategory: ModelCategory,
+    models: List<LocalModelStatus>,
+    residency: RuntimeResidencySnapshot,
+    downloads: Map<String, ModelDownloadProgress>,
+    onSelect: (ModelCategory) -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = SecondMindColors.CardElevated,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            MODEL_MANAGER_TABS.forEach { (category, shortLabel) ->
+                val selected = selectedCategory == category
+                val group = models.filter { it.spec.category == category }
+                val hasReady = group.any { it.isPresent && !it.spec.isVirtualSharedLlm }
+                val hasLoaded = group.any { isModelLoadedInRam(it, residency) }
+                val hasDownloading = group.any { downloads[it.spec.id]?.state?.isActive == true }
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(50))
+                        .background(if (selected) SecondMindColors.PrimaryInk else Color.Transparent)
+                        .clickable { onSelect(category) }
+                        .padding(vertical = 9.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        when {
+                            hasDownloading -> {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(SecondMindColors.CyanAccent)
+                                )
+                            }
+                            hasLoaded -> {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(SecondMindColors.EmeraldPrivacy)
+                                )
+                            }
+                            hasReady -> {
+                                Icon(
+                                    imageVector = Icons.Default.Check,
+                                    contentDescription = null,
+                                    tint = if (selected) Color.White.copy(alpha = 0.85f) else SecondMindColors.EmeraldPrivacy,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                            }
+                        }
+                        Text(
+                            text = shortLabel,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (selected) Color.White else SecondMindColors.PrimaryInk,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun isModelLoadedInRam(status: LocalModelStatus, res: RuntimeResidencySnapshot): Boolean {
+    return when (status.spec.category) {
+        ModelCategory.LLM -> res.llmResident && res.activeLlmModelId.equals(status.spec.id, ignoreCase = true)
+        ModelCategory.ASR -> res.asrResident && res.activeAsrBackend?.wireId.equals(status.spec.id, ignoreCase = true)
+        ModelCategory.EMBEDDINGS -> res.embeddingResident && res.activeEmbeddingModelId.equals(status.spec.id, ignoreCase = true)
+    }
+}
+
+private fun formatModelSize(status: LocalModelStatus?): String {
+    if (status == null) return "—"
+    return when {
+        status.sizeBytes >= 1024L * 1024L * 1024L -> "%.2f GB".format(status.sizeBytes / (1024.0 * 1024.0 * 1024.0))
+        status.sizeBytes > 0L -> "%.1f MB".format(status.sizeBytes / (1024.0 * 1024.0))
+        else -> if (status.spec.approxDownloadSizeMb > 0) "~${status.spec.approxDownloadSizeMb} MB" else "Shared"
+    }
+}
+
 @Composable
 private fun LocalModelSlotCard(
     status: LocalModelStatus,
+    isRecommended: Boolean,
+    isLoadedInRam: Boolean,
+    downloadProgress: ModelDownloadProgress?,
     isVerifying: Boolean,
     isBusy: Boolean,
+    onDownload: () -> Unit,
+    onDownloadCustomUrl: () -> Unit,
+    onCancelDownload: () -> Unit,
     onImport: () -> Unit,
     onVerifySha256: () -> Unit,
-    onTestLoad: () -> Unit
+    onLoad: () -> Unit,
+    onUnload: () -> Unit,
+    onDelete: () -> Unit
 ) {
-    val sizeLabel = when {
-        status.sizeBytes >= 1024L * 1024L * 1024L -> "%.2f GB".format(status.sizeBytes / (1024.0 * 1024.0 * 1024.0))
-        status.sizeBytes > 0L -> "%.1f MB".format(status.sizeBytes / (1024.0 * 1024.0))
-        else -> "0 MB"
+    var showOverflowMenu by remember { mutableStateOf(false) }
+
+    val sizeLabel = formatModelSize(status)
+    val isDownloading = downloadProgress?.state?.isActive == true
+
+    val (stateLabel, dotColor) = when {
+        isDownloading -> "Downloading" to SecondMindColors.CyanAccent
+        isLoadedInRam -> "Loaded" to SecondMindColors.EmeraldPrivacy
+        status.spec.isVirtualSharedLlm -> "Shared" to SecondMindColors.MutedText
+        status.isPresent -> "Ready" to SecondMindColors.EmeraldPrivacy
+        else -> "Not installed" to SecondMindColors.AmberHighlight
     }
 
+    val tierTag = if (isRecommended) "Recommended" else status.spec.recommendedTier
+
     MindSurfaceCard(
-        containerColor = if (status.isPresent) SecondMindColors.CardSurface else SecondMindColors.CardElevated,
-        borderColor = if (status.isPresent) SecondMindColors.EmeraldPrivacy.copy(alpha = 0.28f) else SecondMindColors.HairlineBorder
+        containerColor = if (isLoadedInRam) SecondMindColors.EmeraldContainer.copy(alpha = 0.45f) else SecondMindColors.CardSurface,
+        borderColor = when {
+            isLoadedInRam -> SecondMindColors.EmeraldPrivacy.copy(alpha = 0.65f)
+            status.isPresent -> SecondMindColors.EmeraldPrivacy.copy(alpha = 0.22f)
+            isRecommended -> SecondMindColors.CyanAccent.copy(alpha = 0.30f)
+            else -> SecondMindColors.HairlineBorder
+        }
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
                 Text(
-                    status.spec.displayName,
+                    text = status.spec.displayName,
                     style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = SecondMindColors.PrimaryInk
-                )
-                Text(
-                    "${status.spec.recommendedTier} • ${status.spec.relativePath}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = SecondMindColors.MutedText,
+                    fontWeight = FontWeight.SemiBold,
+                    color = SecondMindColors.PrimaryInk,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(dotColor)
+                    )
+                    Text(
+                        text = "$stateLabel · $sizeLabel · $tierTag",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isRecommended) SecondMindColors.CyanAccent else SecondMindColors.SecondaryInk,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
-            StatusPill(
-                label = if (status.isPresent) sizeLabel else "Missing",
-                dotColor = if (status.isPresent) SecondMindColors.EmeraldPrivacy else SecondMindColors.AmberHighlight,
-                containerColor = if (status.isPresent) SecondMindColors.EmeraldContainer else SecondMindColors.AmberContainer
-            )
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                when {
+                    isDownloading -> {
+                        SoftPillButton(
+                            text = "Cancel",
+                            icon = Icons.Default.Close,
+                            compact = true,
+                            containerColor = SecondMindColors.HeroCoralSoft,
+                            contentColor = SecondMindColors.CoralAlert,
+                            onClick = onCancelDownload
+                        )
+                    }
+                    status.spec.isVirtualSharedLlm -> {
+                        StatusPill(
+                            label = "Shared",
+                            dotColor = SecondMindColors.CyanAccent,
+                            containerColor = SecondMindColors.BlueSoftContainer
+                        )
+                    }
+                    !status.isPresent -> {
+                        SoftPillButton(
+                            text = "Download",
+                            icon = Icons.Default.Download,
+                            compact = true,
+                            enabled = !isBusy,
+                            containerColor = SecondMindColors.PrimaryInk,
+                            contentColor = Color.White,
+                            onClick = onDownload
+                        )
+                    }
+                    isLoadedInRam -> {
+                        SoftPillButton(
+                            text = "Unload",
+                            icon = Icons.Default.Stop,
+                            compact = true,
+                            enabled = !isBusy,
+                            containerColor = SecondMindColors.HeroCoralSoft,
+                            contentColor = SecondMindColors.CoralAlert,
+                            onClick = onUnload
+                        )
+                    }
+                    else -> {
+                        SoftPillButton(
+                            text = "Load",
+                            icon = Icons.Default.PlayArrow,
+                            compact = true,
+                            enabled = !isBusy,
+                            containerColor = SecondMindColors.PrimaryInk,
+                            contentColor = Color.White,
+                            onClick = onLoad
+                        )
+                    }
+                }
+
+                if (!status.spec.isVirtualSharedLlm && !isDownloading) {
+                    Box {
+                        IconButton(
+                            onClick = { showOverflowMenu = true },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.MoreVert,
+                                contentDescription = "Model actions",
+                                tint = SecondMindColors.SecondaryInk,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showOverflowMenu,
+                            onDismissRequest = { showOverflowMenu = false },
+                            containerColor = SecondMindColors.CardSurface
+                        ) {
+                            if (!status.isPresent) {
+                                DropdownMenuItem(
+                                    text = { Text("Import Local File") },
+                                    enabled = !isBusy,
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onImport()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Download from URL") },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onDownloadCustomUrl()
+                                    }
+                                )
+                            } else {
+                                DropdownMenuItem(
+                                    text = { Text(if (isVerifying) "Hashing..." else "Verify SHA-256") },
+                                    enabled = !isVerifying,
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onVerifySha256()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Replace Local File") },
+                                    enabled = !isBusy,
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onImport()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Redownload from URL") },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onDownloadCustomUrl()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Delete Model", color = SecondMindColors.CoralAlert) },
+                                    enabled = !isBusy,
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onDelete()
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        Text(status.spec.description, style = MaterialTheme.typography.bodySmall, color = SecondMindColors.SecondaryInk)
+        Text(
+            text = status.spec.description,
+            style = MaterialTheme.typography.bodySmall,
+            color = SecondMindColors.SecondaryInk,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
 
-        if (status.isPresent) {
-            Text(
-                "Location: ${status.storageRootLabel} (${status.detailNote})",
-                style = MaterialTheme.typography.labelSmall,
-                color = SecondMindColors.SecondaryInk
-            )
-        } else {
-            Text(
-                status.detailNote,
-                style = MaterialTheme.typography.labelSmall,
-                color = SecondMindColors.MutedText
-            )
+        if (downloadProgress != null && downloadProgress.state != ModelDownloadState.IDLE && downloadProgress.state != ModelDownloadState.COMPLETED) {
+            val dlMb = downloadProgress.bytesDownloaded / (1024.0 * 1024.0)
+            val totMb = downloadProgress.totalBytes / (1024.0 * 1024.0)
+            val spdMb = downloadProgress.speedBytesPerSec / (1024.0 * 1024.0)
+            if (isDownloading) {
+                if (downloadProgress.state == ModelDownloadState.DOWNLOADING && downloadProgress.totalBytes > 0L) {
+                    LinearProgressIndicator(
+                        progress = { downloadProgress.progressFraction },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+                Text(
+                    "${downloadProgress.state.name}: ${"%.1f".format(dlMb)} / ${"%.1f".format(totMb)} MB (${"%.1f".format(spdMb)} MB/s) · ${downloadProgress.currentFileName}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SecondMindColors.CyanAccent
+                )
+            } else if (downloadProgress.state == ModelDownloadState.FAILED || downloadProgress.state == ModelDownloadState.CANCELLED) {
+                Text(
+                    downloadProgress.errorMessage ?: downloadProgress.state.name,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SecondMindColors.CoralAlert
+                )
+            }
         }
 
         status.computedSha256?.let { sha ->
@@ -349,39 +1017,6 @@ private fun LocalModelSlotCard(
                     style = MaterialTheme.typography.labelSmall,
                     fontFamily = FontFamily.Monospace,
                     color = if (status.sha256Verified == false) SecondMindColors.CoralAlert else SecondMindColors.PrimaryInk
-                )
-            }
-        }
-
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            if (!status.spec.isVirtualSharedLlm) {
-                SoftPillButton(
-                    text = if (status.isPresent) "Replace File" else "Import File",
-                    icon = Icons.Default.UploadFile,
-                    compact = true,
-                    enabled = !isBusy,
-                    containerColor = SecondMindColors.CardElevated,
-                    onClick = onImport
-                )
-            }
-            if (status.isPresent && !status.spec.isVirtualSharedLlm) {
-                SoftPillButton(
-                    text = if (isVerifying) "Hashing..." else "SHA-256",
-                    icon = Icons.Default.CheckCircle,
-                    compact = true,
-                    enabled = !isVerifying,
-                    containerColor = SecondMindColors.BlueSoftContainer,
-                    contentColor = SecondMindColors.PrimaryInk,
-                    onClick = onVerifySha256
-                )
-                SoftPillButton(
-                    text = "Test Load",
-                    icon = Icons.Default.PlayArrow,
-                    compact = true,
-                    enabled = !isBusy,
-                    containerColor = SecondMindColors.PrimaryInk,
-                    contentColor = Color.White,
-                    onClick = onTestLoad
                 )
             }
         }

@@ -14,10 +14,13 @@ import com.personalai.primary.ai.contracts.LlmEngine
 import com.personalai.primary.ai.models.LocalModelRegistry
 import com.personalai.primary.ai.models.LocalModelStatus
 import com.personalai.primary.ai.models.ModelCategory
+import com.personalai.primary.ai.models.ModelDownloadManager
+import com.personalai.primary.ai.models.ModelDownloadProgress
 import com.personalai.primary.ai.models.ModelSlotSpec
 import com.personalai.primary.ai.runtime.DeviceTierManager
 import com.personalai.primary.ai.runtime.RuntimeResidencySnapshot
 import com.personalai.primary.data.prefs.PrimarySettingsRepository
+import com.personalai.primary.security.PrimaryCredentialsStore
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -41,6 +44,8 @@ data class AiBenchmarkUiState(
     val models: List<LocalModelStatus> = emptyList(),
     val residency: RuntimeResidencySnapshot = RuntimeResidencySnapshot(),
     val sideloadDirectoryHint: String = "",
+    val downloads: Map<String, ModelDownloadProgress> = emptyMap(),
+    val hasHfToken: Boolean = false,
     val verifyingModelIds: Set<String> = emptySet(),
     val isImportingFile: Boolean = false,
     val isTestingModelLoad: Boolean = false,
@@ -63,6 +68,8 @@ data class AiBenchmarkUiState(
 class AiBenchmarkViewModel @Inject constructor(
     private val modelRegistry: LocalModelRegistry,
     private val deviceTierManager: DeviceTierManager,
+    private val downloadManager: ModelDownloadManager,
+    private val credentialsStore: PrimaryCredentialsStore,
     private val benchmarkRunner: AiBenchmarkRunner,
     private val settingsRepo: PrimarySettingsRepository,
     private val asrEngine: AsrEngine,
@@ -70,6 +77,7 @@ class AiBenchmarkViewModel @Inject constructor(
     private val embeddingEngine: EmbeddingEngine
 ) : ViewModel() {
 
+    private val _hasHfToken = MutableStateFlow(credentialsStore.hasHuggingFaceToken())
     private val _verifyingIds = MutableStateFlow<Set<String>>(emptySet())
     private val _isImporting = MutableStateFlow(false)
     private val _isTestingLoad = MutableStateFlow(false)
@@ -91,6 +99,8 @@ class AiBenchmarkViewModel @Inject constructor(
     private val managerGroupFlow = combine(
         modelRegistry.models,
         deviceTierManager.snapshot,
+        downloadManager.downloads,
+        _hasHfToken,
         _verifyingIds,
         _isImporting,
         _isTestingLoad,
@@ -100,10 +110,12 @@ class AiBenchmarkViewModel @Inject constructor(
         ManagerGroup(
             models = vals[0] as List<LocalModelStatus>,
             residency = vals[1] as RuntimeResidencySnapshot,
-            verifyingIds = vals[2] as Set<String>,
-            isImporting = vals[3] as Boolean,
-            isTestingLoad = vals[4] as Boolean,
-            notice = vals[5] as String?
+            downloads = vals[2] as Map<String, ModelDownloadProgress>,
+            hasHfToken = vals[3] as Boolean,
+            verifyingIds = vals[4] as Set<String>,
+            isImporting = vals[5] as Boolean,
+            isTestingLoad = vals[6] as Boolean,
+            notice = vals[7] as String?
         )
     }
 
@@ -147,6 +159,8 @@ class AiBenchmarkViewModel @Inject constructor(
             models = mgr.models,
             residency = mgr.residency,
             sideloadDirectoryHint = modelRegistry.sideloadDirectoryHint(),
+            downloads = mgr.downloads,
+            hasHfToken = mgr.hasHfToken,
             verifyingModelIds = mgr.verifyingIds,
             isImportingFile = mgr.isImporting,
             isTestingModelLoad = mgr.isTestingLoad,
@@ -319,6 +333,86 @@ class AiBenchmarkViewModel @Inject constructor(
         }
     }
 
+    fun unloadSpecificModel(status: LocalModelStatus) {
+        if (_isTestingLoad.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _isTestingLoad.value = true
+            when (status.spec.category) {
+                ModelCategory.LLM -> {
+                    llmEngine.cancelActiveGeneration()
+                    if (llmEngine.isLoaded() && llmEngine.activeModelId().equals(status.spec.id, ignoreCase = true)) {
+                        llmEngine.unload()
+                    }
+                }
+                ModelCategory.ASR -> {
+                    asrEngine.unloadStandbyBackends(except = null)
+                }
+                ModelCategory.EMBEDDINGS -> {
+                    embeddingEngine.unload()
+                }
+            }
+            deviceTierManager.refreshTelemetry()
+            _notice.value = "Unloaded ${status.spec.displayName} from RAM."
+            _isTestingLoad.value = false
+        }
+    }
+
+    fun deleteModel(status: LocalModelStatus) {
+        viewModelScope.launch(Dispatchers.IO) {
+            when (status.spec.category) {
+                ModelCategory.LLM -> if (llmEngine.activeModelId().equals(status.spec.id, ignoreCase = true)) llmEngine.unload()
+                ModelCategory.ASR -> if (asrEngine.activeBackendId()?.wireId == status.spec.id) asrEngine.unloadStandbyBackends(except = null)
+                ModelCategory.EMBEDDINGS -> if (embeddingEngine.activeBackendId.wireId == status.spec.id) embeddingEngine.unload()
+            }
+            modelRegistry.deleteModel(status.spec.id)
+                .onSuccess {
+                    deviceTierManager.refreshTelemetry()
+                    _notice.value = "Deleted ${status.spec.displayName} from storage."
+                }
+                .onFailure { err ->
+                    _notice.value = "Delete failed: ${err.message}"
+                }
+        }
+    }
+
+    fun downloadModel(modelId: String, customUrl: String? = null, forceRedownload: Boolean = false) {
+        downloadManager.enqueueDownload(modelId, customUrlOverride = customUrl, forceRedownload = forceRedownload)
+            .onSuccess { msg -> _notice.value = msg }
+            .onFailure { err -> _notice.value = "Download error: ${err.message}" }
+    }
+
+    fun downloadRecommendedPack() {
+        val snap = deviceTierManager.snapshot.value
+        val count = downloadManager.enqueueRecommendedPack(
+            isTier2 = snap.activeProfile.isModeA,
+            detectedRamGb = snap.detectedRamGb
+        )
+        _notice.value = if (count > 0) {
+            "Queued $count recommended model(s) for one-time HTTPS download."
+        } else {
+            "Recommended pack models are already installed or downloading."
+        }
+    }
+
+    fun downloadAllMissing() {
+        val count = downloadManager.enqueueDownloadAllMissing(includeGated = credentialsStore.hasHuggingFaceToken())
+        _notice.value = if (count > 0) {
+            "Queued $count missing model(s) for one-time HTTPS download."
+        } else {
+            "All unlocked models are already installed or queued."
+        }
+    }
+
+    fun cancelDownload(modelId: String) = downloadManager.cancelDownload(modelId)
+    fun cancelAllDownloads() = downloadManager.cancelAllDownloads()
+
+    fun saveHuggingFaceToken(rawToken: String) {
+        val clean = rawToken.trim().takeIf { it.isNotEmpty() }
+        credentialsStore.setHuggingFaceToken(clean)
+        _hasHfToken.value = credentialsStore.hasHuggingFaceToken()
+        _notice.value = if (clean != null) "Saved Hugging Face token (encrypted)." else "Cleared Hugging Face token."
+    }
+
     fun runBenchmark() {
         if (_isRunning.value) return
         val path = _selectedAudioPath.value
@@ -379,6 +473,8 @@ class AiBenchmarkViewModel @Inject constructor(
     private data class ManagerGroup(
         val models: List<LocalModelStatus>,
         val residency: RuntimeResidencySnapshot,
+        val downloads: Map<String, ModelDownloadProgress>,
+        val hasHfToken: Boolean,
         val verifyingIds: Set<String>,
         val isImporting: Boolean,
         val isTestingLoad: Boolean,

@@ -778,3 +778,136 @@ public struct MirroredSegmentWithTranscript: Sendable, Equatable, Identifiable {
         self.transcript = transcript
     }
 }
+
+public enum SovereignModelAction: String, Codable, Sendable {
+    case loadModel = "LOAD_MODEL"
+    case unloadModel = "UNLOAD_MODEL"
+    case unloadAllTransient = "UNLOAD_ALL_TRANSIENT"
+    case downloadModel = "DOWNLOAD_MODEL"
+    case downloadAllMissing = "DOWNLOAD_ALL_MISSING"
+    case downloadRecommendedPack = "DOWNLOAD_RECOMMENDED_PACK"
+    case cancelDownload = "CANCEL_DOWNLOAD"
+    case deleteModel = "DELETE_MODEL"
+    case setPreferredLlm = "SET_PREFERRED_LLM"
+    case setEmbeddingBackend = "SET_EMBEDDING_BACKEND"
+    case setDeviceTierOverride = "SET_DEVICE_TIER_OVERRIDE"
+    case setHfToken = "SET_HF_TOKEN"
+}
+
+public struct SovereignModelActionRequestPayload: Codable, Sendable, Equatable {
+    public let action: SovereignModelAction
+    public let modelId: String?
+    public let categoryName: String?
+    public let value: String?
+
+    public init(
+        action: SovereignModelAction,
+        modelId: String? = nil,
+        categoryName: String? = nil,
+        value: String? = nil
+    ) {
+        self.action = action
+        self.modelId = modelId
+        self.categoryName = categoryName
+        self.value = value
+    }
+}
+
+public struct RemoteModelItemDto: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { modelId }
+    public let modelId: String
+    public let categoryName: String
+    public let displayName: String
+    public let recommendedTier: String
+    public let isPresent: Bool
+    public let isLoaded: Bool
+    public let sizeBytes: Int64
+    public let approxDownloadMb: Int
+    public let requiresHfToken: Bool
+    public let isVirtualSharedLlm: Bool
+    public let downloadState: String
+    public let downloadProgress: Float
+    public let bytesDownloaded: Int64
+    public let totalBytes: Int64
+    public let errorMessage: String?
+
+    public init(
+        modelId: String,
+        categoryName: String,
+        displayName: String,
+        recommendedTier: String,
+        isPresent: Bool,
+        isLoaded: Bool,
+        sizeBytes: Int64,
+        approxDownloadMb: Int,
+        requiresHfToken: Bool = false,
+        isVirtualSharedLlm: Bool = false,
+        downloadState: String = "IDLE",
+        downloadProgress: Float = 0,
+        bytesDownloaded: Int64 = 0,
+        totalBytes: Int64 = 0,
+        errorMessage: String? = nil
+    ) {
+        self.modelId = modelId
+        self.categoryName = categoryName
+        self.displayName = displayName
+        self.recommendedTier = recommendedTier
+        self.isPresent = isPresent
+        self.isLoaded = isLoaded
+        self.sizeBytes = sizeBytes
+        self.approxDownloadMb = approxDownloadMb
+        self.requiresHfToken = requiresHfToken
+        self.isVirtualSharedLlm = isVirtualSharedLlm
+        self.downloadState = downloadState
+        self.downloadProgress = downloadProgress
+        self.bytesDownloaded = bytesDownloaded
+        self.totalBytes = totalBytes
+        self.errorMessage = errorMessage
+    }
+}
+
+public struct SovereignModelsStatePayload: Codable, Sendable, Equatable {
+    public let activeProfileLabel: String
+    public let tierOverrideName: String
+    public let detectedRamGb: Float
+    public let totalPssMb: Int
+    public let hardPssLimitMb: Int
+    public let freeStorageBytes: Int64
+    public let preferredLlmModelId: String
+    public let activeAsrBackendId: String
+    public let activeEmbeddingBackendId: String
+    public let hasHfToken: Bool
+    public let activeDownloadCount: Int
+    public let models: [RemoteModelItemDto]
+    public let timestampMs: Int64
+
+    public init(
+        activeProfileLabel: String,
+        tierOverrideName: String,
+        detectedRamGb: Float,
+        totalPssMb: Int,
+        hardPssLimitMb: Int,
+        freeStorageBytes: Int64,
+        preferredLlmModelId: String,
+        activeAsrBackendId: String,
+        activeEmbeddingBackendId: String,
+        hasHfToken: Bool = false,
+        activeDownloadCount: Int = 0,
+        models: [RemoteModelItemDto] = [],
+        timestampMs: Int64 = 0
+    ) {
+        self.activeProfileLabel = activeProfileLabel
+        self.tierOverrideName = tierOverrideName
+        self.detectedRamGb = detectedRamGb
+        self.totalPssMb = totalPssMb
+        self.hardPssLimitMb = hardPssLimitMb
+        self.freeStorageBytes = freeStorageBytes
+        self.preferredLlmModelId = preferredLlmModelId
+        self.activeAsrBackendId = activeAsrBackendId
+        self.activeEmbeddingBackendId = activeEmbeddingBackendId
+        self.hasHfToken = hasHfToken
+        self.activeDownloadCount = activeDownloadCount
+        self.models = models
+        self.timestampMs = timestampMs
+    }
+}

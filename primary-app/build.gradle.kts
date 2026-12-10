@@ -157,6 +157,7 @@ dependencies {
     implementation(libs.litertlm.android)
     implementation(libs.onnxruntime.android)
     implementation(libs.whisper.android)
+    implementation(libs.commons.compress)
     implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar"))))
 
     testImplementation(libs.junit)

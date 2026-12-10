@@ -38,9 +38,14 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.personalai.primary.MainActivity
 import com.personalai.primary.ai.contracts.AsrBackendId
+import com.personalai.primary.ai.contracts.AsrEngine
 import com.personalai.primary.ai.contracts.AsrScriptMode
+import com.personalai.primary.ai.contracts.EmbeddingBackendId
+import com.personalai.primary.ai.contracts.EmbeddingEngine
+import com.personalai.primary.ai.contracts.LlmEngine
 import com.personalai.primary.ai.models.LocalModelRegistry
 import com.personalai.primary.ai.models.ModelCategory
+import com.personalai.primary.ai.models.ModelDownloadManager
 import com.personalai.primary.ai.runtime.DeviceTierManager
 import com.personalai.primary.asr.AsrLanguageMode
 import com.personalai.primary.audio.AudioRetentionManager
@@ -49,10 +54,12 @@ import com.personalai.primary.data.db.AsrProcessingStatus
 import com.personalai.primary.data.db.MemoryDao
 import com.personalai.primary.data.db.SummaryType
 import com.personalai.primary.data.db.SyncedContentDao
+import com.personalai.primary.data.prefs.DeviceTierOverride
 import com.personalai.primary.data.prefs.PrimarySettingsRepository
 import com.personalai.primary.memory.LlmProviderType
 import com.personalai.primary.memory.MemoryCoordinator
 import com.personalai.primary.memory.SecondMindInsightsEngine
+import com.personalai.primary.security.PrimaryCredentialsStore
 import com.personalai.primary.sovereign.SovereignCaptureEvent
 import com.personalai.primary.sovereign.SovereignPipelineCoordinator
 import com.personalai.primary.sovereign.SovereignRoomCommandDedupeStore
@@ -85,6 +92,7 @@ import com.personalai.protocol.ProtocolCrypto
 import com.personalai.protocol.ProtocolEnvelope
 import com.personalai.protocol.ProtocolErrorCode
 import com.personalai.protocol.RecorderState
+import com.personalai.protocol.RemoteModelItemDto
 import com.personalai.protocol.SessionKeys
 import com.personalai.protocol.SovereignAskCancelPayload
 import com.personalai.protocol.SovereignAskRequestPayload
@@ -98,6 +106,9 @@ import com.personalai.protocol.SovereignFetchAudioResponsePayload
 import com.personalai.protocol.SovereignL2capFraming
 import com.personalai.protocol.SovereignLiveCaptionPayload
 import com.personalai.protocol.SovereignLiveStatusPayload
+import com.personalai.protocol.SovereignModelAction
+import com.personalai.protocol.SovereignModelActionRequestPayload
+import com.personalai.protocol.SovereignModelsStatePayload
 import com.personalai.protocol.SovereignMutationAckData
 import com.personalai.protocol.SovereignPipelineAction
 import com.personalai.protocol.SovereignPipelineTriggerPayload
@@ -170,6 +181,11 @@ class SovereignBleHostManager @Inject constructor(
     private val audioRetentionManager: AudioRetentionManager,
     private val deviceTierManager: DeviceTierManager,
     private val localModelRegistry: LocalModelRegistry,
+    private val modelDownloadManager: ModelDownloadManager,
+    private val asrEngine: AsrEngine,
+    private val llmEngine: LlmEngine,
+    private val embeddingEngine: EmbeddingEngine,
+    private val primaryCredentialsStore: PrimaryCredentialsStore,
     private val syncExporter: SovereignVaultSyncExporter,
     private val credentialsStore: SovereignBleCredentialsStore,
     private val dedupeStore: SovereignRoomCommandDedupeStore,
@@ -226,6 +242,7 @@ class SovereignBleHostManager @Inject constructor(
     private var statusPushJob: Job? = null
     private var captionPushJob: Job? = null
     private var revisionPushJob: Job? = null
+    private var modelsPushJob: Job? = null
     private val activeAskJobs = ConcurrentHashMap<String, Job>()
 
     private val btReceiver = object : BroadcastReceiver() {
@@ -310,6 +327,8 @@ class SovereignBleHostManager @Inject constructor(
         captionPushJob = null
         revisionPushJob?.cancel()
         revisionPushJob = null
+        modelsPushJob?.cancel()
+        modelsPushJob = null
         activeAskJobs.values.forEach { it.cancel() }
         activeAskJobs.clear()
         notifyWorkerJob?.cancel()
@@ -617,6 +636,27 @@ class SovereignBleHostManager @Inject constructor(
                 enqueueEnvelopeNotification(dev, charStatus, env, encryptIfSessionReady = true)
             }
         }
+
+        modelsPushJob?.cancel()
+        modelsPushJob = scope.launch {
+            combine(
+                localModelRegistry.models,
+                modelDownloadManager.downloads,
+                deviceTierManager.snapshot,
+                primarySettingsRepo.settingsFlow
+            ) { models, downloads, tier, pri ->
+                listOf(models, downloads, tier, pri)
+            }
+                .distinctUntilChanged()
+                .debounce(750L)
+                .collect {
+                    val dev = connectedDevice ?: return@collect
+                    if (currentSessionKeys == null || !cccdSubscriptions.contains(BleProtocolConstants.CHAR_STATUS_UUID)) {
+                        return@collect
+                    }
+                    pushModelsState(dev)
+                }
+        }
     }
 
     private suspend fun pushLiveStatus(device: BluetoothDevice) {
@@ -625,6 +665,21 @@ class SovereignBleHostManager @Inject constructor(
             flags = ProtocolEnvelope.FLAG_AUTHENTICATED,
             msgType = BleMessageType.STATUS_EVENT,
             opCode = StatusEventType.SV_LIVE_STATUS_PUSH.opCode,
+            commandId = UUID.randomUUID().toString(),
+            sequenceNumber = 0L,
+            timestampMs = System.currentTimeMillis(),
+            ttlMs = 20_000,
+            payload = json.encodeToString(payload).toByteArray(Charsets.UTF_8)
+        )
+        enqueueEnvelopeNotification(device, charStatus, env, encryptIfSessionReady = true)
+    }
+
+    private suspend fun pushModelsState(device: BluetoothDevice) {
+        val payload = buildModelsStatePayload()
+        val env = ProtocolEnvelope(
+            flags = ProtocolEnvelope.FLAG_AUTHENTICATED,
+            msgType = BleMessageType.STATUS_EVENT,
+            opCode = StatusEventType.SV_MODELS_STATE_PUSH.opCode,
             commandId = UUID.randomUUID().toString(),
             sequenceNumber = 0L,
             timestampMs = System.currentTimeMillis(),
@@ -908,6 +963,13 @@ class SovereignBleHostManager @Inject constructor(
             CommandType.SV_GENERATE_AI_REPORT -> handleGenerateReport(envelope)
             CommandType.SV_SYNC_DELTA -> handleSyncDelta(envelope)
             CommandType.SV_FETCH_AUDIO_CLIP -> handleFetchAudioClip(envelope)
+            CommandType.SV_GET_MODELS_STATE -> buildAck(
+                envelope.commandId,
+                commandType,
+                true,
+                dataJson = json.encodeToString(buildModelsStatePayload())
+            )
+            CommandType.SV_MANAGE_MODEL -> handleManageModel(envelope)
             else -> buildAck(
                 envelope.commandId,
                 commandType,
@@ -925,7 +987,10 @@ class SovereignBleHostManager @Inject constructor(
         sendAckPayload(device, ack, encryptPayload = shouldEncrypt)
 
         if (commandType == CommandType.AUTH_VERIFY && ack.success) {
-            scope.launch { pushLiveStatus(device) }
+            scope.launch {
+                pushLiveStatus(device)
+                pushModelsState(device)
+            }
         }
     }
 
@@ -1717,6 +1782,223 @@ class SovereignBleHostManager @Inject constructor(
             activeAudioChunkCount = activeChunks,
             activeAudioBytes = activeBytes,
             vaultRevision = syncExporter.currentRevision(),
+            timestampMs = System.currentTimeMillis()
+        )
+    }
+
+    private suspend fun handleManageModel(envelope: ProtocolEnvelope): AcknowledgementPayload {
+        val req = runCatching {
+            json.decodeFromString<SovereignModelActionRequestPayload>(envelope.payload.toString(Charsets.UTF_8))
+        }.getOrElse {
+            return buildAck(envelope.commandId, CommandType.SV_MANAGE_MODEL, false, ProtocolErrorCode.INVALID_ARGUMENT, "Invalid model action payload")
+        }
+
+        val message: String = when (req.action) {
+            SovereignModelAction.LOAD_MODEL -> {
+                val id = req.modelId?.trim().orEmpty()
+                val status = localModelRegistry.getStatus(id)
+                    ?: return buildAck(envelope.commandId, CommandType.SV_MANAGE_MODEL, false, ProtocolErrorCode.INVALID_ARGUMENT, "Unknown model '$id'")
+                val file = status.resolvedFile
+                    ?: return buildAck(envelope.commandId, CommandType.SV_MANAGE_MODEL, false, ProtocolErrorCode.INVALID_ARGUMENT, "${status.spec.displayName} is not downloaded yet")
+                val res: Result<Long> = when (status.spec.category) {
+                    ModelCategory.LLM -> {
+                        val pri = primarySettingsRepo.getSettings()
+                        primarySettingsRepo.setPreferredLlmModelId(status.spec.id)
+                        llmEngine.loadModel(
+                            modelId = status.spec.id,
+                            modelFile = file,
+                            preferGpu = true,
+                            enableMtp = pri.enableMtp,
+                            maxTokens = status.spec.defaultContextTokens,
+                            enableAudioEncoder = status.spec.supportsAudioEncoder
+                        )
+                    }
+                    ModelCategory.ASR -> {
+                        val backend = AsrBackendId.fromWireId(status.spec.id)
+                        primarySettingsRepo.setAsrBackendId(backend)
+                        asrEngine.preloadBackend(backend)
+                    }
+                    ModelCategory.EMBEDDINGS -> {
+                        val backend = EmbeddingBackendId.fromWireId(status.spec.id)
+                        primarySettingsRepo.setEmbeddingBackendId(backend)
+                        embeddingEngine.load(backend, file)
+                    }
+                }
+                if (res.isFailure) {
+                    return buildAck(
+                        envelope.commandId,
+                        CommandType.SV_MANAGE_MODEL,
+                        false,
+                        ProtocolErrorCode.INTERNAL_ERROR,
+                        res.exceptionOrNull()?.message ?: "Failed loading ${status.spec.displayName}"
+                    )
+                }
+                deviceTierManager.refreshTelemetry()
+                "Loaded ${status.spec.displayName} in ${res.getOrDefault(0L)}ms"
+            }
+            SovereignModelAction.UNLOAD_MODEL -> {
+                val id = req.modelId?.trim().orEmpty()
+                val status = localModelRegistry.getStatus(id)
+                when (status?.spec?.category) {
+                    ModelCategory.LLM -> {
+                        llmEngine.cancelActiveGeneration()
+                        if (llmEngine.isLoaded() && (id.isEmpty() || llmEngine.activeModelId().equals(id, ignoreCase = true))) {
+                            llmEngine.unload()
+                        }
+                    }
+                    ModelCategory.ASR -> asrEngine.unloadStandbyBackends(except = null)
+                    ModelCategory.EMBEDDINGS -> embeddingEngine.unload()
+                    null -> deviceTierManager.releaseTransientModelsImmediately("Remote model unload")
+                }
+                deviceTierManager.refreshTelemetry()
+                "Unloaded ${status?.spec?.displayName ?: id} from Vault RAM"
+            }
+            SovereignModelAction.UNLOAD_ALL_TRANSIENT -> {
+                deviceTierManager.releaseTransientModelsImmediately("Released remotely from iOS companion")
+                "Released Vault LLM & Embedding RAM"
+            }
+            SovereignModelAction.DOWNLOAD_MODEL -> {
+                val id = req.modelId?.trim().orEmpty()
+                val res = modelDownloadManager.enqueueDownload(id, customUrlOverride = req.value)
+                if (res.isFailure) {
+                    return buildAck(
+                        envelope.commandId,
+                        CommandType.SV_MANAGE_MODEL,
+                        false,
+                        ProtocolErrorCode.INVALID_ARGUMENT,
+                        res.exceptionOrNull()?.message ?: "Unable to start download"
+                    )
+                }
+                res.getOrDefault("Queued download")
+            }
+            SovereignModelAction.DOWNLOAD_RECOMMENDED_PACK -> {
+                val snap = deviceTierManager.snapshot.value
+                val count = modelDownloadManager.enqueueRecommendedPack(
+                    isTier2 = snap.activeProfile.isModeA,
+                    detectedRamGb = snap.detectedRamGb
+                )
+                if (count > 0) "Queued $count recommended model(s) on Vault" else "Recommended pack already installed"
+            }
+            SovereignModelAction.DOWNLOAD_ALL_MISSING -> {
+                val count = modelDownloadManager.enqueueDownloadAllMissing(includeGated = primaryCredentialsStore.hasHuggingFaceToken())
+                if (count > 0) "Queued $count missing model(s) on Vault" else "All unlocked models already installed"
+            }
+            SovereignModelAction.CANCEL_DOWNLOAD -> {
+                val id = req.modelId?.trim().orEmpty()
+                if (id.isEmpty()) {
+                    modelDownloadManager.cancelAllDownloads()
+                    "Cancelled all Vault downloads"
+                } else {
+                    modelDownloadManager.cancelDownload(id)
+                    "Cancelled download for $id"
+                }
+            }
+            SovereignModelAction.DELETE_MODEL -> {
+                val id = req.modelId?.trim().orEmpty()
+                val status = localModelRegistry.getStatus(id)
+                if (status != null) {
+                    when (status.spec.category) {
+                        ModelCategory.LLM -> if (llmEngine.activeModelId().equals(id, ignoreCase = true)) llmEngine.unload()
+                        ModelCategory.ASR -> if (asrEngine.activeBackendId()?.wireId == id) asrEngine.unloadStandbyBackends(except = null)
+                        ModelCategory.EMBEDDINGS -> if (embeddingEngine.activeBackendId.wireId == id) embeddingEngine.unload()
+                    }
+                }
+                val res = localModelRegistry.deleteModel(id)
+                if (res.isFailure) {
+                    return buildAck(envelope.commandId, CommandType.SV_MANAGE_MODEL, false, ProtocolErrorCode.INTERNAL_ERROR, res.exceptionOrNull()?.message ?: "Delete failed")
+                }
+                deviceTierManager.refreshTelemetry()
+                "Deleted $id from Vault storage"
+            }
+            SovereignModelAction.SET_PREFERRED_LLM -> {
+                val value = req.value ?: req.modelId ?: "auto"
+                primarySettingsRepo.setPreferredLlmModelId(value)
+                deviceTierManager.refreshTelemetry()
+                "Set preferred LLM to $value"
+            }
+            SovereignModelAction.SET_EMBEDDING_BACKEND -> {
+                val raw = req.value ?: req.modelId ?: EmbeddingBackendId.EMBEDDING_GEMMA_2.wireId
+                val backend = EmbeddingBackendId.fromWireId(raw)
+                primarySettingsRepo.setEmbeddingBackendId(backend)
+                deviceTierManager.refreshTelemetry()
+                "Set embedding backend to ${backend.displayName}"
+            }
+            SovereignModelAction.SET_DEVICE_TIER_OVERRIDE -> {
+                val raw = req.value.orEmpty()
+                val override = runCatching { DeviceTierOverride.valueOf(raw) }.getOrNull()
+                    ?: return buildAck(envelope.commandId, CommandType.SV_MANAGE_MODEL, false, ProtocolErrorCode.INVALID_ARGUMENT, "Invalid tier '$raw'")
+                primarySettingsRepo.setDeviceTierOverride(override)
+                deviceTierManager.refreshTelemetry()
+                "Set Vault tier override to ${override.displayName}"
+            }
+            SovereignModelAction.SET_HF_TOKEN -> {
+                primaryCredentialsStore.setHuggingFaceToken(req.value)
+                if (primaryCredentialsStore.hasHuggingFaceToken()) "Saved encrypted HF token on Vault" else "Cleared HF token on Vault"
+            }
+        }
+
+        val modelsState = buildModelsStatePayload()
+        connectedDevice?.let { dev ->
+            if (currentSessionKeys != null && cccdSubscriptions.contains(BleProtocolConstants.CHAR_STATUS_UUID)) {
+                pushLiveStatus(dev)
+            }
+        }
+        return buildAck(
+            envelope.commandId,
+            CommandType.SV_MANAGE_MODEL,
+            true,
+            message = message,
+            dataJson = json.encodeToString(modelsState)
+        )
+    }
+
+    private suspend fun buildModelsStatePayload(): SovereignModelsStatePayload {
+        val tier = deviceTierManager.snapshot.value
+        val pri = primarySettingsRepo.getSettings()
+        val catalog = localModelRegistry.models.value.ifEmpty { localModelRegistry.refreshSync() }
+        val dlMap = modelDownloadManager.downloads.value
+        val freeBytes = runCatching { StatFs(context.filesDir.absolutePath).availableBytes }.getOrDefault(0L)
+
+        val items = catalog.map { st ->
+            val spec = st.spec
+            val isLoaded = when (spec.category) {
+                ModelCategory.LLM -> tier.llmResident && tier.activeLlmModelId.equals(spec.id, ignoreCase = true)
+                ModelCategory.ASR -> tier.asrResident && tier.activeAsrBackend?.wireId.equals(spec.id, ignoreCase = true)
+                ModelCategory.EMBEDDINGS -> tier.embeddingResident && tier.activeEmbeddingModelId.equals(spec.id, ignoreCase = true)
+            }
+            val dl = dlMap[spec.id]
+            RemoteModelItemDto(
+                modelId = spec.id,
+                categoryName = spec.category.name,
+                displayName = spec.displayName,
+                recommendedTier = spec.recommendedTier,
+                isPresent = st.isPresent,
+                isLoaded = isLoaded,
+                sizeBytes = st.sizeBytes,
+                approxDownloadMb = spec.approxDownloadSizeMb,
+                requiresHfToken = spec.requiresHfToken,
+                isVirtualSharedLlm = spec.isVirtualSharedLlm,
+                downloadState = dl?.state?.name ?: "IDLE",
+                downloadProgress = dl?.progressFraction ?: 0f,
+                bytesDownloaded = dl?.bytesDownloaded ?: 0L,
+                totalBytes = dl?.totalBytes ?: 0L,
+                errorMessage = dl?.errorMessage
+            )
+        }
+
+        return SovereignModelsStatePayload(
+            activeProfileLabel = tier.activeProfile.label,
+            tierOverrideName = tier.tierOverride.name,
+            detectedRamGb = tier.detectedRamGb,
+            totalPssMb = tier.totalPssMb,
+            hardPssLimitMb = tier.activeProfile.hardPssLimitMb,
+            freeStorageBytes = freeBytes,
+            preferredLlmModelId = pri.preferredLlmModelId,
+            activeAsrBackendId = pri.asrBackendId.wireId,
+            activeEmbeddingBackendId = pri.embeddingBackendId.wireId,
+            hasHfToken = primaryCredentialsStore.hasHuggingFaceToken(),
+            activeDownloadCount = dlMap.values.count { it.state.isActive },
+            models = items,
             timestampMs = System.currentTimeMillis()
         )
     }

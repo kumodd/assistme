@@ -94,6 +94,7 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
     public var onLiveCaptionPush: (@Sendable (SovereignLiveCaptionPayload) -> Void)?
     public var onAskStreamEvent: (@Sendable (SovereignAskStreamEventPayload) -> Void)?
     public var onVaultRevisionPush: (@Sendable (SovereignVaultRevisionPayload) -> Void)?
+    public var onModelsStatePush: (@Sendable (SovereignModelsStatePayload) -> Void)?
     public var onSessionAuthenticated: (@Sendable (DeviceInfoPayload?) -> Void)?
 
     public private(set) var currentBleState: BleConnectionState = .disconnected
@@ -864,6 +865,10 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
         case .svVaultRevisionPush:
             if let rev = try? JSONDecoder().decode(SovereignVaultRevisionPayload.self, from: plainPayload) {
                 onVaultRevisionPush?(rev)
+            }
+        case .svModelsStatePush:
+            if let modelsState = try? JSONDecoder().decode(SovereignModelsStatePayload.self, from: plainPayload) {
+                onModelsStatePush?(modelsState)
             }
         default:
             break

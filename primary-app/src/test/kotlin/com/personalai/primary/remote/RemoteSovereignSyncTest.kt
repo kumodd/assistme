@@ -4,13 +4,18 @@ import com.personalai.protocol.BleProtocolConstants
 import com.personalai.protocol.CommandType
 import com.personalai.protocol.PeerRoleType
 import com.personalai.protocol.ProtocolCrypto
+import com.personalai.protocol.RemoteModelItemDto
 import com.personalai.protocol.SovereignAskStreamEventPayload
 import com.personalai.protocol.SovereignCaptureAction
 import com.personalai.protocol.SovereignCaptureControlPayload
 import com.personalai.protocol.SovereignCitedSourceDto
 import com.personalai.protocol.SovereignConfigUpdatePayload
+import com.personalai.protocol.SovereignModelAction
+import com.personalai.protocol.SovereignModelActionRequestPayload
+import com.personalai.protocol.SovereignModelsStatePayload
 import com.personalai.protocol.SovereignMutationType
 import com.personalai.protocol.SovereignVaultMutationPayload
+import com.personalai.protocol.StatusEventType
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
@@ -118,5 +123,52 @@ class RemoteSovereignSyncTest {
         val tag = ProtocolCrypto.deviceTag8Bytes("sv-id-test")
         val beacon = BleProtocolConstants.encodeManufacturerBeacon(PeerRoleType.SOVEREIGN_VAULT, tag)
         assertTrue(beacon.size + 4 + 2 + BleProtocolConstants.MAX_SAFE_SOVEREIGN_ADV_NAME_UTF8_BYTES <= BleProtocolConstants.MAX_LEGACY_BLE_ADV_BYTES)
+    }
+
+    @Test
+    fun `remote model management opcodes and payloads round-trip cleanly`() {
+        assertEquals(0x3A.toByte(), CommandType.SV_GET_MODELS_STATE.opCode)
+        assertEquals(0x3B.toByte(), CommandType.SV_MANAGE_MODEL.opCode)
+        assertEquals(0x44.toByte(), StatusEventType.SV_MODELS_STATE_PUSH.opCode)
+        assertTrue(CommandType.SV_GET_MODELS_STATE.isSovereignCommand)
+        assertTrue(CommandType.SV_MANAGE_MODEL.isSovereignCommand)
+
+        val actionReq = SovereignModelActionRequestPayload(
+            action = SovereignModelAction.DOWNLOAD_MODEL,
+            modelId = "gemma-4-e2b",
+            categoryName = "LLM",
+            value = null
+        )
+        assertEquals(actionReq, json.decodeFromString<SovereignModelActionRequestPayload>(json.encodeToString(actionReq)))
+
+        val statePayload = SovereignModelsStatePayload(
+            activeProfileLabel = "Mode B • 12GB Validation",
+            tierOverrideName = "AUTO",
+            detectedRamGb = 12.0f,
+            totalPssMb = 820,
+            hardPssLimitMb = 3750,
+            freeStorageBytes = 32_000_000_000L,
+            preferredLlmModelId = "gemma-4-e2b",
+            activeAsrBackendId = "maya_transcribe",
+            activeEmbeddingBackendId = "embeddinggemma-2-740m",
+            hasHfToken = false,
+            activeDownloadCount = 1,
+            models = listOf(
+                RemoteModelItemDto(
+                    modelId = "gemma-4-e2b",
+                    categoryName = "LLM",
+                    displayName = "Gemma 4 E2B-IT",
+                    recommendedTier = "Tier 1 (12GB)",
+                    isPresent = true,
+                    isLoaded = true,
+                    sizeBytes = 2_588_000_000L,
+                    approxDownloadMb = 2468,
+                    downloadState = "COMPLETED",
+                    downloadProgress = 1.0f
+                )
+            ),
+            timestampMs = 1_700_000_000_000L
+        )
+        assertEquals(statePayload, json.decodeFromString<SovereignModelsStatePayload>(json.encodeToString(statePayload)))
     }
 }

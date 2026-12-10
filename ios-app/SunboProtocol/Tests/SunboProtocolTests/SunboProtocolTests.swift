@@ -244,4 +244,51 @@ final class SunboProtocolTests: XCTestCase {
         let gunzipped = try SovereignL2capFraming.gzipDecompress(androidGzip)
         XCTAssertEqual(String(data: gunzipped, encoding: .utf8), "{\"hello\":\"sunbo-ios-android\"}")
     }
+
+    func testRemoteModelManagementOpcodesAndPayloadsRoundTrip() throws {
+        XCTAssertEqual(CommandType.svGetModelsState.opCode, 0x3A)
+        XCTAssertEqual(CommandType.svManageModel.opCode, 0x3B)
+        XCTAssertEqual(StatusEventType.svModelsStatePush.rawValue, 0x44)
+        XCTAssertTrue(CommandType.svGetModelsState.isSovereignCommand)
+        XCTAssertTrue(CommandType.svManageModel.isSovereignCommand)
+
+        let req = SovereignModelActionRequestPayload(
+            action: .loadModel,
+            modelId: "gemma-4-e2b",
+            categoryName: "LLM"
+        )
+        let encodedReq = try JSONEncoder().encode(req)
+        XCTAssertEqual(try JSONDecoder().decode(SovereignModelActionRequestPayload.self, from: encodedReq), req)
+
+        let state = SovereignModelsStatePayload(
+            activeProfileLabel: "Mode B • 12GB Validation",
+            tierOverrideName: "AUTO",
+            detectedRamGb: 12.0,
+            totalPssMb: 820,
+            hardPssLimitMb: 3750,
+            freeStorageBytes: 32_000_000_000,
+            preferredLlmModelId: "gemma-4-e2b",
+            activeAsrBackendId: "maya_transcribe",
+            activeEmbeddingBackendId: "embeddinggemma-2-740m",
+            hasHfToken: true,
+            activeDownloadCount: 1,
+            models: [
+                RemoteModelItemDto(
+                    modelId: "gemma-4-e2b",
+                    categoryName: "LLM",
+                    displayName: "Gemma 4 E2B-IT",
+                    recommendedTier: "Tier 1 (12GB)",
+                    isPresent: true,
+                    isLoaded: true,
+                    sizeBytes: 2_588_000_000,
+                    approxDownloadMb: 2468,
+                    downloadState: "COMPLETED",
+                    downloadProgress: 1.0
+                )
+            ],
+            timestampMs: 1_700_000_000_000
+        )
+        let encodedState = try JSONEncoder().encode(state)
+        XCTAssertEqual(try JSONDecoder().decode(SovereignModelsStatePayload.self, from: encodedState), state)
+    }
 }

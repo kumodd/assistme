@@ -40,7 +40,9 @@ enum class CommandType(val opCode: Byte) {
     SV_MUTATE_VAULT(0x36),
     SV_GENERATE_AI_REPORT(0x37),
     SV_SYNC_DELTA(0x38),
-    SV_FETCH_AUDIO_CLIP(0x39);
+    SV_FETCH_AUDIO_CLIP(0x39),
+    SV_GET_MODELS_STATE(0x3A),
+    SV_MANAGE_MODEL(0x3B);
 
     val isSovereignCommand: Boolean
         get() = (opCode.toInt() and 0xFF) in 0x30..0x3F
@@ -75,7 +77,8 @@ enum class StatusEventType(val opCode: Byte) {
     SV_LIVE_STATUS_PUSH(0x40),
     SV_LIVE_CAPTION_PUSH(0x41),
     SV_ASK_STREAM_EVENT(0x42),
-    SV_VAULT_REVISION_PUSH(0x43);
+    SV_VAULT_REVISION_PUSH(0x43),
+    SV_MODELS_STATE_PUSH(0x44);
 
     companion object {
         fun fromOpCode(code: Byte): StatusEventType? = entries.firstOrNull { it.opCode == code }

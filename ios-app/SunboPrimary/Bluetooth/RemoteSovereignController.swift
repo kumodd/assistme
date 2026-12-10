@@ -71,6 +71,8 @@ public final class RemoteSovereignController {
     // Live Sovereign Vault Telemetry & Sync
     public var liveStatus: SovereignLiveStatusPayload?
     public var liveCaption: SovereignLiveCaptionPayload?
+    public var modelsState: SovereignModelsStatePayload?
+    public var busyModelIds: Set<String> = []
     public var syncStatus = RemoteSyncStatus()
 
     // Local SQLite Mirror + Computed Insights
@@ -324,6 +326,100 @@ public final class RemoteSovereignController {
            let parsed = try? JSONDecoder().decode(SovereignLiveStatusPayload.self, from: Data(dataJson.utf8)) {
             liveStatus = parsed
         }
+    }
+
+    // MARK: - Remote Vault AI Model Management (Load / Unload / Download / Delete / Tier)
+
+    public func refreshRemoteModelsState() async {
+        guard isReady else { return }
+        let ack = await bleManager.sendSovereignCommand(type: .svGetModelsState, payloadJson: "{}", timeoutSeconds: 10)
+        if let dataJson = ack?.dataJson,
+           let parsed = try? JSONDecoder().decode(SovereignModelsStatePayload.self, from: Data(dataJson.utf8)) {
+            modelsState = parsed
+        }
+    }
+
+    public func sendModelAction(
+        _ request: SovereignModelActionRequestPayload,
+        busyId: String? = nil,
+        timeoutSeconds: TimeInterval = 45
+    ) {
+        guard isReady else {
+            showNotice("Connect to Sovereign Vault over Bluetooth to manage AI models.")
+            return
+        }
+        if let busyId { busyModelIds.insert(busyId) }
+        Task {
+            defer {
+                if let busyId { self.busyModelIds.remove(busyId) }
+            }
+            guard let payloadJson = encodeJson(request) else { return }
+            let ack = await bleManager.sendSovereignCommand(
+                type: .svManageModel,
+                payloadJson: payloadJson,
+                timeoutSeconds: timeoutSeconds,
+                retries: 1
+            )
+            if let dataJson = ack?.dataJson,
+               let updated = try? JSONDecoder().decode(SovereignModelsStatePayload.self, from: Data(dataJson.utf8)) {
+                modelsState = updated
+            }
+            if let msg = ack?.message, !msg.isEmpty {
+                showNotice(msg)
+            } else if ack?.success != true {
+                showNotice("Model management command failed on Sovereign Vault.")
+            }
+            await refreshLiveStatus()
+        }
+    }
+
+    public func loadRemoteModel(_ modelId: String, categoryName: String) {
+        sendModelAction(SovereignModelActionRequestPayload(action: .loadModel, modelId: modelId, categoryName: categoryName), busyId: modelId, timeoutSeconds: 60)
+    }
+
+    public func unloadRemoteModel(_ modelId: String, categoryName: String) {
+        sendModelAction(SovereignModelActionRequestPayload(action: .unloadModel, modelId: modelId, categoryName: categoryName), busyId: modelId, timeoutSeconds: 20)
+    }
+
+    public func unloadAllTransientRemoteModels() {
+        sendModelAction(SovereignModelActionRequestPayload(action: .unloadAllTransient), busyId: "release_all", timeoutSeconds: 20)
+    }
+
+    public func downloadRemoteModel(_ modelId: String, customUrl: String? = nil) {
+        sendModelAction(SovereignModelActionRequestPayload(action: .downloadModel, modelId: modelId, value: customUrl), busyId: modelId, timeoutSeconds: 20)
+    }
+
+    public func downloadRecommendedRemoteModels() {
+        sendModelAction(SovereignModelActionRequestPayload(action: .downloadRecommendedPack), busyId: "pack_rec", timeoutSeconds: 20)
+    }
+
+    public func downloadAllMissingRemoteModels() {
+        sendModelAction(SovereignModelActionRequestPayload(action: .downloadAllMissing), busyId: "pack_all", timeoutSeconds: 20)
+    }
+
+    public func cancelRemoteDownload(_ modelId: String? = nil) {
+        sendModelAction(SovereignModelActionRequestPayload(action: .cancelDownload, modelId: modelId), busyId: modelId, timeoutSeconds: 15)
+    }
+
+    public func deleteRemoteModel(_ modelId: String) {
+        sendModelAction(SovereignModelActionRequestPayload(action: .deleteModel, modelId: modelId), busyId: modelId, timeoutSeconds: 25)
+    }
+
+    public func setRemotePreferredLlm(_ modelId: String) {
+        sendModelAction(SovereignModelActionRequestPayload(action: .setPreferredLlm, value: modelId), busyId: modelId, timeoutSeconds: 15)
+    }
+
+    public func setRemoteEmbeddingBackend(_ backendId: String) {
+        sendModelAction(SovereignModelActionRequestPayload(action: .setEmbeddingBackend, value: backendId), busyId: backendId, timeoutSeconds: 15)
+    }
+
+    public func setRemoteDeviceTierOverride(_ overrideName: String) {
+        sendModelAction(SovereignModelActionRequestPayload(action: .setDeviceTierOverride, value: overrideName), busyId: "tier", timeoutSeconds: 15)
+    }
+
+    public func setRemoteHfToken(_ token: String) {
+        let clean = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        sendModelAction(SovereignModelActionRequestPayload(action: .setHfToken, value: clean.isEmpty ? nil : clean), busyId: "hf_token", timeoutSeconds: 15)
     }
 
     // MARK: - Remote Ask Sunbo (Live Streaming Over BLE)
@@ -931,6 +1027,9 @@ public final class RemoteSovereignController {
                 }
             }
         }
+        bleManager.onModelsStatePush = { [weak self] state in
+            Task { @MainActor in self?.modelsState = state }
+        }
         bleManager.onAskStreamEvent = { [weak self] ev in
             Task { @MainActor in self?.handleAskStreamEvent(ev) }
         }
@@ -943,6 +1042,7 @@ public final class RemoteSovereignController {
                     || (self.keyBundle.isStatelessMode && !self.hasHydratedStatelessSession)
                 await self.syncDeltaNow(forceFull: needsFull)
                 await self.refreshLiveStatus()
+                await self.refreshRemoteModelsState()
             }
         }
     }

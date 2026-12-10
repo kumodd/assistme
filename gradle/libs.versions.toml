@@ -17,6 +17,7 @@ serializationJson = "1.7.3"
 litertlm = "0.19.1"
 onnxRuntime = "1.22.0"
 whisperAndroid = "1.0.0"
+commonsCompress = "1.27.1"
 junit = "4.13.2"
 turbine = "1.1.0"
 androidxTestExt = "1.2.1"
@@ -64,6 +65,7 @@ whisper-android = { group = "dev.ffmpegkit-maintained", name = "whisper-android"
 
 onnxruntime-android = { group = "com.microsoft.onnxruntime", name = "onnxruntime-android", version.ref = "onnxRuntime" }
 onnxruntime-jvm = { group = "com.microsoft.onnxruntime", name = "onnxruntime", version.ref = "onnxRuntime" }
+commons-compress = { group = "org.apache.commons", name = "commons-compress", version.ref = "commonsCompress" }
 
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 turbine = { group = "app.cash.turbine", name = "turbine", version.ref = "turbine" }

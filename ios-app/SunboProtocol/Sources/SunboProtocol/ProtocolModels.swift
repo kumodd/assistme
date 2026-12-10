@@ -49,6 +49,8 @@ public enum CommandType: String, Codable, Sendable, Equatable, CaseIterable {
     case svGenerateAiReport = "SV_GENERATE_AI_REPORT"
     case svSyncDelta = "SV_SYNC_DELTA"
     case svFetchAudioClip = "SV_FETCH_AUDIO_CLIP"
+    case svGetModelsState = "SV_GET_MODELS_STATE"
+    case svManageModel = "SV_MANAGE_MODEL"
 
     public var opCode: UInt8 {
         switch self {
@@ -75,6 +77,8 @@ public enum CommandType: String, Codable, Sendable, Equatable, CaseIterable {
         case .svGenerateAiReport: return 0x37
         case .svSyncDelta: return 0x38
         case .svFetchAudioClip: return 0x39
+        case .svGetModelsState: return 0x3A
+        case .svManageModel: return 0x3B
         }
     }
 
@@ -97,6 +101,7 @@ public enum StatusEventType: UInt8, Sendable, Equatable, CaseIterable {
     case svLiveCaptionPush = 0x41
     case svAskStreamEvent = 0x42
     case svVaultRevisionPush = 0x43
+    case svModelsStatePush = 0x44
 }
 
 public enum ProtocolErrorCode: String, Codable, Sendable, Equatable {

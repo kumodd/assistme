@@ -171,7 +171,8 @@ class LocalHeuristicLlmProvider @Inject constructor() : LlmProvider {
 
     override suspend fun answerGroundedQuestion(
         question: String,
-        sources: List<GroundedSourceSnippet>
+        sources: List<GroundedSourceSnippet>,
+        priorTurns: List<AskConversationTurn>
     ): Result<String> {
         if (sources.isEmpty()) {
             return Result.success(
@@ -217,34 +218,8 @@ class LocalHeuristicLlmProvider @Inject constructor() : LlmProvider {
     }
 
     private fun inferDueTime(lowerText: String, baseTimestampMs: Long): Pair<String?, Long?> {
-        val cal = Calendar.getInstance().apply { timeInMillis = baseTimestampMs }
-        return when {
-            lowerText.contains("tomorrow") || lowerText.contains("कल") -> {
-                cal.add(Calendar.DAY_OF_YEAR, 1)
-                cal.set(Calendar.HOUR_OF_DAY, 10)
-                cal.set(Calendar.MINUTE, 0)
-                "Tomorrow 10:00" to cal.timeInMillis
-            }
-            lowerText.contains("tonight") || lowerText.contains("आज शाम") -> {
-                cal.set(Calendar.HOUR_OF_DAY, 20)
-                cal.set(Calendar.MINUTE, 0)
-                "Tonight 20:00" to cal.timeInMillis
-            }
-            lowerText.contains("next week") || lowerText.contains("अगले हफ्ते") -> {
-                cal.add(Calendar.DAY_OF_YEAR, 7)
-                cal.set(Calendar.HOUR_OF_DAY, 10)
-                cal.set(Calendar.MINUTE, 0)
-                "Next week" to cal.timeInMillis
-            }
-            lowerText.contains("friday") || lowerText.contains("शुक्रवार") -> {
-                val daysUntilFri = ((Calendar.FRIDAY - cal.get(Calendar.DAY_OF_WEEK) + 7) % 7).let { if (it == 0) 7 else it }
-                cal.add(Calendar.DAY_OF_YEAR, daysUntilFri)
-                cal.set(Calendar.HOUR_OF_DAY, 10)
-                cal.set(Calendar.MINUTE, 0)
-                "Friday" to cal.timeInMillis
-            }
-            else -> null to null
-        }
+        val parsed = DueTimeParser.parseDueTime(dueLabel = null, fallbackText = lowerText, referenceMs = baseTimestampMs)
+        return parsed?.formattedLabel to parsed?.dueAtMs
     }
 
     private fun buildConciseTitle(category: MemoryCategory, sentence: String): String {

@@ -1,5 +1,10 @@
 package com.personalai.primary.ui.screens
 
+import android.app.Activity
+import android.content.Intent
+import android.speech.RecognizerIntent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -28,6 +33,10 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Storage
@@ -40,6 +49,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -85,6 +95,7 @@ import com.personalai.primary.data.db.MemoryItemEntity
 import com.personalai.primary.data.db.TaskReminderEntity
 import com.personalai.primary.memory.CategoryShare
 import com.personalai.primary.memory.DailyActivityBucket
+import com.personalai.primary.memory.DueTimeParser
 import com.personalai.primary.ui.theme.SecondMindColors
 
 /**
@@ -922,42 +933,77 @@ fun QuickCaptureThoughtDialog(
     var title by remember { mutableStateOf("") }
     var content by remember { mutableStateOf("") }
     var category by remember { mutableStateOf(MemoryCategory.IDEA) }
-    var pin by remember { mutableStateOf(true) }
+    var pin by remember { mutableStateOf(false) }
     var createTask by remember { mutableStateOf(false) }
+    var showMoreOptions by remember { mutableStateOf(false) }
+
+    val voiceLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        if (res.resultCode == Activity.RESULT_OK) {
+            val matches = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            val spoken = matches?.firstOrNull()?.trim().orEmpty()
+            if (spoken.isNotEmpty()) {
+                content = if (content.isBlank()) spoken else "${content.trim()} $spoken"
+            }
+        }
+    }
 
     val quickCategories = remember {
         listOf(
             MemoryCategory.IDEA,
             MemoryCategory.TASK,
             MemoryCategory.DECISION,
-            MemoryCategory.FACT,
             MemoryCategory.COMMITMENT,
-            MemoryCategory.PROJECT,
-            MemoryCategory.FOLLOW_UP
+            MemoryCategory.MEETING_NOTE,
+            MemoryCategory.FOLLOW_UP,
+            MemoryCategory.FACT,
+            MemoryCategory.PROJECT
         )
+    }
+
+    val liveDuePreview = remember(content, category, createTask) {
+        if (createTask || category in setOf(MemoryCategory.TASK, MemoryCategory.COMMITMENT, MemoryCategory.DEADLINE, MemoryCategory.FOLLOW_UP)) {
+            DueTimeParser.parseDueTime(dueLabel = null, fallbackText = content)
+        } else null
     }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = SecondMindColors.CardSurface,
-        title = { Text("Capture to Sunbo") },
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Quick Capture")
+                IconButton(
+                    onClick = {
+                        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak thought, commitment, or decision…")
+                        }
+                        runCatching { voiceLauncher.launch(intent) }
+                    }
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Mic,
+                        contentDescription = "Dictate thought",
+                        tint = SecondMindColors.HeroCoral
+                    )
+                }
+            }
+        },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it },
-                    label = { Text("Headline (optional)") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(16.dp),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
                     value = content,
                     onValueChange = { content = it },
-                    label = { Text("Thought, decision, or task...") },
+                    label = { Text("Jot or dictate a thought, decision, or commitment…") },
+                    placeholder = { Text("e.g., Send Series A deck to Rahul tomorrow 5 PM") },
                     minLines = 3,
-                    maxLines = 5,
+                    maxLines = 6,
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -969,38 +1015,100 @@ fun QuickCaptureThoughtDialog(
                     quickCategories.forEach { cat ->
                         FilterChip(
                             selected = category == cat,
-                            onClick = { category = cat },
+                            onClick = {
+                                category = cat
+                                if (cat in setOf(MemoryCategory.TASK, MemoryCategory.COMMITMENT, MemoryCategory.DEADLINE)) {
+                                    createTask = true
+                                }
+                            },
                             colors = dialogChipColors,
                             border = null,
                             shape = RoundedCornerShape(50),
-                            label = { Text(cat.name, style = MaterialTheme.typography.labelSmall) }
+                            label = { Text(formatHumanEnum(cat.name), style = MaterialTheme.typography.labelSmall) }
                         )
                     }
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Pin to Today Briefing", style = MaterialTheme.typography.bodySmall)
-                    Switch(checked = pin, onCheckedChange = { pin = it })
+                liveDuePreview?.let { due ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = SecondMindColors.EmeraldContainer
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.NotificationsActive,
+                                contentDescription = null,
+                                tint = SecondMindColors.EmeraldPrivacy,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                "Auto-reminder: ${due.formattedLabel}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SecondMindColors.EmeraldPrivacy
+                            )
+                        }
+                    }
                 }
+
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showMoreOptions = !showMoreOptions }
+                        .padding(vertical = 2.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Also add to Open Tasks", style = MaterialTheme.typography.bodySmall)
-                    Switch(checked = createTask, onCheckedChange = { createTask = it })
+                    Text(
+                        text = if (showMoreOptions) "Hide options" else "More options (headline, pin, task)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = SecondMindColors.CyanAccent
+                    )
+                    Icon(
+                        imageVector = if (showMoreOptions) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = null,
+                        tint = SecondMindColors.CyanAccent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                if (showMoreOptions) {
+                    OutlinedTextField(
+                        value = title,
+                        onValueChange = { title = it },
+                        label = { Text("Custom headline (auto-generated if blank)") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(16.dp),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Pin to top of Vault", style = MaterialTheme.typography.bodySmall)
+                        Switch(checked = pin, onCheckedChange = { pin = it })
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Track in Open Tasks", style = MaterialTheme.typography.bodySmall)
+                        Switch(checked = createTask, onCheckedChange = { createTask = it })
+                    }
                 }
             }
         },
         confirmButton = {
             Button(
                 onClick = { onSave(title, content, category, pin, createTask) },
-                enabled = content.isNotBlank(),
+                enabled = content.isNotBlank() || title.isNotBlank(),
                 shape = RoundedCornerShape(50)
-            ) { Text("Save Thought") }
+            ) { Text("Save") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
@@ -1084,6 +1192,16 @@ fun TaskEditorDialog(
     var dueLabel by remember(existingTask?.taskId) { mutableStateOf(existingTask?.dueLabel.orEmpty()) }
     var priority by remember(existingTask?.taskId) { mutableIntStateOf(existingTask?.priority ?: 1) }
 
+    val duePresets = remember {
+        listOf("In 2 hours", "Tonight 8 PM", "Tomorrow 10 AM", "Tomorrow 5 PM", "Friday 10 AM", "Next Monday")
+    }
+    val parsedPreview = remember(dueLabel, title, notes) {
+        DueTimeParser.parseDueTime(
+            dueLabel = dueLabel.takeIf { it.isNotBlank() },
+            fallbackText = "$title $notes"
+        )
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = SecondMindColors.CardSurface,
@@ -1093,7 +1211,7 @@ fun TaskEditorDialog(
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },
-                    label = { Text("Task title") },
+                    label = { Text("What needs to get done?") },
                     singleLine = true,
                     shape = RoundedCornerShape(16.dp),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
@@ -1102,7 +1220,7 @@ fun TaskEditorDialog(
                 OutlinedTextField(
                     value = notes,
                     onValueChange = { notes = it },
-                    label = { Text("Notes (optional)") },
+                    label = { Text("Context or owner (optional)") },
                     minLines = 2,
                     maxLines = 4,
                     shape = RoundedCornerShape(16.dp),
@@ -1111,12 +1229,51 @@ fun TaskEditorDialog(
                 OutlinedTextField(
                     value = dueLabel,
                     onValueChange = { dueLabel = it },
-                    label = { Text("Due label (e.g., Tomorrow 5 PM)") },
+                    label = { Text("When? (e.g., Tomorrow 5 PM, Friday, in 2 hours)") },
+                    trailingIcon = {
+                        if (dueLabel.isNotEmpty()) {
+                            TextButton(onClick = { dueLabel = "" }) { Text("Clear") }
+                        }
+                    },
                     singleLine = true,
                     shape = RoundedCornerShape(16.dp),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                     modifier = Modifier.fillMaxWidth()
                 )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val dialogChipColors = galleryFilterChipColors(onWhiteCard = true)
+                    duePresets.forEach { preset ->
+                        FilterChip(
+                            selected = dueLabel.equals(preset, ignoreCase = true),
+                            onClick = { dueLabel = preset },
+                            colors = dialogChipColors,
+                            border = null,
+                            shape = RoundedCornerShape(50),
+                            label = { Text(preset, style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
+                parsedPreview?.let { p ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.NotificationsActive,
+                            contentDescription = null,
+                            tint = SecondMindColors.EmeraldPrivacy,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            "Notification scheduled for ${DueTimeParser.formatFriendlyDue(p.dueAtMs)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SecondMindColors.EmeraldPrivacy
+                        )
+                    }
+                }
                 Text("Priority", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     val dialogChipColors = galleryFilterChipColors(onWhiteCard = true)

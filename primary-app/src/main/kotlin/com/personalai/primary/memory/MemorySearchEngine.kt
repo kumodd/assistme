@@ -101,22 +101,30 @@ class MemorySearchEngine @Inject constructor(
         filter: SearchFilter = SearchFilter(),
         limit: Int = 40
     ): List<ScoredMemoryResult> {
-        val all = if (filter.startMs != null && filter.endMs != null) {
+        val q = query.trim()
+        val queryTokens = tokenizeForBoost(q)
+        val basePool = if (filter.startMs != null && filter.endMs != null) {
             memoryDao.getByDateRange(filter.startMs, filter.endMs)
         } else {
-            memoryDao.getActiveMemories(500)
+            val recent = memoryDao.getActiveMemories(500)
+            if (queryTokens.isEmpty()) {
+                recent
+            } else {
+                val keywordHits = queryTokens.take(4).flatMap { tok ->
+                    runCatching { memoryDao.searchActiveMemoriesKeyword(tok, 150) }.getOrDefault(emptyList())
+                }
+                (recent + keywordHits).distinctBy { it.memoryId }
+            }
         }.filter { m -> filter.category == null || m.category == filter.category }
 
-        val q = query.trim()
         if (q.isEmpty()) {
-            return all.take(limit).map { ScoredMemoryResult(it, 1.0f) }
+            return basePool.take(limit).map { ScoredMemoryResult(it, 1.0f) }
         }
 
         ensureVectorCacheWarmed()
         val queryVec = LocalSemanticEmbedder.embed(q)
 
-        val queryTokens = tokenizeForBoost(q)
-        return all.mapNotNull { mem ->
+        return basePool.mapNotNull { mem ->
             val rawText = "${mem.title} ${mem.content} ${mem.entitiesCsv}".lowercase()
             val keywordHits = queryTokens.count { tok -> rawText.contains(tok) }
             val keywordScore = if (queryTokens.isEmpty()) 0f else keywordHits.toFloat() / queryTokens.size
@@ -139,41 +147,64 @@ class MemorySearchEngine @Inject constructor(
     suspend fun retrieveGroundedContextForQuestion(
         question: String,
         nowMs: Long = System.currentTimeMillis(),
-        maxSources: Int = 8
+        maxSources: Int = 8,
+        priorTurns: List<AskConversationTurn> = emptyList()
     ): List<GroundedSourceSnippet> {
-        val temporal = parseTemporalWindow(question, nowMs)
-        val boostedCategories = detectIntentCategories(question)
-        val queryVec = LocalSemanticEmbedder.embed(question)
-        val queryTokens = tokenizeForBoost(question)
+        val expandedQuestion = expandFollowUpQueryIfNeeded(question, priorTurns)
+        val temporal = parseTemporalWindow(question, nowMs) ?: parseTemporalWindow(expandedQuestion, nowMs)
+        val boostedCategories = detectIntentCategories(expandedQuestion)
+        val isAskingTasksOrCommitments = isTaskOrCommitmentQuery(question) || isTaskOrCommitmentQuery(expandedQuestion)
+        val queryVec = LocalSemanticEmbedder.embed(expandedQuestion)
+        val queryTokens = tokenizeForBoost(expandedQuestion)
+
+        // Full-corpus lexical FTS4 + substring retrieval (never truncated to last 200 clips!)
+        val ftsTranscripts = mutableListOf<TranscriptEntity>()
+        val ftsMatchedIds = mutableSetOf<String>()
+        val ftsQuery = buildSafeFtsQuery(queryTokens)
+        if (ftsQuery.isNotEmpty()) {
+            runCatching { transcriptDao.searchFts(ftsQuery) }.getOrDefault(emptyList()).forEach { tr ->
+                if (ftsMatchedIds.add(tr.transcriptId)) ftsTranscripts.add(tr)
+            }
+        }
+        for (tok in queryTokens.take(4)) {
+            runCatching { transcriptDao.searchSubstring(tok) }.getOrDefault(emptyList()).forEach { tr ->
+                if (ftsMatchedIds.add(tr.transcriptId)) ftsTranscripts.add(tr)
+            }
+        }
+
+        val keywordMemories = if (temporal == null && queryTokens.isNotEmpty()) {
+            queryTokens.take(4).flatMap { tok ->
+                runCatching { memoryDao.searchActiveMemoriesKeyword(tok, 120) }.getOrDefault(emptyList())
+            }
+        } else {
+            emptyList()
+        }
 
         val candidateTranscripts = if (temporal != null) {
-            transcriptDao.getByDateRange(temporal.startMs, temporal.endMs)
+            val inWindow = transcriptDao.getByDateRange(temporal.startMs, temporal.endMs)
+            val ftsInWindow = ftsTranscripts.filter { it.startTimeMs in temporal.startMs..temporal.endMs }
+            (inWindow + ftsInWindow).distinctBy { it.transcriptId }
         } else {
-            transcriptDao.getRecentTranscripts(200)
+            (transcriptDao.getRecentTranscripts(200) + ftsTranscripts).distinctBy { it.transcriptId }
         }
 
         val candidateMemories = if (temporal != null) {
             memoryDao.getByDateRange(temporal.startMs, temporal.endMs)
         } else {
-            memoryDao.getActiveMemories(300)
+            (memoryDao.getActiveMemories(350) + keywordMemories).distinctBy { it.memoryId }
         }
 
-        if (candidateTranscripts.isEmpty() && candidateMemories.isEmpty()) {
+        val allTasks = runCatching { memoryDao.getAllTasksList() }.getOrDefault(emptyList())
+        val openTasks = allTasks.filter { it.status == com.personalai.primary.data.db.TaskReminderStatus.OPEN }
+        val resolvedTaskStatusByMemoryId = allTasks
+            .filter { it.memoryId != null && it.status != com.personalai.primary.data.db.TaskReminderStatus.OPEN }
+            .associate { it.memoryId!! to it.status }
+
+        if (candidateTranscripts.isEmpty() && candidateMemories.isEmpty() && openTasks.isEmpty()) {
             return emptyList()
         }
 
         ensureVectorCacheWarmed()
-
-        // FTS4 + substring matches for strong lexical grounding
-        val ftsMatchedIds = mutableSetOf<String>()
-        val ftsQuery = buildSafeFtsQuery(queryTokens)
-        if (ftsQuery.isNotEmpty()) {
-            runCatching { transcriptDao.searchFts(ftsQuery) }.getOrDefault(emptyList())
-                .forEach { ftsMatchedIds.add(it.transcriptId) }
-        }
-        for (tok in queryTokens.take(4)) {
-            transcriptDao.searchSubstring(tok).forEach { ftsMatchedIds.add(it.transcriptId) }
-        }
 
         data class RankedSnippet(
             val score: Float,
@@ -188,18 +219,73 @@ class MemorySearchEngine @Inject constructor(
         val ranked = mutableListOf<RankedSnippet>()
         val isBroadTemporalAsk = temporal != null && isGenericSummaryOrRecallQuestion(question)
 
+        // 1. Authoritative Open Tasks (includes manual + Task items and due/priority metadata!)
+        for (task in openTasks) {
+            if (temporal != null && task.createdAtMs !in temporal.startMs..temporal.endMs &&
+                (task.dueAtMs == null || task.dueAtMs !in temporal.startMs..temporal.endMs)
+            ) {
+                continue
+            }
+            val lower = "${task.title} ${task.notes} ${task.dueLabel.orEmpty()}".lowercase()
+            val tokenRatio = if (queryTokens.isEmpty()) 0f else queryTokens.count { lower.contains(it) }.toFloat() / queryTokens.size
+            val sem = LocalSemanticEmbedder.cosineSimilarity(
+                queryVec,
+                LocalSemanticEmbedder.embed("TASK ${task.title} ${task.notes}")
+            ).coerceAtLeast(0f)
+            val taskIntentBoost = if (isAskingTasksOrCommitments) 0.52f else 0f
+            val priorityBoost = when (task.priority) {
+                2 -> 0.08f
+                1 -> 0.03f
+                else -> 0f
+            }
+            val totalScore = (tokenRatio * 0.55f) + (sem * 0.30f) + taskIntentBoost + priorityBoost
+
+            if (totalScore >= 0.25f || isAskingTasksOrCommitments) {
+                val prioLabel = when (task.priority) {
+                    2 -> "High Priority"
+                    0 -> "Low Priority"
+                    else -> "Normal Priority"
+                }
+                val duePart = task.dueLabel?.takeIf { it.isNotBlank() }?.let { " • Due: $it" }
+                    ?: task.dueAtMs?.let { " • Due: ${DueTimeParser.formatFriendlyDue(it, nowMs)}" }
+                    ?: ""
+                val detailPart = task.notes.takeIf { it.isNotBlank() && !it.equals(task.title, ignoreCase = true) }
+                    ?.let { " — $it" }.orEmpty()
+                ranked.add(
+                    RankedSnippet(
+                        score = totalScore,
+                        transcriptId = task.sourceTranscriptId,
+                        memoryId = task.memoryId,
+                        timestampMs = task.dueAtMs ?: task.createdAtMs,
+                        category = MemoryCategory.TASK,
+                        certainty = com.personalai.primary.data.db.CertaintyLevel.EXPLICIT,
+                        text = "[OPEN TASK • $prioLabel$duePart] ${task.title}$detailPart"
+                    )
+                )
+            }
+        }
+
+        // 2. Active Vault Memories (completion-aware so checked-off tasks are never hallucinated as still open!)
         for (mem in candidateMemories) {
+            val resolvedStatus = resolvedTaskStatusByMemoryId[mem.memoryId]
+            if (isAskingTasksOrCommitments && resolvedStatus != null) {
+                // Suppress completed/dismissed task memories when executive asks for open tasks/commitments
+                continue
+            }
             val lower = "${mem.title} ${mem.content} ${mem.entitiesCsv}".lowercase()
             val tokenRatio = if (queryTokens.isEmpty()) 0f else queryTokens.count { lower.contains(it) }.toFloat() / queryTokens.size
             val vec = vectorCache[EmbeddingOwnerType.MEMORY to mem.memoryId]
                 ?: LocalSemanticEmbedder.embed("${mem.category.name} ${mem.title} ${mem.content} ${mem.entitiesCsv}")
                     .also { vectorCache[EmbeddingOwnerType.MEMORY to mem.memoryId] = it }
             val sem = LocalSemanticEmbedder.cosineSimilarity(queryVec, vec).coerceAtLeast(0f)
-            val catBoost = if (mem.category in boostedCategories) 0.28f else 0f
+            val catBoost = if (mem.category in boostedCategories && resolvedStatus == null) 0.28f else 0f
             val temporalBoost = if (isBroadTemporalAsk) 0.25f else 0f
-            val totalScore = (tokenRatio * 0.55f) + (sem * 0.35f) + catBoost + temporalBoost
+            val pinBoost = if (mem.isPinned) 0.05f else 0f
+            val totalScore = (tokenRatio * 0.55f) + (sem * 0.35f) + catBoost + temporalBoost + pinBoost
 
-            if (totalScore >= 0.22f || (mem.category in boostedCategories && (tokenRatio > 0f || isBroadTemporalAsk || boostedCategories.isNotEmpty()))) {
+            if (totalScore >= 0.22f || (mem.category in boostedCategories && resolvedStatus == null && (tokenRatio > 0f || isBroadTemporalAsk || boostedCategories.isNotEmpty()))) {
+                val statusPrefix = if (resolvedStatus != null) "[Task ${resolvedStatus.name}] " else ""
+                val entitySuffix = mem.entitiesCsv.takeIf { it.isNotBlank() }?.let { " (Entities: $it)" }.orEmpty()
                 ranked.add(
                     RankedSnippet(
                         score = totalScore,
@@ -208,16 +294,18 @@ class MemorySearchEngine @Inject constructor(
                         timestampMs = mem.sourceTimestampMs,
                         category = mem.category,
                         certainty = mem.certaintyLevel,
-                        text = mem.content
+                        text = "$statusPrefix${mem.title}: ${mem.content}$entitySuffix"
                     )
                 )
             }
         }
 
+        // 3. Spoken & Manual Transcripts across Full FTS Corpus
         for (tr in candidateTranscripts) {
+            if (tr.text.isBlank() || tr.text.startsWith("[Inaudible")) continue
             val lower = tr.text.lowercase()
             val tokenRatio = if (queryTokens.isEmpty()) 0f else queryTokens.count { lower.contains(it) }.toFloat() / queryTokens.size
-            val ftsBoost = if (tr.transcriptId in ftsMatchedIds) 0.30f else 0f
+            val ftsBoost = if (tr.transcriptId in ftsMatchedIds) 0.34f else 0f
             val vec = vectorCache[EmbeddingOwnerType.TRANSCRIPT to tr.transcriptId]
                 ?: LocalSemanticEmbedder.embed(tr.text)
                     .also { vectorCache[EmbeddingOwnerType.TRANSCRIPT to tr.transcriptId] = it }
@@ -225,7 +313,7 @@ class MemorySearchEngine @Inject constructor(
             val temporalBoost = if (isBroadTemporalAsk) 0.35f else 0f
             val totalScore = (tokenRatio * 0.45f) + (sem * 0.35f) + ftsBoost + temporalBoost
 
-            if (totalScore >= 0.22f) {
+            if (totalScore >= 0.22f || tr.transcriptId in ftsMatchedIds) {
                 ranked.add(
                     RankedSnippet(
                         score = totalScore,
@@ -242,7 +330,7 @@ class MemorySearchEngine @Inject constructor(
 
         val deduped = ranked
             .sortedByDescending { it.score }
-            .distinctBy { it.transcriptId to it.text.trim().lowercase().take(64) }
+            .distinctBy { (it.memoryId ?: it.transcriptId) to it.text.trim().lowercase().take(56) }
             .take(maxSources)
 
         return deduped.mapIndexed { idx, item ->
@@ -260,41 +348,37 @@ class MemorySearchEngine @Inject constructor(
     }
 
     fun parseTemporalWindow(question: String, nowMs: Long = System.currentTimeMillis()): TemporalWindow? {
-        val lower = question.lowercase()
-        val cal = Calendar.getInstance().apply { timeInMillis = nowMs }
-        fun startOfDay(c: Calendar): Long = (c.clone() as Calendar).apply {
-            set(Calendar.HOUR_OF_DAY, 0)
-            set(Calendar.MINUTE, 0)
-            set(Calendar.SECOND, 0)
-            set(Calendar.MILLISECOND, 0)
-        }.timeInMillis
+        val (start, end, label) = DueTimeParser.parseTemporalQueryWindowLabeled(question, nowMs) ?: return null
+        return TemporalWindow(start, end, label)
+    }
 
-        fun endOfDay(c: Calendar): Long = (c.clone() as Calendar).apply {
-            set(Calendar.HOUR_OF_DAY, 23)
-            set(Calendar.MINUTE, 59)
-            set(Calendar.SECOND, 59)
-            set(Calendar.MILLISECOND, 999)
-        }.timeInMillis
+    private fun expandFollowUpQueryIfNeeded(
+        question: String,
+        priorTurns: List<AskConversationTurn>
+    ): String {
+        if (priorTurns.isEmpty()) return question
+        val lower = question.trim().lowercase()
+        val pronouns = setOf(
+            "he", "him", "his", "she", "her", "they", "them", "their",
+            "that", "those", "this", "these", "it", "its", "there",
+            "first", "second", "third", "last", "same", "also", "more",
+            "उसने", "उनका", "उस", "वो", "यह", "इसके"
+        )
+        val words = lower.split(Regex("\\s+")).map { it.trim(',', '.', '?', '!') }
+        val needsContext = words.size <= 6 || words.any { it in pronouns }
+        if (!needsContext) return question
+        val prev = priorTurns.last()
+        val carryTokens = tokenizeForBoost("${prev.question} ${prev.answer.take(220)}").take(8)
+        return if (carryTokens.isEmpty()) question else "$question (${carryTokens.joinToString(" ")})"
+    }
 
-        return when {
-            lower.contains("yesterday") || lower.contains("बीते कल") -> {
-                val y = (cal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
-                TemporalWindow(startOfDay(y), endOfDay(y), "Yesterday")
-            }
-            lower.contains("today") || lower.contains("आज") -> {
-                TemporalWindow(startOfDay(cal), endOfDay(cal), "Today")
-            }
-            lower.contains("this week") || lower.contains("इस हफ्ते") -> {
-                val start = (cal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -6) }
-                TemporalWindow(startOfDay(start), endOfDay(cal), "This Week")
-            }
-            lower.contains("last week") || lower.contains("पिछले हफ्ते") -> {
-                val end = (cal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -7) }
-                val start = (cal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -13) }
-                TemporalWindow(startOfDay(start), endOfDay(end), "Last Week")
-            }
-            else -> null
-        }
+    private fun isTaskOrCommitmentQuery(question: String): Boolean {
+        val q = question.lowercase()
+        return listOf(
+            "task", "tasks", "action item", "action items", "todo", "to-do", "to do",
+            "open item", "pending", "deadline", "deadlines", "commitment", "commitments",
+            "remind", "follow up", "follow-up", "need to do", "काम", "याद", "वादा"
+        ).any { q.contains(it) }
     }
 
     fun formatTimestamp(tsMs: Long): String = synchronized(timeFormatter) {

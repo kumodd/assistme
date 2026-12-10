@@ -121,13 +121,50 @@ public enum SunboFormatters {
         return "\(hrs)h ago"
     }
 
+    public static let canonicalMemoryCategories: [String] = [
+        "IDEA", "TASK", "DECISION", "COMMITMENT", "MEETING_NOTE",
+        "FOLLOW_UP", "DEADLINE", "PROJECT", "FACT", "PREFERENCE",
+        "EVENT", "QUESTION", "ENTITY"
+    ]
+
+    public static let quickCaptureCategories: [String] = [
+        "IDEA", "TASK", "DECISION", "COMMITMENT",
+        "MEETING_NOTE", "FOLLOW_UP", "FACT", "PROJECT"
+    ]
+
     public static func categoryTint(_ categoryName: String) -> (fg: Color, bg: Color) {
         switch categoryName.uppercased() {
-        case "DECISION": return (SunboPalette.heroCoral, SunboPalette.heroCoralSoft)
-        case "ACTION_ITEM", "COMMITMENT", "REMINDER": return (SunboPalette.amber, SunboPalette.amberSoft)
-        case "IDEA", "INSIGHT": return (SunboPalette.linkBlue, SunboPalette.linkBlueSoft)
-        case "PERSON", "RELATIONSHIP", "MEETING": return (SunboPalette.emerald, SunboPalette.emeraldSoft)
-        default: return (SunboPalette.inkSecondary, SunboPalette.tonalPill)
+        case "DECISION", "PROJECT", "MEETING_NOTE", "MEETING":
+            return (SunboPalette.emerald, SunboPalette.emeraldSoft)
+        case "TASK", "ACTION_ITEM", "COMMITMENT", "DEADLINE", "FOLLOW_UP", "REMINDER":
+            return (SunboPalette.amber, SunboPalette.amberSoft)
+        case "IDEA", "QUESTION", "INSIGHT":
+            return (SunboPalette.linkBlue, SunboPalette.linkBlueSoft)
+        case "ENTITY", "PERSON", "EVENT", "PREFERENCE":
+            return (SunboPalette.heroCoral, SunboPalette.heroCoralSoft)
+        default:
+            return (SunboPalette.inkSecondary, SunboPalette.tonalPill)
         }
+    }
+
+    public static func temporalBucketTitle(_ epochMs: Int64) -> String {
+        guard epochMs > 0 else { return "Older" }
+        let date = Date(timeIntervalSince1970: Double(epochMs) / 1000.0)
+        let cal = Calendar.current
+        if cal.isDateInToday(date) { return "Today" }
+        if cal.isDateInYesterday(date) { return "Yesterday" }
+        if let weekAgo = cal.date(byAdding: .day, value: -6, to: cal.startOfDay(for: Date())), date >= weekAgo {
+            return "Earlier This Week"
+        }
+        let fmt = DateFormatter()
+        fmt.dateFormat = "MMMM yyyy"
+        return fmt.string(from: date)
+    }
+
+    public static func decodeJsonStringList(_ raw: String) -> [String] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "[]", let data = trimmed.data(using: .utf8) else { return [] }
+        let arr = (try? JSONDecoder().decode([String].self, from: data)) ?? []
+        return arr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
     }
 }

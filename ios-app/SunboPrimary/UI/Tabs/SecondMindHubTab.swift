@@ -1,6 +1,7 @@
 import Charts
 import SunboProtocol
 import SwiftUI
+import UIKit
 
 public enum SecondMindSegment: String, CaseIterable, Sendable {
     case vault = "Vault"
@@ -9,20 +10,56 @@ public enum SecondMindSegment: String, CaseIterable, Sendable {
     case tasks = "Tasks"
 }
 
-/// Tab 3: Complete 2nd Mind Hub mirroring Sovereign Vault memories, Swift Charts Insights,
-/// Daily/Weekly Digests, and authoritative Tasks with offline outbox queueing.
+private struct MemorySectionGroup: Identifiable {
+    let id: String
+    let title: String
+    let items: [RemoteMemoryDto]
+}
+
+private struct TaskSectionGroup: Identifiable {
+    let id: String
+    let title: String
+    let items: [RemoteTaskDto]
+}
+
+/// Tab 3: Complete executive 2nd Mind Hub mirroring Sovereign Vault memories, Entity Dossiers,
+/// Attention-first Insights, 4-type Digests with interactive Decisions & Action Items, and triaged Tasks.
 public struct SecondMindHubTab: View {
     @Bindable public var controller: RemoteSovereignController
     @Binding public var selectedSegment: SecondMindSegment
     public let onOpenTranscript: (String) -> Void
     public let onOpenCaptureSheet: () -> Void
+    public var onAskAboutContext: (String) -> Void = { _ in }
 
     @State private var editingMemory: RemoteMemoryDto?
     @State private var deletingMemory: RemoteMemoryDto?
     @State private var readingSummary: RemoteSummaryDto?
     @State private var taskFilter: String = "OPEN"
+    @State private var taskSearchQuery: String = ""
     @State private var showCreateTaskSheet = false
     @State private var editingTask: RemoteTaskDto?
+
+    public init(
+        controller: RemoteSovereignController,
+        selectedSegment: Binding<SecondMindSegment>,
+        onOpenTranscript: @escaping (String) -> Void,
+        onOpenCaptureSheet: @escaping () -> Void,
+        onAskAboutContext: @escaping (String) -> Void = { _ in }
+    ) {
+        self.controller = controller
+        self._selectedSegment = selectedSegment
+        self.onOpenTranscript = onOpenTranscript
+        self.onOpenCaptureSheet = onOpenCaptureSheet
+        self.onAskAboutContext = onAskAboutContext
+    }
+
+    private var spokenTranscriptIds: Set<String> {
+        Set(
+            controller.snapshot.segmentsWithTranscripts
+                .filter { $0.segment.sessionId != "manual_notes" }
+                .compactMap { $0.transcript?.transcriptId }
+        )
+    }
 
     public var body: some View {
         NavigationStack {
@@ -101,7 +138,27 @@ public struct SecondMindHubTab: View {
                 Text("This permanently deletes the memory on your Sovereign Vault and cannot be undone.")
             }
             .sheet(item: $readingSummary) { summary in
-                SummaryReaderSheet(summary: summary)
+                SummaryReaderSheet(
+                    summary: summary,
+                    onPinDecision: { dec in
+                        controller.captureManualMemory(
+                            title: String(dec.prefix(58)),
+                            content: dec,
+                            category: "DECISION",
+                            pinned: true,
+                            createTask: false
+                        )
+                    },
+                    onCreateTask: { act in
+                        controller.createManualTask(
+                            title: String(act.prefix(96)),
+                            notes: "From Sunbo Digest",
+                            dueLabel: nil,
+                            priority: 1
+                        )
+                        controller.showNotice("Added to Open Tasks.")
+                    }
+                )
             }
             .sheet(isPresented: $showCreateTaskSheet) {
                 TaskEditorSheet(existing: nil) { title, notes, due, priority in
@@ -118,12 +175,47 @@ public struct SecondMindHubTab: View {
 
     // MARK: - 1. Vault Segment
 
+    private var groupedMemories: [MemorySectionGroup] {
+        var order: [String] = []
+        var buckets: [String: [RemoteMemoryDto]] = [:]
+        for mem in controller.filteredMemories {
+            let bucket: String
+            if mem.memoryId == controller.highlightedMemoryId {
+                bucket = "Cited Source"
+            } else if mem.isPinned && controller.memoryVaultFilter == .active {
+                bucket = "Pinned"
+            } else {
+                bucket = SunboFormatters.temporalBucketTitle(mem.sourceTimestampMs)
+            }
+            if buckets[bucket] == nil {
+                order.append(bucket)
+                buckets[bucket] = []
+            }
+            buckets[bucket]?.append(mem)
+        }
+        return order.map { key in
+            MemorySectionGroup(id: key, title: key, items: buckets[key] ?? [])
+        }
+    }
+
+    private var pendingExtractionCount: Int {
+        controller.snapshot.segmentsWithTranscripts.filter {
+            $0.transcript?.memoryExtractionStatusName == "PENDING"
+        }.count
+    }
+
+    private var failedExtractionCount: Int {
+        controller.snapshot.segmentsWithTranscripts.filter {
+            $0.transcript?.memoryExtractionStatusName == "FAILED"
+        }.count
+    }
+
     private var vaultSegmentView: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(SunboPalette.inkMuted)
-                TextField("Search memories, facts, people…", text: $controller.memorySearchQuery)
+                TextField("Search memories, decisions, people…", text: $controller.memorySearchQuery)
                     .font(.subheadline)
                 if !controller.memorySearchQuery.isEmpty {
                     Button { controller.memorySearchQuery = "" } label: {
@@ -138,7 +230,7 @@ public struct SecondMindHubTab: View {
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(SunboPalette.border, lineWidth: 1))
 
-            // Active / Pinned / Archived pills
+            // Active / Pinned / Archived pills + Pipeline extraction controls
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(MemoryVaultFilter.allCases, id: \.self) { f in
@@ -153,30 +245,52 @@ public struct SecondMindHubTab: View {
                         }
                     }
 
-                    if let ent = controller.selectedEntityFilter {
+                    if controller.highlightedMemoryId != nil {
+                        SoftPillButton("Clear Highlight", systemImage: "xmark.circle") {
+                            controller.highlightedMemoryId = nil
+                        }
+                    }
+
+                    if controller.isReady && (pendingExtractionCount > 0 || controller.liveStatus?.isExtracting == true) {
                         SoftPillButton(
-                            "Entity: \(ent)",
-                            systemImage: "xmark.circle.fill",
-                            fg: SunboPalette.heroCoral,
-                            bg: SunboPalette.heroCoralSoft,
-                            border: SunboPalette.heroCoral.opacity(0.3)
+                            controller.liveStatus?.isExtracting == true ? "Extracting…" : "Extract Pending (\(pendingExtractionCount))",
+                            systemImage: "sparkles",
+                            fg: SunboPalette.linkBlue,
+                            bg: SunboPalette.linkBlueSoft,
+                            border: nil,
+                            disabled: controller.liveStatus?.isExtracting == true
                         ) {
-                            controller.selectedEntityFilter = nil
+                            controller.triggerPipeline(.extractMemories)
+                        }
+                    }
+
+                    if controller.isReady && failedExtractionCount > 0 {
+                        SoftPillButton(
+                            "Retry Failed (\(failedExtractionCount))",
+                            systemImage: "arrow.clockwise",
+                            fg: SunboPalette.amber,
+                            bg: SunboPalette.amberSoft,
+                            border: nil
+                        ) {
+                            controller.triggerPipeline(.retryFailedExtraction)
                         }
                     }
                 }
             }
 
             // Category chips
-            if !controller.insights.topCategories.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        categoryChip(title: "All Categories", value: nil)
-                        ForEach(controller.insights.topCategories) { cat in
-                            categoryChip(title: "\(SunboFormatters.formatHumanEnum(cat.categoryName)) (\(cat.count))", value: cat.categoryName)
-                        }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    categoryChip(title: "All Categories", value: nil)
+                    ForEach(SunboFormatters.canonicalMemoryCategories, id: \.self) { catName in
+                        categoryChip(title: SunboFormatters.formatHumanEnum(catName), value: catName)
                     }
                 }
+            }
+
+            // Executive Counterparty / Project Dossier Card
+            if let ent = controller.selectedEntityFilter {
+                entityDossierCard(ent)
             }
 
             if controller.filteredMemories.isEmpty {
@@ -184,11 +298,59 @@ public struct SecondMindHubTab: View {
                     Text("No memories match this filter yet. Tap + Capture to add a thought or speak near your Sovereign Vault.")
                         .font(.footnote)
                         .foregroundStyle(SunboPalette.inkMuted)
+                    if controller.selectedMemoryCategory != nil || controller.selectedEntityFilter != nil || !controller.memorySearchQuery.isEmpty {
+                        SoftPillButton("Clear Filters") {
+                            controller.memorySearchQuery = ""
+                            controller.selectedMemoryCategory = nil
+                            controller.selectedEntityFilter = nil
+                        }
+                    }
                 }
             } else {
-                ForEach(controller.filteredMemories) { memory in
-                    memoryCard(memory)
+                ForEach(groupedMemories) { section in
+                    GallerySectionLabel("\(section.title) (\(section.items.count))")
+                    ForEach(section.items) { memory in
+                        memoryCard(memory)
+                    }
                 }
+            }
+        }
+    }
+
+    private func entityDossierCard(_ entityName: String) -> some View {
+        let node = controller.snapshot.topEntities.first { $0.name.caseInsensitiveCompare(entityName) == .orderedSame }
+        let typeLabel = SunboFormatters.formatHumanEnum(node?.entityTypeName ?? "ENTITY")
+        let openCommitments = controller.snapshot.tasks.filter { t in
+            t.statusName == "OPEN" &&
+                (t.title.localizedCaseInsensitiveContains(entityName) || t.notes.localizedCaseInsensitiveContains(entityName))
+        }.count
+        let decisionsCount = controller.filteredMemories.filter { $0.categoryName == "DECISION" }.count
+
+        return MindSurfaceCard(borderColor: SunboPalette.linkBlue.opacity(0.45)) {
+            HStack {
+                StatusPill("\(typeLabel) Dossier", fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft, systemImage: "person.text.rectangle")
+                Spacer()
+                Button("Close") {
+                    controller.selectedEntityFilter = nil
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(SunboPalette.inkMuted)
+            }
+            Text(entityName)
+                .font(.title3.weight(.bold))
+                .foregroundStyle(SunboPalette.inkPrimary)
+            Text("\(controller.filteredMemories.count) mention(s) • \(openCommitments) open commitment(s) • \(decisionsCount) decision(s)")
+                .font(.caption)
+                .foregroundStyle(SunboPalette.inkSecondary)
+
+            SoftPillButton(
+                "Brief me on \(entityName)",
+                systemImage: "sparkles",
+                fg: .white,
+                bg: SunboPalette.inkPrimary,
+                border: nil
+            ) {
+                onAskAboutContext("Give me a concise executive pre-meeting brief on \(entityName): recent discussions, key decisions, and open commitments.")
             }
         }
     }
@@ -211,12 +373,20 @@ public struct SecondMindHubTab: View {
 
     private func memoryCard(_ memory: RemoteMemoryDto) -> some View {
         let tint = SunboFormatters.categoryTint(memory.categoryName)
+        let isHighlighted = memory.memoryId == controller.highlightedMemoryId
+        let isSpokenClip = memory.sessionId != "manual_notes" && spokenTranscriptIds.contains(memory.sourceTranscriptId)
         let entityTags = memory.entitiesCsv
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
-        return MindSurfaceCard(padding: 15) {
+        return MindSurfaceCard(
+            borderColor: isHighlighted ? SunboPalette.linkBlue : (memory.isPinned ? SunboPalette.goldStar : SunboPalette.border),
+            padding: 15
+        ) {
+            if isHighlighted {
+                StarEyebrowBadge("Cited Source in Ask Sunbo")
+            }
             HStack(spacing: 8) {
                 StatusPill(SunboFormatters.formatHumanEnum(memory.categoryName), fg: tint.fg, bg: tint.bg)
                 if memory.isPinned {
@@ -232,7 +402,7 @@ public struct SecondMindHubTab: View {
                 .font(.headline.weight(.bold))
                 .foregroundStyle(SunboPalette.inkPrimary)
 
-            if !memory.content.isEmpty && memory.content != memory.title {
+            if !memory.content.isEmpty && memory.content.caseInsensitiveCompare(memory.title) != .orderedSame {
                 Text(memory.content)
                     .font(.subheadline)
                     .foregroundStyle(SunboPalette.inkSecondary)
@@ -262,11 +432,23 @@ public struct SecondMindHubTab: View {
 
             Divider()
 
-            HStack(spacing: 14) {
+            HStack(spacing: 12) {
+                Button {
+                    onAskAboutContext("Regarding \"\(memory.title)\": summarize related context, decisions, and next steps.")
+                } label: {
+                    Label("Ask", systemImage: "sparkles")
+                }
+
                 Button {
                     controller.togglePinMemory(memory)
                 } label: {
                     Label(memory.isPinned ? "Unpin" : "Pin", systemImage: memory.isPinned ? "pin.slash" : "pin")
+                }
+
+                Button {
+                    controller.promoteMemoryToTask(memory)
+                } label: {
+                    Label("+Task", systemImage: "checkmark.circle.badge.plus")
                 }
 
                 Button {
@@ -275,13 +457,7 @@ public struct SecondMindHubTab: View {
                     Label("Edit", systemImage: "pencil")
                 }
 
-                Button {
-                    controller.promoteMemoryToTask(memory)
-                } label: {
-                    Label("Task", systemImage: "checkmark.circle.badge.plus")
-                }
-
-                if !memory.sourceTranscriptId.isEmpty {
+                if isSpokenClip {
                     Button {
                         onOpenTranscript(memory.sourceTranscriptId)
                     } label: {
@@ -316,33 +492,66 @@ public struct SecondMindHubTab: View {
 
     private var insightsSegmentView: some View {
         let ins = controller.insights
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let overdueCount = controller.snapshot.tasks.filter {
+            $0.statusName == "OPEN" && ($0.dueAtMs ?? Int64.max) < nowMs
+        }.count
+        let highPrioCount = controller.snapshot.tasks.filter {
+            $0.statusName == "OPEN" && $0.priority >= 2
+        }.count
+        let decisionsCount = controller.snapshot.activeMemories.filter {
+            $0.categoryName == "DECISION"
+        }.count
+
         return VStack(alignment: .leading, spacing: 14) {
-            MindSurfaceCard {
-                GallerySectionLabel("7-Day Capture Activity", subtitle: "\(ins.captureStreakDays)-day streak • \(SunboFormatters.formatDurationFriendly(seconds: ins.todaySpokenSeconds)) today")
-                if ins.last7Days.isEmpty {
-                    Text("Activity histogram will populate as Sovereign Vault captures conversations.")
-                        .font(.footnote)
-                        .foregroundStyle(SunboPalette.inkMuted)
-                } else {
-                    Chart(ins.last7Days) { pt in
-                        BarMark(
-                            x: .value("Day", pt.dayLabel),
-                            y: .value("Clips", pt.clipsCount)
-                        )
-                        .foregroundStyle(SunboPalette.heroCoral.gradient)
-                        .cornerRadius(6)
+            MindSurfaceCard(borderColor: overdueCount > 0 ? SunboPalette.heroCoral.opacity(0.45) : SunboPalette.border) {
+                StarEyebrowBadge("Executive Signal")
+                Text("What Needs Your Attention")
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(SunboPalette.inkPrimary)
+
+                HStack(spacing: 10) {
+                    MetricTile(
+                        value: "\(overdueCount)",
+                        label: "Overdue",
+                        systemImage: "exclamationmark.clock.fill",
+                        tint: overdueCount > 0 ? SunboPalette.heroCoral : SunboPalette.emerald,
+                        tintBg: overdueCount > 0 ? SunboPalette.heroCoralSoft : SunboPalette.emeraldSoft
+                    )
+                    MetricTile(
+                        value: "\(highPrioCount)",
+                        label: "High Priority",
+                        systemImage: "flag.fill",
+                        tint: SunboPalette.amber,
+                        tintBg: SunboPalette.amberSoft
+                    )
+                    MetricTile(
+                        value: "\(decisionsCount)",
+                        label: "Decisions",
+                        systemImage: "checkmark.seal.fill",
+                        tint: SunboPalette.linkBlue,
+                        tintBg: SunboPalette.linkBlueSoft
+                    )
+                }
+
+                HStack(spacing: 8) {
+                    SoftPillButton("Triage Tasks (\(ins.openTasksCount))", systemImage: "checklist") {
+                        selectedSegment = .tasks
                     }
-                    .frame(height: 165)
-                    .chartYAxis {
-                        AxisMarks(position: .leading)
+                    if decisionsCount > 0 {
+                        SoftPillButton("View Decisions", systemImage: "checkmark.seal") {
+                            controller.memoryVaultFilter = .active
+                            controller.selectedMemoryCategory = "DECISION"
+                            selectedSegment = .vault
+                        }
                     }
                 }
             }
 
             MindSurfaceCard {
-                GallerySectionLabel("Remote Gemma 4 Productivity Brief") {
+                GallerySectionLabel("Executive Productivity Brief") {
                     SoftPillButton(
-                        controller.isGeneratingReport ? "Generating…" : "Generate",
+                        controller.isGeneratingReport ? "Generating…" : (controller.aiBrief == nil ? "Generate" : "Refresh"),
                         systemImage: "sparkles",
                         fg: .white,
                         bg: SunboPalette.linkBlue,
@@ -355,59 +564,46 @@ public struct SecondMindHubTab: View {
 
                 if let brief = controller.aiBrief, !brief.isEmpty {
                     MarkdownBlockText(brief, font: .subheadline)
+                    HStack(spacing: 8) {
+                        SoftPillButton("Copy", systemImage: "doc.on.doc") {
+                            UIPasteboard.general.string = brief
+                            controller.showNotice("Copied brief to clipboard.")
+                        }
+                        ShareLink(item: brief) {
+                            Label("Share", systemImage: "square.and.arrow.up")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(SunboPalette.inkPrimary)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(SunboPalette.tonalPill)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 } else {
-                    Text("Run an on-device Gemma 4 analysis on your Sovereign Vault to synthesize patterns, focus themes, and follow-ups.")
+                    Text("Run an on-device Gemma 4 analysis on your Sovereign Vault to synthesize focus themes, priority actions, and commitments.")
                         .font(.footnote)
                         .foregroundStyle(SunboPalette.inkMuted)
                 }
             }
 
-            if !ins.topCategories.isEmpty {
-                MindSurfaceCard {
-                    GallerySectionLabel("Memory Breakdown")
-                    ForEach(ins.topCategories) { cat in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(SunboFormatters.formatHumanEnum(cat.categoryName))
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(SunboPalette.inkPrimary)
-                                Spacer()
-                                Text("\(cat.count) (\(Int(cat.fraction * 100))%)")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(SunboPalette.inkMuted)
-                            }
-                            ProgressView(value: cat.fraction)
-                                .tint(SunboFormatters.categoryTint(cat.categoryName).fg)
-                        }
-                    }
-                }
-            }
-
-            let totalLang = ins.englishCount + ins.hindiCount + ins.otherLangCount
-            if totalLang > 0 {
-                MindSurfaceCard {
-                    GallerySectionLabel("Spoken Languages")
-                    HStack(spacing: 10) {
-                        StatusPill("English \(ins.englishCount)", fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft)
-                        StatusPill("Hindi / Hinglish \(ins.hindiCount)", fg: SunboPalette.heroCoral, bg: SunboPalette.heroCoralSoft)
-                        if ins.otherLangCount > 0 {
-                            StatusPill("Other \(ins.otherLangCount)", fg: SunboPalette.inkSecondary, bg: SunboPalette.tonalPill)
-                        }
-                    }
-                }
-            }
-
             if !ins.cleanTopEntities.isEmpty {
                 MindSurfaceCard {
-                    GallerySectionLabel("Top Entities", subtitle: "Tap any entity to filter Vault")
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 95), spacing: 8)], alignment: .leading, spacing: 8) {
+                    GallerySectionLabel("Key People, Projects & Orgs", subtitle: "Tap to open Dossier in Vault")
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 105), spacing: 8)], alignment: .leading, spacing: 8) {
                         ForEach(ins.cleanTopEntities) { entity in
+                            let prefix: String = switch entity.entityTypeName {
+                            case "PERSON": "@"
+                            case "PROJECT": "★ "
+                            case "ORGANIZATION": "◆ "
+                            default: "#"
+                            }
                             Button {
                                 controller.selectedEntityFilter = entity.name
                                 selectedSegment = .vault
                             } label: {
                                 HStack(spacing: 4) {
-                                    Text(entity.name)
+                                    Text("\(prefix)\(entity.name)")
                                         .lineLimit(1)
                                     Text("\(entity.mentionCount)")
                                         .font(.caption2.monospacedDigit())
@@ -425,67 +621,51 @@ public struct SecondMindHubTab: View {
                     }
                 }
             }
-        }
-    }
 
-    // MARK: - 3. Digests Segment
-
-    private var digestsSegmentView: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
-                SoftPillButton(
-                    controller.isGeneratingReport ? "Working…" : "Daily Digest",
-                    systemImage: "sun.max.fill",
-                    fg: .white,
-                    bg: SunboPalette.heroCoral,
-                    border: nil,
-                    fullWidth: true,
-                    disabled: !controller.isReady || controller.isGeneratingReport
-                ) {
-                    controller.generateReport(.dailyDigest)
-                }
-                SoftPillButton(
-                    "Weekly Digest",
-                    systemImage: "calendar",
-                    fg: SunboPalette.linkBlue,
-                    bg: SunboPalette.linkBlueSoft,
-                    border: nil,
-                    fullWidth: true,
-                    disabled: !controller.isReady || controller.isGeneratingReport
-                ) {
-                    controller.generateReport(.weeklyDigest)
+            MindSurfaceCard {
+                GallerySectionLabel("7-Day Capture Activity", subtitle: "\(ins.captureStreakDays)-day streak • \(SunboFormatters.formatDurationFriendly(seconds: ins.todaySpokenSeconds)) today")
+                if ins.last7Days.isEmpty {
+                    Text("Activity histogram will populate as Sovereign Vault captures conversations.")
+                        .font(.footnote)
+                        .foregroundStyle(SunboPalette.inkMuted)
+                } else {
+                    Chart(ins.last7Days) { pt in
+                        BarMark(
+                            x: .value("Day", pt.dayLabel),
+                            y: .value("Clips", pt.clipsCount)
+                        )
+                        .foregroundStyle(SunboPalette.heroCoral.gradient)
+                        .cornerRadius(6)
+                    }
+                    .frame(height: 160)
+                    .chartYAxis {
+                        AxisMarks(position: .leading)
+                    }
                 }
             }
 
-            if controller.snapshot.summaries.isEmpty {
-                MindSurfaceCard(background: SunboPalette.surfaceMuted, borderColor: SunboPalette.borderSubtle) {
-                    Text("No Daily or Weekly Digests yet. Tap above to synthesize one on your Sovereign Vault.")
-                        .font(.footnote)
-                        .foregroundStyle(SunboPalette.inkMuted)
-                }
-            } else {
-                ForEach(controller.snapshot.summaries) { summary in
-                    MindSurfaceCard(padding: 15) {
-                        HStack {
-                            StatusPill(SunboFormatters.formatHumanEnum(summary.summaryTypeName), fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft)
-                            Spacer()
-                            Text(SunboFormatters.formatTimestampShort(summary.createdAtMs))
-                                .font(.caption2)
-                                .foregroundStyle(SunboPalette.inkMuted)
-                        }
-                        Text(summary.title)
-                            .font(.headline.weight(.bold))
-                            .foregroundStyle(SunboPalette.inkPrimary)
-                        Text(summary.markdownBody)
-                            .font(.subheadline)
-                            .foregroundStyle(SunboPalette.inkSecondary)
-                            .lineLimit(4)
+            if !ins.topCategories.isEmpty {
+                MindSurfaceCard {
+                    GallerySectionLabel("Knowledge Distribution")
+                    ForEach(ins.topCategories) { cat in
                         Button {
-                            readingSummary = summary
+                            controller.memoryVaultFilter = .active
+                            controller.selectedMemoryCategory = cat.categoryName
+                            selectedSegment = .vault
                         } label: {
-                            Label("Read Full Digest", systemImage: "book.pages")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(SunboPalette.linkBlue)
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(SunboFormatters.formatHumanEnum(cat.categoryName))
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(SunboPalette.inkPrimary)
+                                    Spacer()
+                                    Text("\(cat.count) (\(Int(cat.fraction * 100))%)")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(SunboPalette.inkMuted)
+                                }
+                                ProgressView(value: cat.fraction)
+                                    .tint(SunboFormatters.categoryTint(cat.categoryName).fg)
+                            }
                         }
                         .buttonStyle(.plain)
                     }
@@ -494,90 +674,386 @@ public struct SecondMindHubTab: View {
         }
     }
 
-    // MARK: - 4. Tasks Segment
+    // MARK: - 3. Digests Segment
 
-    private var tasksSegmentView: some View {
-        let filteredTasks = controller.snapshot.tasks.filter { t in
-            switch taskFilter {
-            case "OPEN": t.statusName == "OPEN"
-            case "DONE": t.statusName == "DONE"
-            default: true
+    private var digestsSegmentView: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            MindSurfaceCard(padding: 14) {
+                Text("Synthesize Executive Digest on Vault")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(SunboPalette.inkSecondary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        SoftPillButton(
+                            controller.isGeneratingReport ? "Working…" : "Daily Brief",
+                            systemImage: "sun.max.fill",
+                            fg: .white,
+                            bg: SunboPalette.heroCoral,
+                            border: nil,
+                            disabled: !controller.isReady || controller.isGeneratingReport
+                        ) {
+                            controller.generateReport(.dailyDigest)
+                        }
+                        SoftPillButton(
+                            "Weekly Digest",
+                            systemImage: "calendar",
+                            fg: SunboPalette.linkBlue,
+                            bg: SunboPalette.linkBlueSoft,
+                            border: nil,
+                            disabled: !controller.isReady || controller.isGeneratingReport
+                        ) {
+                            controller.generateReport(.weeklyDigest)
+                        }
+                        SoftPillButton(
+                            "Meeting",
+                            systemImage: "person.2.fill",
+                            disabled: !controller.isReady || controller.isGeneratingReport
+                        ) {
+                            controller.generateReport(.meetingDigest)
+                        }
+                        SoftPillButton(
+                            "Conversation",
+                            systemImage: "waveform",
+                            disabled: !controller.isReady || controller.isGeneratingReport
+                        ) {
+                            controller.generateReport(.conversationDigest)
+                        }
+                    }
+                }
+            }
+
+            if controller.snapshot.summaries.isEmpty {
+                MindSurfaceCard(background: SunboPalette.surfaceMuted, borderColor: SunboPalette.borderSubtle) {
+                    Text("No Digests yet. Tap Daily Brief, Weekly Digest, Meeting, or Conversation above to synthesize one on your Sovereign Vault.")
+                        .font(.footnote)
+                        .foregroundStyle(SunboPalette.inkMuted)
+                }
+            } else {
+                ForEach(controller.snapshot.summaries) { summary in
+                    let decisions = SunboFormatters.decodeJsonStringList(summary.keyDecisionsJson)
+                    let actions = Array(Set(
+                        SunboFormatters.decodeJsonStringList(summary.pendingTasksJson)
+                            + SunboFormatters.decodeJsonStringList(summary.followUpsJson)
+                    ))
+                    MindSurfaceCard(padding: 15) {
+                        HStack {
+                            StatusPill(SunboFormatters.formatHumanEnum(summary.summaryTypeName), fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft)
+                            Spacer()
+                            Text(SunboFormatters.formatTimestampShort(summary.createdAtMs))
+                                .font(.caption2)
+                                .foregroundStyle(SunboPalette.inkMuted)
+                            Button {
+                                controller.deleteSummary(summary.summaryId)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption)
+                                    .foregroundStyle(SunboPalette.inkMuted)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Text(summary.title)
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(SunboPalette.inkPrimary)
+
+                        if !decisions.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Key Decisions (\(decisions.count))")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(SunboPalette.emerald)
+                                ForEach(decisions.prefix(3), id: \.self) { dec in
+                                    HStack(alignment: .top) {
+                                        Text("• \(dec)")
+                                            .font(.caption)
+                                            .foregroundStyle(SunboPalette.inkPrimary)
+                                        Spacer()
+                                        Button("Pin") {
+                                            controller.captureManualMemory(
+                                                title: String(dec.prefix(58)),
+                                                content: dec,
+                                                category: "DECISION",
+                                                pinned: true,
+                                                createTask: false
+                                            )
+                                        }
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(SunboPalette.emerald)
+                                    }
+                                }
+                            }
+                            .padding(10)
+                            .background(SunboPalette.emeraldSoft.opacity(0.75))
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+
+                        if !actions.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Action Items & Follow-Ups (\(actions.count))")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(SunboPalette.amber)
+                                ForEach(actions.prefix(4), id: \.self) { act in
+                                    HStack(alignment: .top) {
+                                        Text("• \(act)")
+                                            .font(.caption)
+                                            .foregroundStyle(SunboPalette.inkPrimary)
+                                        Spacer()
+                                        Button("+Task") {
+                                            controller.createManualTask(
+                                                title: String(act.prefix(96)),
+                                                notes: "From Sunbo Digest",
+                                                dueLabel: nil,
+                                                priority: 1
+                                            )
+                                            controller.showNotice("Added to Open Tasks.")
+                                        }
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(SunboPalette.heroCoral)
+                                    }
+                                }
+                            }
+                            .padding(10)
+                            .background(SunboPalette.amberSoft.opacity(0.8))
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+
+                        Text(summary.markdownBody)
+                            .font(.subheadline)
+                            .foregroundStyle(SunboPalette.inkSecondary)
+                            .lineLimit(4)
+
+                        HStack(spacing: 10) {
+                            SoftPillButton("Read Full", systemImage: "book.pages", fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft, border: nil) {
+                                readingSummary = summary
+                            }
+                            SoftPillButton("Copy", systemImage: "doc.on.doc") {
+                                UIPasteboard.general.string = "\(summary.title)\n\n\(summary.markdownBody)"
+                                controller.showNotice("Copied digest.")
+                            }
+                            ShareLink(item: "\(summary.title)\n\n\(summary.markdownBody)") {
+                                Label("Share", systemImage: "square.and.arrow.up")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(SunboPalette.inkPrimary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(SunboPalette.tonalPill)
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
             }
         }
+    }
+
+    // MARK: - 4. Tasks Segment
+
+    private var filteredTasks: [RemoteTaskDto] {
+        let q = taskSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return controller.snapshot.tasks.filter { t in
+            let statusOk: Bool = switch taskFilter {
+            case "OPEN": t.statusName == "OPEN"
+            case "DONE": t.statusName == "DONE"
+            case "DISMISSED": t.statusName == "DISMISSED"
+            default: true
+            }
+            guard statusOk else { return false }
+            guard !q.isEmpty else { return true }
+            return t.title.lowercased().contains(q)
+                || t.notes.lowercased().contains(q)
+                || (t.dueLabel?.lowercased().contains(q) == true)
+        }
+    }
+
+    private var groupedTasks: [TaskSectionGroup] {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let cal = Calendar.current
+        let endOfToday = cal.date(bySettingHour: 23, minute: 59, second: 59, of: Date()) ?? Date()
+        let endOfTodayMs = Int64(endOfToday.timeIntervalSince1970 * 1000)
+
+        var order: [String] = []
+        var map: [String: [RemoteTaskDto]] = [:]
+        for t in filteredTasks {
+            let bucket: String
+            if t.statusName != "OPEN" {
+                bucket = SunboFormatters.formatHumanEnum(t.statusName)
+            } else if let due = t.dueAtMs, due < nowMs {
+                bucket = "Overdue"
+            } else if let due = t.dueAtMs, due <= endOfTodayMs {
+                bucket = "Due Today"
+            } else if t.dueAtMs != nil {
+                bucket = "Upcoming"
+            } else if t.priority >= 2 {
+                bucket = "High Priority • Unscheduled"
+            } else {
+                bucket = "Open Action Items"
+            }
+            if map[bucket] == nil {
+                order.append(bucket)
+                map[bucket] = []
+            }
+            map[bucket]?.append(t)
+        }
+        return order.map { key in
+            TaskSectionGroup(id: key, title: key, items: map[key] ?? [])
+        }
+    }
+
+    private var tasksSegmentView: some View {
+        let spokenIds = spokenTranscriptIds
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                ForEach([("OPEN", "Open (\(controller.insights.openTasksCount))"), ("DONE", "Completed (\(controller.insights.completedTasksCount))"), ("ALL", "All")], id: \.0) { code, label in
-                    let active = taskFilter == code
-                    SoftPillButton(
-                        label,
-                        fg: active ? .white : SunboPalette.inkSecondary,
-                        bg: active ? SunboPalette.inkPrimary : SunboPalette.surface,
-                        border: active ? nil : SunboPalette.border
-                    ) {
-                        taskFilter = code
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(SunboPalette.inkMuted)
+                TextField("Search commitments, people, due dates…", text: $taskSearchQuery)
+                    .font(.subheadline)
+                if !taskSearchQuery.isEmpty {
+                    Button { taskSearchQuery = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(SunboPalette.inkMuted)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(SunboPalette.surface)
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(SunboPalette.border, lineWidth: 1))
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach([
+                        ("OPEN", "Open (\(controller.insights.openTasksCount))"),
+                        ("DONE", "Done (\(controller.insights.completedTasksCount))"),
+                        ("DISMISSED", "Dismissed"),
+                        ("ALL", "All")
+                    ], id: \.0) { code, label in
+                        let active = taskFilter == code
+                        SoftPillButton(
+                            label,
+                            fg: active ? .white : SunboPalette.inkSecondary,
+                            bg: active ? SunboPalette.inkPrimary : SunboPalette.surface,
+                            border: active ? nil : SunboPalette.border
+                        ) {
+                            taskFilter = code
+                        }
                     }
                 }
             }
 
             if filteredTasks.isEmpty {
                 MindSurfaceCard(background: SunboPalette.surfaceMuted, borderColor: SunboPalette.borderSubtle) {
-                    Text(taskFilter == "OPEN"
-                         ? "All caught up! Tap + New Task to queue an action item."
-                         : "No tasks in this list yet.")
+                    Text(taskFilter == "OPEN" && taskSearchQuery.isEmpty
+                         ? "All caught up — zero open commitments pending. Tap + New Task above."
+                         : "No tasks match this filter.")
                         .font(.footnote)
                         .foregroundStyle(SunboPalette.inkMuted)
                 }
             } else {
-                ForEach(filteredTasks) { task in
-                    let isDone = task.statusName == "DONE"
-                    MindSurfaceCard(padding: 14) {
-                        HStack(alignment: .top, spacing: 12) {
-                            Button {
-                                controller.updateTaskStatus(
-                                    taskId: task.taskId,
-                                    status: isDone ? "OPEN" : "DONE",
-                                    offerUndo: !isDone
-                                )
-                            } label: {
-                                Image(systemName: isDone ? "checkmark.circle.fill" : "circle")
-                                    .font(.title2)
-                                    .foregroundStyle(isDone ? SunboPalette.emerald : SunboPalette.inkMuted)
-                            }
-                            .buttonStyle(.plain)
+                ForEach(groupedTasks) { group in
+                    GallerySectionLabel("\(group.title) (\(group.items.count))")
+                    ForEach(group.items) { task in
+                        let isDone = task.statusName == "DONE"
+                        let isDismissed = task.statusName == "DISMISSED"
+                        let isOverdue = !isDone && !isDismissed && (task.dueAtMs ?? Int64.max) < nowMs
+                        let hasSpokenSource = spokenIds.contains(task.sourceTranscriptId)
 
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(task.title)
-                                    .font(.subheadline.weight(.bold))
-                                    .strikethrough(isDone)
-                                    .foregroundStyle(isDone ? SunboPalette.inkMuted : SunboPalette.inkPrimary)
-                                if !task.notes.isEmpty {
-                                    Text(task.notes)
-                                        .font(.caption)
-                                        .foregroundStyle(SunboPalette.inkSecondary)
+                        MindSurfaceCard(
+                            borderColor: isOverdue
+                                ? SunboPalette.heroCoral.opacity(0.6)
+                                : (!isDone && !isDismissed && task.priority >= 2 ? SunboPalette.heroCoral.opacity(0.32) : SunboPalette.border),
+                            padding: 14
+                        ) {
+                            HStack(alignment: .top, spacing: 12) {
+                                Button {
+                                    controller.updateTaskStatus(
+                                        taskId: task.taskId,
+                                        status: isDone ? "OPEN" : "DONE",
+                                        offerUndo: !isDone
+                                    )
+                                } label: {
+                                    Image(systemName: isDone ? "checkmark.circle.fill" : "circle")
+                                        .font(.title2)
+                                        .foregroundStyle(isDone ? SunboPalette.emerald : SunboPalette.inkMuted)
                                 }
-                                HStack(spacing: 8) {
-                                    if let due = task.dueLabel, !due.isEmpty {
-                                        StatusPill(due, fg: SunboPalette.amber, bg: SunboPalette.amberSoft, systemImage: "calendar")
+                                .buttonStyle(.plain)
+
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(task.title)
+                                        .font(.subheadline.weight(.bold))
+                                        .strikethrough(isDone || isDismissed)
+                                        .foregroundStyle(isDone || isDismissed ? SunboPalette.inkMuted : SunboPalette.inkPrimary)
+
+                                    if !task.notes.isEmpty && task.notes.caseInsensitiveCompare(task.title) != .orderedSame {
+                                        Text(task.notes)
+                                            .font(.caption)
+                                            .foregroundStyle(SunboPalette.inkSecondary)
                                     }
-                                    Menu {
-                                        Button("High Priority") { controller.updateTaskPriority(taskId: task.taskId, priority: 3) }
-                                        Button("Medium Priority") { controller.updateTaskPriority(taskId: task.taskId, priority: 2) }
-                                        Button("Normal Priority") { controller.updateTaskPriority(taskId: task.taskId, priority: 1) }
-                                    } label: {
-                                        PriorityBadge(priority: task.priority)
+
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        HStack(spacing: 8) {
+                                            if let due = task.dueLabel, !due.isEmpty {
+                                                StatusPill(
+                                                    isOverdue ? "Overdue • \(due)" : due,
+                                                    fg: isOverdue ? SunboPalette.heroCoral : SunboPalette.amber,
+                                                    bg: isOverdue ? SunboPalette.heroCoralSoft : SunboPalette.amberSoft,
+                                                    systemImage: task.dueAtMs != nil ? "bell.badge.fill" : "calendar"
+                                                )
+                                            } else if let dueMs = task.dueAtMs {
+                                                let dueText = SunboFormatters.formatTimestampShort(dueMs)
+                                                StatusPill(
+                                                    isOverdue ? "Overdue • \(dueText)" : dueText,
+                                                    fg: isOverdue ? SunboPalette.heroCoral : SunboPalette.amber,
+                                                    bg: isOverdue ? SunboPalette.heroCoralSoft : SunboPalette.amberSoft,
+                                                    systemImage: "bell.badge.fill"
+                                                )
+                                            }
+
+                                            // Canonical 0 = Low, 1 = Normal, 2 = High
+                                            Menu {
+                                                Button("High Priority") { controller.updateTaskPriority(taskId: task.taskId, priority: 2) }
+                                                Button("Normal Priority") { controller.updateTaskPriority(taskId: task.taskId, priority: 1) }
+                                                Button("Low Priority") { controller.updateTaskPriority(taskId: task.taskId, priority: 0) }
+                                            } label: {
+                                                PriorityBadge(priority: task.priority)
+                                            }
+
+                                            if hasSpokenSource {
+                                                Button {
+                                                    onOpenTranscript(task.sourceTranscriptId)
+                                                } label: {
+                                                    StatusPill("Source", fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft, systemImage: "waveform")
+                                                }
+                                                .buttonStyle(.plain)
+                                            }
+
+                                            if isDismissed {
+                                                Button("Reopen") {
+                                                    controller.updateTaskStatus(taskId: task.taskId, status: "OPEN")
+                                                }
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(SunboPalette.linkBlue)
+                                            } else {
+                                                Button("Dismiss") {
+                                                    controller.updateTaskStatus(taskId: task.taskId, status: "DISMISSED")
+                                                }
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(SunboPalette.inkMuted)
+                                            }
+                                        }
                                     }
                                 }
+                                Spacer()
+                                Button {
+                                    editingTask = task
+                                } label: {
+                                    Image(systemName: "pencil.circle")
+                                        .font(.title3)
+                                        .foregroundStyle(SunboPalette.inkMuted)
+                                }
+                                .buttonStyle(.plain)
                             }
-                            Spacer()
-                            Button {
-                                editingTask = task
-                            } label: {
-                                Image(systemName: "pencil.circle")
-                                    .font(.title3)
-                                    .foregroundStyle(SunboPalette.inkMuted)
-                            }
-                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -596,14 +1072,16 @@ private struct EditMemorySheet: View {
     @State private var title: String
     @State private var content: String
     @State private var category: String
-    private let categories = ["FACT", "IDEA", "DECISION", "ACTION_ITEM", "MEETING", "PERSON", "NOTE"]
 
     init(memory: RemoteMemoryDto, onSave: @escaping (String, String, String) -> Void) {
         self.memory = memory
         self.onSave = onSave
         _title = State(initialValue: memory.title)
         _content = State(initialValue: memory.content)
-        _category = State(initialValue: memory.categoryName)
+        let normalizedCat = SunboFormatters.canonicalMemoryCategories.contains(memory.categoryName)
+            ? memory.categoryName
+            : "FACT"
+        _category = State(initialValue: normalizedCat)
     }
 
     var body: some View {
@@ -613,7 +1091,7 @@ private struct EditMemorySheet: View {
                     TextField("Title", text: $title)
                     TextField("Content", text: $content, axis: .vertical).lineLimit(4...10)
                     Picker("Category", selection: $category) {
-                        ForEach(categories, id: \.self) { c in
+                        ForEach(SunboFormatters.canonicalMemoryCategories, id: \.self) { c in
                             Text(SunboFormatters.formatHumanEnum(c)).tag(c)
                         }
                     }
@@ -625,7 +1103,11 @@ private struct EditMemorySheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        onSave(title.trimmingCharacters(in: .whitespacesAndNewlines), content.trimmingCharacters(in: .whitespacesAndNewlines), category)
+                        onSave(
+                            title.trimmingCharacters(in: .whitespacesAndNewlines),
+                            content.trimmingCharacters(in: .whitespacesAndNewlines),
+                            category
+                        )
                         dismiss()
                     }
                     .fontWeight(.semibold)
@@ -646,28 +1128,69 @@ private struct TaskEditorSheet: View {
     @State private var dueLabel: String
     @State private var priority: Int
 
+    private let duePresets = [
+        "In 2 hours",
+        "Tonight 8 PM",
+        "Tomorrow 10 AM",
+        "Tomorrow 5 PM",
+        "Friday 10 AM",
+        "Next Monday"
+    ]
+
     init(existing: RemoteTaskDto?, onSave: @escaping (String, String, String?, Int) -> Void) {
         self.existing = existing
         self.onSave = onSave
         _title = State(initialValue: existing?.title ?? "")
         _notes = State(initialValue: existing?.notes ?? "")
         _dueLabel = State(initialValue: existing?.dueLabel ?? "")
-        _priority = State(initialValue: existing?.priority ?? 2)
+        // Canonical Android scale: 0 = Low, 1 = Normal, 2 = High
+        _priority = State(initialValue: min(2, max(0, existing?.priority ?? 1)))
     }
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Task") {
+                Section("Commitment / Task") {
                     TextField("What needs to get done?", text: $title)
-                    TextField("Notes (optional)", text: $notes, axis: .vertical).lineLimit(2...5)
-                    TextField("Due label (e.g. Tomorrow 5 PM)", text: $dueLabel)
+                    TextField("Context or owner (optional)", text: $notes, axis: .vertical).lineLimit(2...5)
                 }
+
+                Section("Due & Reminder") {
+                    HStack {
+                        TextField("When? (e.g. Tomorrow 5 PM, Friday, in 2 hours)", text: $dueLabel)
+                        if !dueLabel.isEmpty {
+                            Button("Clear") { dueLabel = "" }
+                                .font(.caption)
+                        }
+                    }
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(duePresets, id: \.self) { preset in
+                                let selected = dueLabel.caseInsensitiveCompare(preset) == .orderedSame
+                                Button {
+                                    dueLabel = preset
+                                } label: {
+                                    Text(preset)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(selected ? .white : SunboPalette.inkSecondary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(selected ? SunboPalette.inkPrimary : SunboPalette.tonalPill)
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
                 Section("Priority") {
                     Picker("Priority", selection: $priority) {
+                        Text("Low").tag(0)
                         Text("Normal").tag(1)
-                        Text("Medium").tag(2)
-                        Text("High").tag(3)
+                        Text("High").tag(2)
                     }
                     .pickerStyle(.segmented)
                 }
@@ -698,8 +1221,16 @@ private struct TaskEditorSheet: View {
 private struct SummaryReaderSheet: View {
     @Environment(\.dismiss) private var dismiss
     let summary: RemoteSummaryDto
+    let onPinDecision: (String) -> Void
+    let onCreateTask: (String) -> Void
 
     var body: some View {
+        let decisions = SunboFormatters.decodeJsonStringList(summary.keyDecisionsJson)
+        let actions = Array(Set(
+            SunboFormatters.decodeJsonStringList(summary.pendingTasksJson)
+                + SunboFormatters.decodeJsonStringList(summary.followUpsJson)
+        ))
+
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -713,6 +1244,45 @@ private struct SummaryReaderSheet: View {
                     Text(summary.title)
                         .font(.title2.weight(.bold))
                         .foregroundStyle(SunboPalette.inkPrimary)
+
+                    if !decisions.isEmpty {
+                        MindSurfaceCard(background: SunboPalette.emeraldSoft.opacity(0.75), borderColor: SunboPalette.emerald.opacity(0.25), padding: 14) {
+                            Text("Key Decisions")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(SunboPalette.emerald)
+                            ForEach(decisions, id: \.self) { dec in
+                                HStack(alignment: .top) {
+                                    Text("• \(dec)")
+                                        .font(.footnote)
+                                        .foregroundStyle(SunboPalette.inkPrimary)
+                                    Spacer()
+                                    Button("Pin") { onPinDecision(dec) }
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(SunboPalette.emerald)
+                                }
+                            }
+                        }
+                    }
+
+                    if !actions.isEmpty {
+                        MindSurfaceCard(background: SunboPalette.amberSoft.opacity(0.85), borderColor: SunboPalette.amber.opacity(0.25), padding: 14) {
+                            Text("Action Items & Follow-Ups")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(SunboPalette.amber)
+                            ForEach(actions, id: \.self) { act in
+                                HStack(alignment: .top) {
+                                    Text("• \(act)")
+                                        .font(.footnote)
+                                        .foregroundStyle(SunboPalette.inkPrimary)
+                                    Spacer()
+                                    Button("+Task") { onCreateTask(act) }
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(SunboPalette.heroCoral)
+                                }
+                            }
+                        }
+                    }
+
                     Divider()
                     MarkdownBlockText(summary.markdownBody)
                 }
@@ -722,6 +1292,11 @@ private struct SummaryReaderSheet: View {
             .navigationTitle("Digest")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    ShareLink(item: "\(summary.title)\n\n\(summary.markdownBody)") {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }

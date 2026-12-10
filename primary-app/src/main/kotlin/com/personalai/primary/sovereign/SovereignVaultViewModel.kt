@@ -151,6 +151,7 @@ class SovereignVaultViewModel @Inject constructor(
     private val _selectedEntityFilter = MutableStateFlow<String?>(null)
     private val _searchResultOverride = MutableStateFlow<List<MemoryItemEntity>?>(null)
     private val _latestAskAnswer = MutableStateFlow<AskAiAnswer?>(null)
+    private val _askSessionTurns = MutableStateFlow<List<AskAiAnswer>>(emptyList())
     private val _streamingAskText = MutableStateFlow("")
     private val _highlightedTranscriptId = MutableStateFlow<String?>(null)
     private val _uoaiNotice = MutableStateFlow<String?>(null)
@@ -317,6 +318,7 @@ class SovereignVaultViewModel @Inject constructor(
         _aiBrief,
         _isGeneratingBrief,
         _latestAskAnswer,
+        _askSessionTurns,
         memoryDao.observeAskAiHistory(40),
         _streamingAskText
     ) { v ->
@@ -337,8 +339,9 @@ class SovereignVaultViewModel @Inject constructor(
             aiBrief = v[12] as String?,
             isGeneratingBrief = v[13] as Boolean,
             latestAsk = v[14] as AskAiAnswer?,
-            askHistory = v[15] as List<AskAiAuditEntity>,
-            streamingAsk = v[16] as String
+            sessionTurns = v[15] as List<AskAiAnswer>,
+            askHistory = v[16] as List<AskAiAuditEntity>,
+            streamingAsk = v[17] as String
         )
     }
 
@@ -389,9 +392,10 @@ class SovereignVaultViewModel @Inject constructor(
             tasks = memB.tasks,
             summaries = memB.summaries,
             insights = memB.insights,
-            aiProductivityBrief = memB.aiBrief,
+            aiProductivityBrief = memB.aiBrief ?: capB.primarySettings.cachedProductivityBrief,
             isGeneratingBrief = memB.isGeneratingBrief,
             latestAskAiAnswer = memB.latestAsk,
+            askSessionTurns = memB.sessionTurns,
             askAiHistory = memB.askHistory,
             highlightedTranscriptId = audB.highlightedTrId,
             uoaiConnection = uoaiB.connection,
@@ -819,18 +823,57 @@ class SovereignVaultViewModel @Inject constructor(
         if (question.isBlank()) return
         activeAskJob?.cancel()
         _streamingAskText.value = ""
+        val prior = _askSessionTurns.value.takeLast(3).map {
+            com.personalai.primary.memory.AskConversationTurn(it.question, it.answer)
+        }
         activeAskJob = viewModelScope.launch(Dispatchers.IO) {
             try {
-                val ans = pipelineCoordinator.runInteractiveAsk(question) { partial ->
+                val ans = pipelineCoordinator.runInteractiveAsk(question, prior) { partial ->
                     _streamingAskText.value = partial
                 }
                 _latestAskAnswer.value = ans
+                _askSessionTurns.value = (_askSessionTurns.value + ans).takeLast(6)
                 _streamingAskText.value = ""
             } catch (_: CancellationException) {
                 val partial = _streamingAskText.value
                 _streamingAskText.value = ""
                 if (partial.isNotBlank()) _uoaiNotice.value = "Generation stopped."
             }
+        }
+    }
+
+    fun startNewAskSession() {
+        stopAskAi()
+        _latestAskAnswer.value = null
+        _askSessionTurns.value = emptyList()
+    }
+
+    fun deleteSummary(summaryId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            memoryCoordinator.deleteSummary(summaryId)
+            syncExporter.recordDeletionTombstone("SUMMARY", summaryId)
+            _storageNotice.value = "Digest deleted."
+        }
+    }
+
+    fun deleteAskHistoryItem(queryId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            memoryCoordinator.deleteAskHistoryItem(queryId)
+            syncExporter.recordDeletionTombstone("ASK_AUDIT", queryId)
+            if (_latestAskAnswer.value?.queryId == queryId) {
+                _latestAskAnswer.value = null
+            }
+            _askSessionTurns.value = _askSessionTurns.value.filterNot { it.queryId == queryId }
+        }
+    }
+
+    fun clearAskHistory() {
+        viewModelScope.launch(Dispatchers.IO) {
+            memoryCoordinator.clearAskHistory()
+            syncExporter.recordDeletionTombstone("ASK_AUDIT_ALL", "*")
+            _latestAskAnswer.value = null
+            _askSessionTurns.value = emptyList()
+            _storageNotice.value = "Cleared Ask history."
         }
     }
 
@@ -883,7 +926,9 @@ class SovereignVaultViewModel @Inject constructor(
             syncedContentDao.deleteAllSegments()
             syncedContentDao.deleteAllSessions()
             audioStorage.wipeAllSyncedAudio()
+            primarySettingsRepo.setCachedProductivityBrief(null)
             _latestAskAnswer.value = null
+            _askSessionTurns.value = emptyList()
             _searchResultOverride.value = null
             _aiBrief.value = null
             _storageNotice.value = "All local audio, transcripts, and memories wiped."
@@ -941,6 +986,7 @@ class SovereignVaultViewModel @Inject constructor(
         val aiBrief: String?,
         val isGeneratingBrief: Boolean,
         val latestAsk: AskAiAnswer?,
+        val sessionTurns: List<AskAiAnswer>,
         val askHistory: List<AskAiAuditEntity>,
         val streamingAsk: String
     )

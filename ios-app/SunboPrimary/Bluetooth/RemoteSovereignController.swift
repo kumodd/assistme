@@ -2,14 +2,35 @@
 import Foundation
 import Observation
 import SunboProtocol
+@preconcurrency import UserNotifications
 
-public struct AskAnswerState: Sendable, Equatable {
+public struct AskAnswerState: Sendable, Equatable, Identifiable {
+    public var id: String { queryId }
     public let queryId: String
     public let question: String
     public let answer: String
     public let citedSources: [SovereignCitedSourceDto]
     public let providerUsed: String
     public let grounded: Bool
+    public let followUpSuggestions: [String]
+
+    public init(
+        queryId: String,
+        question: String,
+        answer: String,
+        citedSources: [SovereignCitedSourceDto],
+        providerUsed: String,
+        grounded: Bool,
+        followUpSuggestions: [String] = []
+    ) {
+        self.queryId = queryId
+        self.question = question
+        self.answer = answer
+        self.citedSources = citedSources
+        self.providerUsed = providerUsed
+        self.grounded = grounded
+        self.followUpSuggestions = followUpSuggestions
+    }
 }
 
 public struct RemoteSyncStatus: Sendable, Equatable {
@@ -60,6 +81,8 @@ public final class RemoteSovereignController {
     public var streamingAskText: String = ""
     public var isAskingRemote: Bool = false
     public var latestAskAnswer: AskAnswerState?
+    public var askSessionTurns: [AskAnswerState] = []
+    public var prefillAskQuestion: String?
 
     // Remote AI Reports (Digests & Productivity Brief)
     public var aiBrief: String?
@@ -74,6 +97,7 @@ public final class RemoteSovereignController {
     public var audioSearchQuery: String = "" { didSet { refreshFtsTranscriptFilter() } }
     public var audioLanguageFilter: String = "ALL"
     public var highlightedTranscriptId: String?
+    public var highlightedMemoryId: String?
     public var memorySearchQuery: String = "" { didSet { refreshFtsMemoryFilter() } }
     public var memoryVaultFilter: MemoryVaultFilter = .active
     public var selectedMemoryCategory: String?
@@ -96,6 +120,8 @@ public final class RemoteSovereignController {
     private var syncInFlight = false
     private var outboxFlushInFlight = false
     private var consecutiveWatchdogMisses = 0
+    private var hasHydratedStatelessSession = false
+    private var hasRequestedNotificationPermission = false
 
     public init(
         credentialsStore: KeychainCredentialsStore,
@@ -107,11 +133,14 @@ public final class RemoteSovereignController {
         self.mirrorStore = mirrorStore
         self.bleManager = bleManager
         self.audioPlayer = audioPlayer
-        self.keyBundle = credentialsStore.getOrCreateIdentity()
-        self.syncStatus.lastSyncedRevision = keyBundle.lastVaultRevision
+        let loadedBundle = credentialsStore.getOrCreateIdentity()
+        self.keyBundle = loadedBundle
+        self.syncStatus.lastSyncedRevision = loadedBundle.lastVaultRevision
+        self.aiBrief = loadedBundle.cachedProductivityBrief
 
         wireBleCallbacks()
         Task {
+            await rehydrateStatelessKeychainOutboxIfNeeded()
             await reloadMirrorSnapshot()
             if keyBundle.isPaired {
                 bleManager.connectToPairedVault()
@@ -154,7 +183,7 @@ public final class RemoteSovereignController {
         case .archived: snapshot.archivedMemories
         }
         let q = memorySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return base.filter { m in
+        let filtered = base.filter { m in
             if let cat = selectedMemoryCategory, m.categoryName != cat { return false }
             if let ent = selectedEntityFilter?.lowercased(), !ent.isEmpty {
                 let entMatch = m.entitiesCsv.lowercased().contains(ent)
@@ -168,6 +197,10 @@ public final class RemoteSovereignController {
                 || m.content.lowercased().contains(q)
                 || m.entitiesCsv.lowercased().contains(q)
         }
+        if let hi = highlightedMemoryId {
+            return filtered.sorted { ($0.memoryId == hi ? 0 : 1) < ($1.memoryId == hi ? 0 : 1) }
+        }
+        return filtered
     }
 
     // MARK: - Lifecycle & Bluetooth Pairing
@@ -237,8 +270,11 @@ public final class RemoteSovereignController {
         liveStatus = nil
         liveCaption = nil
         latestAskAnswer = nil
+        askSessionTurns = []
         aiBrief = nil
+        hasHydratedStatelessSession = false
         syncStatus = RemoteSyncStatus()
+        clearAllLocalTaskReminders()
         Task {
             try? await mirrorStore.wipeAll()
             await reloadMirrorSnapshot()
@@ -314,8 +350,11 @@ public final class RemoteSovereignController {
             self.showNotice("Ask Sunbo timed out — verify UOAI Provider on Sovereign Vault.")
         }
 
+        let priorTurns = askSessionTurns.suffix(3).map {
+            AskPriorTurnDto(question: $0.question, answer: $0.answer)
+        }
         Task {
-            guard let payloadJson = encodeJson(SovereignAskRequestPayload(queryId: qid, question: q)) else { return }
+            guard let payloadJson = encodeJson(SovereignAskRequestPayload(queryId: qid, question: q, priorTurns: priorTurns)) else { return }
             let ack = await bleManager.sendSovereignCommand(type: .svAskQuestion, payloadJson: payloadJson, timeoutSeconds: 12)
             if ack?.success != true {
                 askTimeoutTask?.cancel()
@@ -324,6 +363,12 @@ public final class RemoteSovereignController {
                 showNotice(ack?.message ?? "Unable to send Ask Sunbo to Sovereign Vault.")
             }
         }
+    }
+
+    public func startNewAskSession() {
+        stopAskAi()
+        latestAskAnswer = nil
+        askSessionTurns = []
     }
 
     public func stopAskAi() {
@@ -394,7 +439,32 @@ public final class RemoteSovereignController {
     }
 
     public func promoteMemoryToTask(_ memory: RemoteMemoryDto) {
-        submitMutation(SovereignVaultMutationPayload(type: .promoteMemoryToTask, memoryId: memory.memoryId, priority: 2))
+        submitMutation(
+            SovereignVaultMutationPayload(
+                type: .promoteMemoryToTask,
+                memoryId: memory.memoryId,
+                priority: memory.isPinned ? 2 : 1
+            )
+        )
+    }
+
+    public func deleteSummary(_ summaryId: String) {
+        submitMutation(SovereignVaultMutationPayload(type: .deleteSummary, summaryId: summaryId))
+        showNotice("Digest deleted.")
+    }
+
+    public func deleteAskHistoryItem(_ queryId: String) {
+        if latestAskAnswer?.queryId == queryId {
+            latestAskAnswer = nil
+        }
+        askSessionTurns.removeAll { $0.queryId == queryId }
+        submitMutation(SovereignVaultMutationPayload(type: .deleteAskHistoryItem, queryId: queryId))
+    }
+
+    public func clearAskHistory() {
+        startNewAskSession()
+        submitMutation(SovereignVaultMutationPayload(type: .clearAskHistory))
+        showNotice("Cleared Ask history.")
     }
 
     public func createManualTask(title: String, notes: String, dueLabel: String?, priority: Int) {
@@ -457,6 +527,7 @@ public final class RemoteSovereignController {
                    let resp = try? JSONDecoder().decode(SovereignReportResponsePayload.self, from: Data(dj.utf8)),
                    let brief = resp.briefText, !brief.isEmpty {
                     aiBrief = brief
+                    credentialsStore.setCachedProductivityBrief(brief)
                 } else {
                     showNotice("Generated report on Sovereign Vault.")
                     await syncDeltaNow(forceFull: false)
@@ -520,6 +591,17 @@ public final class RemoteSovereignController {
             let rawJson = try SovereignL2capFraming.gzipDecompress(gzipData)
             let bundle = try JSONDecoder().decode(SovereignSyncDeltaBundle.self, from: rawJson)
             try await mirrorStore.applyDeltaBundle(bundle)
+            if bundle.fullSnapshot {
+                hasHydratedStatelessSession = true
+                // Re-apply any still-pending offline mutations optimistically on top of fresh snapshot
+                if let pending = try? await mirrorStore.pendingOutbox() {
+                    for item in pending {
+                        if let mut = try? JSONDecoder().decode(SovereignVaultMutationPayload.self, from: Data(item.payloadJson.utf8)) {
+                            try? await mirrorStore.applyOptimisticMutation(mut)
+                        }
+                    }
+                }
+            }
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             credentialsStore.updateVaultRevision(bundle.latestRevision, syncedAtMs: nowMs)
             keyBundle = credentialsStore.getOrCreateIdentity()
@@ -624,9 +706,12 @@ public final class RemoteSovereignController {
             await reloadMirrorSnapshot()
 
             guard let jsonStr = encodeJson(payload) else { return }
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             if isReady {
                 let ack = await bleManager.sendSovereignCommand(type: .svMutateVault, payloadJson: jsonStr, timeoutSeconds: 12)
                 if ack?.success == true {
+                    credentialsStore.removeStatelessOutbox(mutationId: payload.mutationId)
+                    keyBundle = credentialsStore.getOrCreateIdentity()
                     if payload.type == .captureManualMemory || payload.type == .promoteMemoryToTask {
                         showNotice(ack?.message.nilIfEmpty ?? "Saved on Sovereign Vault")
                     }
@@ -634,15 +719,24 @@ public final class RemoteSovereignController {
                     return
                 }
             }
+            // Persist pending mutation in hardware Keychain so Stateless RAM-only mode never loses offline thoughts on app close!
+            credentialsStore.enqueueStatelessOutbox(
+                KeychainOutboxRecord(
+                    mutationId: payload.mutationId,
+                    payloadJson: jsonStr,
+                    createdAtMs: nowMs
+                )
+            )
+            keyBundle = credentialsStore.getOrCreateIdentity()
             try? await mirrorStore.enqueueOutbox(
                 PendingRemoteMutation(
                     mutationId: payload.mutationId,
                     payloadJson: jsonStr,
-                    createdAtMs: Int64(Date().timeIntervalSince1970 * 1000)
+                    createdAtMs: nowMs
                 )
             )
             await reloadMirrorSnapshot()
-            showNotice("Saved offline — queued for Sovereign Vault sync.")
+            showNotice("Saved offline — securely queued for Sovereign Vault sync.")
         }
     }
 
@@ -657,6 +751,7 @@ public final class RemoteSovereignController {
             let ack = await bleManager.sendSovereignCommand(type: .svMutateVault, payloadJson: item.payloadJson, timeoutSeconds: 12)
             if ack?.success == true {
                 try? await mirrorStore.deleteOutbox(mutationId: item.mutationId)
+                credentialsStore.removeStatelessOutbox(mutationId: item.mutationId)
                 flushed += 1
             } else {
                 try? await mirrorStore.recordOutboxError(mutationId: item.mutationId, error: ack?.message ?? "Deferred")
@@ -664,8 +759,26 @@ public final class RemoteSovereignController {
             }
         }
         if flushed > 0 {
+            keyBundle = credentialsStore.getOrCreateIdentity()
             showNotice("Synced \(flushed) offline edit(s) to Sovereign Vault.")
             await reloadMirrorSnapshot()
+        }
+    }
+
+    private func rehydrateStatelessKeychainOutboxIfNeeded() async {
+        let records = credentialsStore.getStatelessOutbox()
+        guard !records.isEmpty else { return }
+        for rec in records {
+            try? await mirrorStore.enqueueOutbox(
+                PendingRemoteMutation(
+                    mutationId: rec.mutationId,
+                    payloadJson: rec.payloadJson,
+                    createdAtMs: rec.createdAtMs
+                )
+            )
+            if let decoded = try? JSONDecoder().decode(SovereignVaultMutationPayload.self, from: Data(rec.payloadJson.utf8)) {
+                try? await mirrorStore.applyOptimisticMutation(decoded)
+            }
         }
     }
 
@@ -703,6 +816,56 @@ public final class RemoteSovereignController {
                 tasks: snap.tasks,
                 entities: snap.topEntities
             )
+            syncLocalTaskReminders(tasks: snap.tasks)
+        }
+    }
+
+    private func syncLocalTaskReminders(tasks: [RemoteTaskDto]) {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let scheduledOpen = tasks.filter { task in
+            task.statusName == "OPEN" && (task.dueAtMs ?? 0) > nowMs + 5_000
+        }
+        let center = UNUserNotificationCenter.current()
+        if !scheduledOpen.isEmpty && !hasRequestedNotificationPermission {
+            hasRequestedNotificationPermission = true
+            Task {
+                _ = try? await center.requestAuthorization(options: [.alert, .sound])
+            }
+        }
+        Task {
+            let pending = await center.pendingNotificationRequests()
+            let existingTaskNotifIds = pending
+                .map(\.identifier)
+                .filter { $0.hasPrefix("sunbo-task-") }
+            let desiredIds = Set(scheduledOpen.prefix(32).map { "sunbo-task-\($0.taskId)" })
+            let staleIds = existingTaskNotifIds.filter { !desiredIds.contains($0) }
+            if !staleIds.isEmpty {
+                center.removePendingNotificationRequests(withIdentifiers: staleIds)
+            }
+            for task in scheduledOpen.prefix(32) {
+                guard let dueMs = task.dueAtMs else { continue }
+                let identifier = "sunbo-task-\(task.taskId)"
+                let dueDate = Date(timeIntervalSince1970: Double(dueMs) / 1000.0)
+                let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: dueDate)
+                let content = UNMutableNotificationContent()
+                content.title = task.priority >= 2 ? "High Priority Commitment" : "Sunbo Commitment Reminder"
+                content.body = task.title
+                content.sound = .default
+                let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
+                let req = UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
+                try? await center.add(req)
+            }
+        }
+    }
+
+    private func clearAllLocalTaskReminders() {
+        let center = UNUserNotificationCenter.current()
+        Task {
+            let pending = await center.pendingNotificationRequests()
+            let ids = pending.map(\.identifier).filter { $0.hasPrefix("sunbo-task-") }
+            if !ids.isEmpty {
+                center.removePendingNotificationRequests(withIdentifiers: ids)
+            }
         }
     }
 
@@ -777,7 +940,7 @@ public final class RemoteSovereignController {
                 self.keyBundle = self.credentialsStore.getOrCreateIdentity()
                 await self.flushOutboxQueue()
                 let needsFull = self.keyBundle.lastVaultRevision <= 0
-                    || (self.keyBundle.isStatelessMode && self.snapshot.segmentsWithTranscripts.isEmpty && self.snapshot.activeMemories.isEmpty)
+                    || (self.keyBundle.isStatelessMode && !self.hasHydratedStatelessSession)
                 await self.syncDeltaNow(forceFull: needsFull)
                 await self.refreshLiveStatus()
             }
@@ -804,14 +967,17 @@ public final class RemoteSovereignController {
         }
 
         let finalAns = (ev.fullAnswer?.isEmpty == false ? ev.fullAnswer! : streamingAskText).trimmingCharacters(in: .whitespacesAndNewlines)
-        latestAskAnswer = AskAnswerState(
+        let completed = AskAnswerState(
             queryId: ev.queryId,
             question: activeAskQuestion,
             answer: finalAns,
             citedSources: ev.citedSources,
             providerUsed: ev.providerUsed ?? "Sovereign Vault • Gemma 4",
-            grounded: ev.grounded
+            grounded: ev.grounded,
+            followUpSuggestions: ev.followUpSuggestions
         )
+        latestAskAnswer = completed
+        askSessionTurns = Array((askSessionTurns + [completed]).suffix(6))
         streamingAskText = ""
         activeAskQueryId = nil
         if ev.vaultRevision > 0 {

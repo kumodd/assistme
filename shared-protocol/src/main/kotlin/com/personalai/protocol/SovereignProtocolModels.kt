@@ -106,9 +106,16 @@ data class SovereignConfigUpdatePayload(
 )
 
 @Serializable
+data class AskPriorTurnDto(
+    val question: String,
+    val answer: String
+)
+
+@Serializable
 data class SovereignAskRequestPayload(
     val queryId: String,
-    val question: String
+    val question: String,
+    val priorTurns: List<AskPriorTurnDto> = emptyList()
 )
 
 @Serializable
@@ -136,6 +143,7 @@ data class SovereignAskStreamEventPayload(
     val isFinal: Boolean = false,
     val fullAnswer: String? = null,
     val citedSources: List<SovereignCitedSourceDto> = emptyList(),
+    val followUpSuggestions: List<String> = emptyList(),
     val providerUsed: String? = null,
     val grounded: Boolean = true,
     val errorMessage: String? = null,
@@ -161,7 +169,10 @@ enum class SovereignMutationType {
     CREATE_MANUAL_TASK,
     EDIT_TASK,
     UPDATE_TASK_STATUS,
-    UPDATE_TASK_PRIORITY
+    UPDATE_TASK_PRIORITY,
+    DELETE_SUMMARY,
+    DELETE_ASK_HISTORY_ITEM,
+    CLEAR_ASK_HISTORY
 }
 
 @Serializable
@@ -170,6 +181,8 @@ data class SovereignVaultMutationPayload(
     val type: SovereignMutationType,
     val memoryId: String? = null,
     val taskId: String? = null,
+    val summaryId: String? = null,
+    val queryId: String? = null,
     val title: String? = null,
     val content: String? = null,
     val categoryName: String? = null,
@@ -193,6 +206,8 @@ data class SovereignMutationAckData(
 enum class SovereignReportType {
     DAILY_DIGEST,
     WEEKLY_DIGEST,
+    CONVERSATION_DIGEST,
+    MEETING_DIGEST,
     PRODUCTIVITY_BRIEF
 }
 

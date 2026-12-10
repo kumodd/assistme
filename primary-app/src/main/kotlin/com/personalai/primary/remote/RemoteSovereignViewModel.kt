@@ -276,6 +276,7 @@ class RemoteSovereignViewModel @Inject constructor(
         remoteController.aiBrief,
         remoteController.isGeneratingReport,
         remoteController.latestAskAnswer,
+        remoteController.askSessionTurns,
         mirrorDao.observeAskHistory(40),
         remoteController.streamingAskText,
         remoteController.isAskingRemote
@@ -296,9 +297,10 @@ class RemoteSovereignViewModel @Inject constructor(
             aiBrief = v[11] as String?,
             isGeneratingReport = v[12] as Boolean,
             latestAsk = v[13] as AskAiAnswer?,
-            askHistory = v[14] as List<AskAiAuditEntity>,
-            streamingAsk = v[15] as String,
-            isAskingRemote = v[16] as Boolean
+            sessionTurns = v[14] as List<AskAiAnswer>,
+            askHistory = v[15] as List<AskAiAuditEntity>,
+            streamingAsk = v[16] as String,
+            isAskingRemote = v[17] as Boolean
         )
     }
 
@@ -356,9 +358,10 @@ class RemoteSovereignViewModel @Inject constructor(
             tasks = mem.tasks,
             summaries = mem.summaries,
             insights = mem.insights,
-            aiProductivityBrief = mem.aiBrief,
+            aiProductivityBrief = mem.aiBrief ?: link.primarySettings.cachedProductivityBrief,
             isGeneratingBrief = mem.isGeneratingReport,
             latestAskAiAnswer = mem.latestAsk,
+            askSessionTurns = mem.sessionTurns,
             askAiHistory = mem.askHistory,
             highlightedTranscriptId = aud.highlightedTrId,
             uoaiConnection = remoteUoaiProxy,
@@ -490,6 +493,36 @@ class RemoteSovereignViewModel @Inject constructor(
     // --- Remote Ask Sunbo ---
     fun askQuestion(question: String) = remoteController.askRemote(question)
     fun stopAskAi() = remoteController.stopRemoteAsk()
+    fun startNewAskSession() = remoteController.startNewAskSession()
+
+    fun deleteSummary(summaryId: String) = submitMutation(
+        SovereignVaultMutationPayload(
+            mutationId = UUID.randomUUID().toString(),
+            type = SovereignMutationType.DELETE_SUMMARY,
+            summaryId = summaryId,
+            clientTimestampMs = System.currentTimeMillis()
+        )
+    )
+
+    fun deleteAskHistoryItem(queryId: String) = submitMutation(
+        SovereignVaultMutationPayload(
+            mutationId = UUID.randomUUID().toString(),
+            type = SovereignMutationType.DELETE_ASK_HISTORY_ITEM,
+            queryId = queryId,
+            clientTimestampMs = System.currentTimeMillis()
+        )
+    )
+
+    fun clearAskHistory() {
+        remoteController.startNewAskSession()
+        submitMutation(
+            SovereignVaultMutationPayload(
+                mutationId = UUID.randomUUID().toString(),
+                type = SovereignMutationType.CLEAR_ASK_HISTORY,
+                clientTimestampMs = System.currentTimeMillis()
+            )
+        )
+    }
 
     // --- Mirrored Filters ---
     fun setSearchQuery(q: String) { _searchQuery.value = q }
@@ -681,6 +714,7 @@ class RemoteSovereignViewModel @Inject constructor(
         val aiBrief: String?,
         val isGeneratingReport: Boolean,
         val latestAsk: AskAiAnswer?,
+        val sessionTurns: List<AskAiAnswer>,
         val askHistory: List<AskAiAuditEntity>,
         val streamingAsk: String,
         val isAskingRemote: Boolean

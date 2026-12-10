@@ -281,6 +281,17 @@ class SovereignVaultSyncExporter @Inject constructor(
         )
     }
 
+    private fun parseRemoteCategory(raw: String?, fallback: MemoryCategory): MemoryCategory {
+        val clean = raw?.trim()?.uppercase() ?: return fallback
+        return when (clean) {
+            "ACTION_ITEM" -> MemoryCategory.TASK
+            "MEETING" -> MemoryCategory.MEETING_NOTE
+            "PERSON" -> MemoryCategory.ENTITY
+            "NOTE" -> MemoryCategory.FACT
+            else -> runCatching { MemoryCategory.valueOf(clean) }.getOrDefault(fallback)
+        }
+    }
+
     /**
      * Executes an authoritative 2nd Mind mutation requested remotely by the paired Primary phone.
      * Returns the new Vault revision and a concise human-readable status message.
@@ -288,8 +299,7 @@ class SovereignVaultSyncExporter @Inject constructor(
     suspend fun applyRemoteMutation(req: SovereignVaultMutationPayload): Result<Pair<Long, String>> = runCatching {
         when (req.type) {
             SovereignMutationType.CAPTURE_MANUAL_MEMORY -> {
-                val cat = req.categoryName?.let { runCatching { MemoryCategory.valueOf(it) }.getOrNull() }
-                    ?: MemoryCategory.IDEA
+                val cat = parseRemoteCategory(req.categoryName, MemoryCategory.IDEA)
                 memoryCoordinator.captureManualMemory(
                     title = req.title.orEmpty(),
                     content = req.content.orEmpty(),
@@ -309,8 +319,7 @@ class SovereignVaultSyncExporter @Inject constructor(
             }
             SovereignMutationType.EDIT_MEMORY -> {
                 val id = requireNotNull(req.memoryId) { "memoryId required" }
-                val cat = req.categoryName?.let { runCatching { MemoryCategory.valueOf(it) }.getOrNull() }
-                    ?: MemoryCategory.FACT
+                val cat = parseRemoteCategory(req.categoryName, MemoryCategory.FACT)
                 memoryCoordinator.editMemory(id, req.title.orEmpty(), req.content.orEmpty(), cat)
                 val rev = notifyVaultMutated("edit_memory")
                 rev to "Updated memory"
@@ -376,6 +385,23 @@ class SovereignVaultSyncExporter @Inject constructor(
                 memoryCoordinator.updateTaskPriority(id, (req.priority ?: 1).coerceIn(0, 2))
                 val rev = notifyVaultMutated("task_priority")
                 rev to "Updated task priority"
+            }
+            SovereignMutationType.DELETE_SUMMARY -> {
+                val id = requireNotNull(req.summaryId) { "summaryId required" }
+                memoryCoordinator.deleteSummary(id)
+                val rev = recordDeletionTombstone("SUMMARY", id)
+                rev to "Deleted digest"
+            }
+            SovereignMutationType.DELETE_ASK_HISTORY_ITEM -> {
+                val id = requireNotNull(req.queryId) { "queryId required" }
+                memoryCoordinator.deleteAskHistoryItem(id)
+                val rev = recordDeletionTombstone("ASK_AUDIT", id)
+                rev to "Deleted Q&A entry"
+            }
+            SovereignMutationType.CLEAR_ASK_HISTORY -> {
+                memoryCoordinator.clearAskHistory()
+                val rev = recordDeletionTombstone("ASK_AUDIT_ALL", "*")
+                rev to "Cleared Ask history"
             }
         }
     }

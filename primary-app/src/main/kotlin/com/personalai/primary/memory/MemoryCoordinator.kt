@@ -316,8 +316,12 @@ class MemoryCoordinator @Inject constructor(
                 }
 
             val draft = draftRes.getOrThrow()
+            // Upsert today's Daily Digest cleanly instead of stacking duplicate same-day digest cards
+            val existingSamePeriod = if (summaryType == SummaryType.DAILY) {
+                memoryDao.findRecentSummaryByType(SummaryType.DAILY, startMs)
+            } else null
             val entity = SummaryEntity(
-                summaryId = UUID.randomUUID().toString(),
+                summaryId = existingSamePeriod?.summaryId ?: UUID.randomUUID().toString(),
                 summaryType = summaryType,
                 title = draft.title,
                 periodStartMs = startMs,
@@ -342,16 +346,22 @@ class MemoryCoordinator @Inject constructor(
     suspend fun askQuestion(
         question: String,
         nowMs: Long = System.currentTimeMillis(),
+        priorTurns: List<AskConversationTurn> = emptyList(),
         onStreamToken: (String) -> Unit = {}
     ): AskAiAnswer {
         val cleaned = question.trim()
         _status.value = _status.value.copy(isAnswering = true, lastError = null)
         return try {
-            val sources = searchEngine.retrieveGroundedContextForQuestion(cleaned, nowMs = nowMs, maxSources = 8)
+            val sources = searchEngine.retrieveGroundedContextForQuestion(
+                question = cleaned,
+                nowMs = nowMs,
+                maxSources = 8,
+                priorTurns = priorTurns
+            )
             val queryId = UUID.randomUUID().toString()
 
             if (sources.isEmpty()) {
-                val refusal = "I couldn't find any recorded conversations or memories matching \"$cleaned\". I will not invent memories."
+                val refusal = "I couldn't find any recorded conversations, memories, or open tasks matching \"$cleaned\". No facts were invented."
                 memoryDao.insertAskAiAudit(
                     AskAiAuditEntity(
                         queryId = queryId,
@@ -370,7 +380,12 @@ class MemoryCoordinator @Inject constructor(
                     answer = refusal,
                     citedSources = emptyList(),
                     providerUsed = "Grounding Guard",
-                    grounded = true
+                    grounded = true,
+                    followUpSuggestions = listOf(
+                        "Summarize my open action items",
+                        "What decisions did I make this week?",
+                        "Who did I talk to recently?"
+                    )
                 )
             }
 
@@ -379,12 +394,12 @@ class MemoryCoordinator @Inject constructor(
             val answerText = if (provider === uoaiLlm && uoaiLlm.supportsStreaming()) {
                 val streamed = StringBuilder()
                 try {
-                    uoaiLlm.streamGroundedQuestion(cleaned, sources).collect { token ->
+                    uoaiLlm.streamGroundedQuestion(cleaned, sources, priorTurns).collect { token ->
                         streamed.append(token)
                         onStreamToken(streamed.toString())
                     }
                     streamed.toString().trim().ifBlank {
-                        offlineLlm.answerGroundedQuestion(cleaned, sources).getOrThrow()
+                        offlineLlm.answerGroundedQuestion(cleaned, sources, priorTurns).getOrThrow()
                     }
                 } catch (ce: CancellationException) {
                     throw ce
@@ -397,12 +412,12 @@ class MemoryCoordinator @Inject constructor(
                     }
                     usedProviderName = "${offlineLlm.providerName} (fallback)"
                     _status.value = _status.value.copy(lastError = "UOAI fallback: ${err.message}")
-                    offlineLlm.answerGroundedQuestion(cleaned, sources).getOrElse {
+                    offlineLlm.answerGroundedQuestion(cleaned, sources, priorTurns).getOrElse {
                         "Unable to generate answer right now: ${it.message}"
                     }
                 }
             } else {
-                provider.answerGroundedQuestion(cleaned, sources)
+                provider.answerGroundedQuestion(cleaned, sources, priorTurns)
                     .recoverCatching { err ->
                         if (provider === uoaiLlm) {
                             uoaiClient.checkConnection()
@@ -410,7 +425,7 @@ class MemoryCoordinator @Inject constructor(
                         if (provider !== offlineLlm) {
                             usedProviderName = "${offlineLlm.providerName} (fallback)"
                             _status.value = _status.value.copy(lastError = "LLM fallback: ${err.message}")
-                            offlineLlm.answerGroundedQuestion(cleaned, sources).getOrThrow()
+                            offlineLlm.answerGroundedQuestion(cleaned, sources, priorTurns).getOrThrow()
                         } else {
                             throw err
                         }
@@ -418,8 +433,10 @@ class MemoryCoordinator @Inject constructor(
                     .getOrElse { "Unable to generate answer right now: ${it.message}" }
             }
 
-            val citedTranscriptIds = sources.map { it.transcriptId }.distinct()
-            val citedMemoryIds = sources.mapNotNull { it.memoryId }.distinct()
+            val precisionSources = filterPrecisionCitedSources(answerText, sources)
+            val followUps = buildContextualFollowUps(cleaned, answerText, precisionSources)
+            val citedTranscriptIds = precisionSources.map { it.transcriptId }.distinct()
+            val citedMemoryIds = precisionSources.mapNotNull { it.memoryId }.distinct()
             memoryDao.insertAskAiAudit(
                 AskAiAuditEntity(
                     queryId = queryId,
@@ -436,19 +453,87 @@ class MemoryCoordinator @Inject constructor(
                 queryId = queryId,
                 question = cleaned,
                 answer = answerText,
-                citedSources = sources,
+                citedSources = precisionSources,
                 providerUsed = usedProviderName,
-                grounded = true
+                grounded = true,
+                followUpSuggestions = followUps
             )
         } finally {
             _status.value = _status.value.copy(isAnswering = false)
         }
     }
 
+    private fun filterPrecisionCitedSources(
+        answerText: String,
+        candidates: List<GroundedSourceSnippet>
+    ): List<GroundedSourceSnippet> {
+        val lower = answerText.lowercase()
+        val isNoMatch = listOf(
+            "no matching memory",
+            "couldn't find any recorded",
+            "could not find any recorded",
+            "do not answer the question",
+            "does not contain information",
+            "no relevant memories"
+        ).any { lower.contains(it) } && !Regex("""\[S\d+]""").containsMatchIn(answerText)
+        if (isNoMatch) return emptyList()
+
+        val citedTags = Regex("""\[?(S\d+)]?""")
+            .findAll(answerText)
+            .map { it.groupValues[1].uppercase() }
+            .toSet()
+        if (citedTags.isNotEmpty()) {
+            val matched = candidates.filter { it.citationTag.uppercase() in citedTags }
+            if (matched.isNotEmpty()) return matched
+        }
+        return candidates.take(3)
+    }
+
+    private fun buildContextualFollowUps(
+        question: String,
+        answerText: String,
+        cited: List<GroundedSourceSnippet>
+    ): List<String> {
+        val suggestions = mutableListOf<String>()
+        val qLower = question.lowercase()
+
+        // Extract capitalized person/project mention from cited sources or answer
+        val entityRegex = Regex("""\(Entities:\s*([^)]+)\)""")
+        val firstEntity = cited.firstNotNullOfOrNull { src ->
+            entityRegex.find(src.text)?.groupValues?.getOrNull(1)
+                ?.split(",")
+                ?.map { it.trim() }
+                ?.firstOrNull { it.isNotEmpty() }
+        }
+
+        if (firstEntity != null && !qLower.contains("open task") && !qLower.contains("action item")) {
+            suggestions.add("What open commitments involve $firstEntity?")
+        }
+        if (!qLower.contains("action item") && !qLower.contains("next step")) {
+            suggestions.add("Extract concrete next steps from this")
+        }
+        if (!qLower.contains("decision") && cited.any { it.category == MemoryCategory.DECISION || it.category == MemoryCategory.MEETING_NOTE }) {
+            suggestions.add("What key decisions or risks were mentioned?")
+        }
+        if (suggestions.size < 3 && !qLower.contains("draft")) {
+            suggestions.add("Draft a concise follow-up message based on this")
+        }
+        if (suggestions.size < 3) {
+            suggestions.add("Summarize my highest-priority open tasks")
+        }
+        return suggestions.distinct().take(3)
+    }
+
     suspend fun updateTaskStatus(taskId: String, status: TaskReminderStatus) {
         memoryDao.updateTaskStatus(taskId, status)
         if (status != TaskReminderStatus.OPEN) {
             reminderScheduler.cancelTaskReminder(taskId)
+        } else {
+            memoryDao.getTaskById(taskId)?.let { task ->
+                if (reminderScheduler.scheduleTaskReminder(task)) {
+                    memoryDao.markTaskNotificationScheduled(task.taskId)
+                }
+            }
         }
     }
 
@@ -464,20 +549,28 @@ class MemoryCoordinator @Inject constructor(
     ): Result<TaskReminderEntity> = runCatching {
         val cleanTitle = title.trim()
         require(cleanTitle.isNotEmpty()) { "Task title cannot be empty." }
+        val cleanNotes = notes.trim()
         val now = System.currentTimeMillis()
-        val task = TaskReminderEntity(
+        val parsedDue = DueTimeParser.parseDueTime(
+            dueLabel = dueLabel,
+            fallbackText = "$cleanTitle $cleanNotes",
+            referenceMs = now
+        )
+        val rawTask = TaskReminderEntity(
             taskId = UUID.randomUUID().toString(),
             memoryId = null,
             sourceTranscriptId = "manual_task_$now",
             title = cleanTitle,
-            notes = notes.trim(),
-            dueAtMs = null,
-            dueLabel = dueLabel?.trim()?.takeIf { it.isNotEmpty() },
+            notes = cleanNotes,
+            dueAtMs = parsedDue?.dueAtMs,
+            dueLabel = dueLabel?.trim()?.takeIf { it.isNotEmpty() } ?: parsedDue?.formattedLabel,
             status = TaskReminderStatus.OPEN,
             notificationScheduled = false,
             createdAtMs = now,
             priority = priority.coerceIn(0, 2)
         )
+        val scheduled = reminderScheduler.scheduleTaskReminder(rawTask)
+        val task = if (scheduled) rawTask.copy(notificationScheduled = true) else rawTask
         memoryDao.insertTasks(listOf(task))
         task
     }
@@ -491,13 +584,25 @@ class MemoryCoordinator @Inject constructor(
     ) {
         val cleanTitle = title.trim()
         if (cleanTitle.isEmpty()) return
-        val updated = existing.copy(
+        val cleanNotes = notes.trim()
+        val cleanDueLabel = dueLabel?.trim()?.takeIf { it.isNotEmpty() }
+        val now = System.currentTimeMillis()
+        val parsedDue = if (cleanDueLabel != null) {
+            DueTimeParser.parseDueTime(cleanDueLabel, fallbackText = "$cleanTitle $cleanNotes", referenceMs = now)
+        } else {
+            null
+        }
+        reminderScheduler.cancelTaskReminder(existing.taskId)
+        val draft = existing.copy(
             title = cleanTitle,
-            notes = notes.trim(),
-            dueLabel = dueLabel?.trim()?.takeIf { it.isNotEmpty() },
+            notes = cleanNotes,
+            dueAtMs = parsedDue?.dueAtMs,
+            dueLabel = cleanDueLabel ?: parsedDue?.formattedLabel,
+            notificationScheduled = false,
             priority = priority.coerceIn(0, 2)
         )
-        memoryDao.insertTasks(listOf(updated))
+        val scheduled = draft.status == TaskReminderStatus.OPEN && reminderScheduler.scheduleTaskReminder(draft)
+        memoryDao.insertTasks(listOf(if (scheduled) draft.copy(notificationScheduled = true) else draft))
     }
 
     suspend fun archiveMemory(memoryId: String) {
@@ -535,20 +640,26 @@ class MemoryCoordinator @Inject constructor(
 
     suspend fun promoteMemoryToTask(memory: MemoryItemEntity, priority: Int = 2) {
         val now = System.currentTimeMillis()
-        val task = TaskReminderEntity(
+        val parsedDue = DueTimeParser.parseDueTime(
+            dueLabel = null,
+            fallbackText = "${memory.title} ${memory.content}",
+            referenceMs = now
+        )
+        val rawTask = TaskReminderEntity(
             taskId = UUID.randomUUID().toString(),
             memoryId = memory.memoryId,
             sourceTranscriptId = memory.sourceTranscriptId,
             title = memory.title.ifBlank { memory.content.take(64) },
             notes = memory.content,
-            dueAtMs = null,
-            dueLabel = null,
+            dueAtMs = parsedDue?.dueAtMs,
+            dueLabel = parsedDue?.formattedLabel,
             status = TaskReminderStatus.OPEN,
             notificationScheduled = false,
             createdAtMs = now,
             priority = priority.coerceIn(0, 2)
         )
-        memoryDao.insertTasks(listOf(task))
+        val scheduled = reminderScheduler.scheduleTaskReminder(rawTask)
+        memoryDao.insertTasks(listOf(if (scheduled) rawTask.copy(notificationScheduled = true) else rawTask))
     }
 
     suspend fun captureManualMemory(
@@ -558,15 +669,30 @@ class MemoryCoordinator @Inject constructor(
         pin: Boolean,
         createTask: Boolean
     ): Result<MemoryItemEntity> = runCatching {
-        val cleanContent = content.trim()
+        val cleanContent = content.trim().ifBlank { title.trim() }
         require(cleanContent.isNotEmpty()) { "Note content cannot be empty." }
-        val cleanTitle = title.trim().ifBlank { cleanContent.take(64) }
+        val cleanTitle = title.trim().ifBlank { buildExecutiveHeadline(cleanContent) }
         val now = System.currentTimeMillis()
         val segId = "note-${UUID.randomUUID()}"
         val trId = "tr-${UUID.randomUUID()}"
         val memId = UUID.randomUUID().toString()
         val minSeq = syncedContentDao.getMinSequenceNumber()
         val syntheticSeq = minOf(0L, minSeq) - 1L
+
+        // Smart offline enrichment on manual notes: auto-detect entities & refine category if left default
+        val heuristicDrafts = offlineLlm.extractMemories("$cleanTitle. $cleanContent", "en", now).getOrDefault(emptyList())
+        val resolvedCategory = if (category == MemoryCategory.FACT || category == MemoryCategory.IDEA) {
+            val inferred = heuristicDrafts.firstOrNull()?.category
+            if (inferred != null && inferred != MemoryCategory.FACT) inferred else category
+        } else {
+            category
+        }
+        val detectedEntities = heuristicDrafts
+            .flatMap { it.entities }
+            .map { ExtractedEntityDraft(it.name, UoaiLlmProvider.inferEntityType(it.name, "$cleanTitle $cleanContent")) }
+            .filter { EntityHygiene.isValidEntityName(it.name) }
+            .distinctBy { it.name.lowercase() }
+            .take(6)
 
         syncedContentDao.insertSegment(
             SyncedSegmentEntity(
@@ -590,7 +716,7 @@ class MemoryCoordinator @Inject constructor(
             transcriptId = trId,
             segmentId = segId,
             sessionId = "manual_notes",
-            text = "$cleanTitle — $cleanContent",
+            text = if (cleanTitle.equals(cleanContent, ignoreCase = true)) cleanContent else "$cleanTitle — $cleanContent",
             language = "en",
             startTimeMs = now,
             endTimeMs = now,
@@ -604,7 +730,7 @@ class MemoryCoordinator @Inject constructor(
 
         val memory = MemoryItemEntity(
             memoryId = memId,
-            category = category,
+            category = resolvedCategory,
             title = cleanTitle,
             content = cleanContent,
             sourceTranscriptId = trId,
@@ -613,7 +739,7 @@ class MemoryCoordinator @Inject constructor(
             sourceTimestampMs = now,
             confidence = 1.0f,
             certaintyLevel = CertaintyLevel.EXPLICIT,
-            entitiesCsv = "",
+            entitiesCsv = detectedEntities.joinToString(", ") { it.name },
             extractedAtMs = now,
             isArchived = false,
             isPinned = pin,
@@ -622,10 +748,54 @@ class MemoryCoordinator @Inject constructor(
         memoryDao.insertMemories(listOf(memory))
         runCatching { searchEngine.indexMemory(memory) }
 
-        if (createTask || category == MemoryCategory.TASK || category == MemoryCategory.COMMITMENT || category == MemoryCategory.DEADLINE) {
-            promoteMemoryToTask(memory, priority = if (pin) 2 else 1)
+        if (detectedEntities.isNotEmpty()) {
+            val crossRefs = mutableListOf<MemoryEntityCrossRef>()
+            for (ent in detectedEntities) {
+                val normalized = ent.name.trim().lowercase()
+                val existing = memoryDao.findEntityByNormalizedName(normalized)
+                val nodeId = existing?.entityId ?: UUID.randomUUID().toString()
+                memoryDao.upsertEntityNode(
+                    EntityNodeEntity(
+                        entityId = nodeId,
+                        name = existing?.name ?: ent.name.trim(),
+                        normalizedName = normalized,
+                        entityType = existing?.entityType ?: ent.type,
+                        mentionCount = (existing?.mentionCount ?: 0) + 1,
+                        lastMentionedMs = maxOf(existing?.lastMentionedMs ?: 0L, now)
+                    )
+                )
+                crossRefs.add(MemoryEntityCrossRef(memoryId = memId, entityId = nodeId))
+            }
+            memoryDao.insertMemoryEntityRefs(crossRefs)
+        }
+
+        if (createTask ||
+            resolvedCategory == MemoryCategory.TASK ||
+            resolvedCategory == MemoryCategory.COMMITMENT ||
+            resolvedCategory == MemoryCategory.DEADLINE ||
+            resolvedCategory == MemoryCategory.FOLLOW_UP
+        ) {
+            promoteMemoryToTask(memory, priority = if (pin || resolvedCategory == MemoryCategory.DEADLINE) 2 else 1)
         }
         memory
+    }
+
+    suspend fun deleteSummary(summaryId: String) {
+        memoryDao.deleteSummaryById(summaryId)
+    }
+
+    suspend fun deleteAskHistoryItem(queryId: String) {
+        memoryDao.deleteAskAiAuditById(queryId)
+    }
+
+    suspend fun clearAskHistory() {
+        memoryDao.deleteAllAskAiHistory()
+    }
+
+    private fun buildExecutiveHeadline(content: String): String {
+        val firstSentence = content.split(Regex("(?<=[.!?।\\n])\\s+")).firstOrNull()?.trim().orEmpty()
+        val candidate = firstSentence.ifBlank { content.trim() }.replace(Regex("\\s+"), " ")
+        return if (candidate.length <= 58) candidate else candidate.take(55).trimEnd() + "…"
     }
 
     suspend fun generateProductivityBrief(insights: SecondMindInsightsSnapshot): Result<String> {
@@ -677,7 +847,10 @@ class MemoryCoordinator @Inject constructor(
         val provider = resolveActiveLlmProvider()
         if (provider === uoaiLlm) {
             val aiRes = uoaiLlm.generateProductivityBrief(statsContext, sources)
-            if (aiRes.isSuccess) return aiRes
+            if (aiRes.isSuccess) {
+                aiRes.getOrNull()?.let { settingsRepo.setCachedProductivityBrief(it) }
+                return aiRes
+            }
         }
 
         // Deterministic offline fallback brief
@@ -695,8 +868,9 @@ class MemoryCoordinator @Inject constructor(
             appendLine()
             appendLine("**Quick 2nd-Mind Nudge**")
             appendLine("- Pin your highest-leverage decisions in the Vault and review open commitments before ending your day.")
-        }
-        return Result.success(fallback.trim())
+        }.trim()
+        settingsRepo.setCachedProductivityBrief(fallback)
+        return Result.success(fallback)
     }
 
     fun clearSearchCache() {

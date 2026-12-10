@@ -694,6 +694,17 @@ interface MemoryDao {
     @Query("UPDATE memory_items SET isPinned = :pinned, updatedAtMs = :updatedAtMs WHERE memoryId = :memoryId")
     suspend fun setMemoryPinned(memoryId: String, pinned: Boolean, updatedAtMs: Long = System.currentTimeMillis())
 
+    @Query(
+        """
+        SELECT * FROM memory_items
+        WHERE isArchived = 0
+          AND (title LIKE '%' || :query || '%' OR content LIKE '%' || :query || '%' OR entitiesCsv LIKE '%' || :query || '%')
+        ORDER BY isPinned DESC, sourceTimestampMs DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun searchActiveMemoriesKeyword(query: String, limit: Int = 150): List<MemoryItemEntity>
+
     @Query("UPDATE memory_items SET title = :title, content = :content, category = :category, updatedAtMs = :updatedAtMs WHERE memoryId = :memoryId")
     suspend fun updateMemoryContent(
         memoryId: String,
@@ -733,6 +744,12 @@ interface MemoryDao {
     @Query("SELECT * FROM task_reminders ORDER BY CASE status WHEN 'OPEN' THEN 0 WHEN 'DONE' THEN 1 ELSE 2 END, priority DESC, COALESCE(dueAtMs, 9223372036854775807) ASC, createdAtMs DESC")
     fun observeTasks(): Flow<List<TaskReminderEntity>>
 
+    @Query("SELECT * FROM task_reminders ORDER BY CASE status WHEN 'OPEN' THEN 0 WHEN 'DONE' THEN 1 ELSE 2 END, priority DESC, COALESCE(dueAtMs, 9223372036854775807) ASC, createdAtMs DESC")
+    suspend fun getAllTasksList(): List<TaskReminderEntity>
+
+    @Query("SELECT * FROM task_reminders WHERE taskId = :taskId LIMIT 1")
+    suspend fun getTaskById(taskId: String): TaskReminderEntity?
+
     @Query("SELECT * FROM task_reminders WHERE status = 'OPEN' ORDER BY priority DESC, COALESCE(dueAtMs, 9223372036854775807) ASC")
     suspend fun getOpenTasks(): List<TaskReminderEntity>
 
@@ -754,6 +771,12 @@ interface MemoryDao {
     @Query("SELECT * FROM summaries ORDER BY periodEndMs DESC, createdAtMs DESC LIMIT :limit")
     fun observeSummaries(limit: Int = 60): Flow<List<SummaryEntity>>
 
+    @Query("SELECT * FROM summaries WHERE summaryType = :type AND periodStartMs >= :sinceStartMs ORDER BY createdAtMs DESC LIMIT 1")
+    suspend fun findRecentSummaryByType(type: SummaryType, sinceStartMs: Long): SummaryEntity?
+
+    @Query("DELETE FROM summaries WHERE summaryId = :summaryId")
+    suspend fun deleteSummaryById(summaryId: String)
+
     @Query("DELETE FROM summaries")
     suspend fun deleteAllSummaries()
 
@@ -771,6 +794,9 @@ interface MemoryDao {
 
     @Query("SELECT * FROM ask_ai_audit ORDER BY createdAtMs DESC LIMIT :limit")
     fun observeAskAiHistory(limit: Int = 40): Flow<List<AskAiAuditEntity>>
+
+    @Query("DELETE FROM ask_ai_audit WHERE queryId = :queryId")
+    suspend fun deleteAskAiAuditById(queryId: String)
 
     @Query("DELETE FROM ask_ai_audit")
     suspend fun deleteAllAskAiHistory()

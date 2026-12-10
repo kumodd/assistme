@@ -142,6 +142,9 @@ interface SovereignMirrorDao {
     @Query("SELECT * FROM ask_ai_audit ORDER BY createdAtMs DESC LIMIT :limit")
     fun observeAskHistory(limit: Int = 40): Flow<List<AskAiAuditEntity>>
 
+    @Query("DELETE FROM ask_ai_audit WHERE queryId = :queryId")
+    suspend fun deleteAskHistoryById(queryId: String)
+
     // --- Offline Mutation Outbox ---
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun enqueueMutation(item: PendingRemoteMutationEntity)
@@ -386,6 +389,8 @@ interface SovereignMirrorDao {
                 "TASK" -> deleteTaskById(tomb.entityId)
                 "SUMMARY" -> deleteSummaryById(tomb.entityId)
                 "SEGMENT" -> deleteSegmentById(tomb.entityId)
+                "ASK_AUDIT" -> deleteAskHistoryById(tomb.entityId)
+                "ASK_AUDIT_ALL" -> deleteAllAskHistory()
             }
         }
     }

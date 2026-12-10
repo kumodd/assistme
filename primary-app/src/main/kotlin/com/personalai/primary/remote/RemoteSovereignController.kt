@@ -104,6 +104,9 @@ class RemoteSovereignController @Inject constructor(
     private val _latestAskAnswer = MutableStateFlow<AskAiAnswer?>(null)
     val latestAskAnswer: StateFlow<AskAiAnswer?> = _latestAskAnswer.asStateFlow()
 
+    private val _askSessionTurns = MutableStateFlow<List<AskAiAnswer>>(emptyList())
+    val askSessionTurns: StateFlow<List<AskAiAnswer>> = _askSessionTurns.asStateFlow()
+
     private val _aiBrief = MutableStateFlow<String?>(null)
     val aiBrief: StateFlow<String?> = _aiBrief.asStateFlow()
 
@@ -203,8 +206,9 @@ class RemoteSovereignController @Inject constructor(
 
         val finalAnswerText = ev.fullAnswer?.takeIf { it.isNotBlank() } ?: _streamingAskText.value.trim()
         val sources = ev.citedSources.map { dto ->
+            val tag = if (dto.title.matches(Regex("(?i)^S\\d+$"))) dto.title.uppercase() else "S${dto.sourceIndex}"
             GroundedSourceSnippet(
-                citationTag = dto.title.ifBlank { "S${dto.sourceIndex}" },
+                citationTag = tag,
                 transcriptId = dto.transcriptId,
                 memoryId = dto.memoryId,
                 timestampMs = dto.timestampMs,
@@ -214,14 +218,17 @@ class RemoteSovereignController @Inject constructor(
                 text = dto.snippet
             )
         }
-        _latestAskAnswer.value = AskAiAnswer(
+        val completedAns = AskAiAnswer(
             queryId = ev.queryId,
             question = activeAskQuestion,
             answer = finalAnswerText,
             citedSources = sources,
             providerUsed = ev.providerUsed ?: "Sovereign Vault • Gemma 4",
-            grounded = ev.grounded
+            grounded = ev.grounded,
+            followUpSuggestions = ev.followUpSuggestions
         )
+        _latestAskAnswer.value = completedAns
+        _askSessionTurns.value = (_askSessionTurns.value + completedAns).takeLast(6)
         _streamingAskText.value = ""
         activeAskQueryId = null
 
@@ -435,11 +442,14 @@ class RemoteSovereignController @Inject constructor(
             }
         }
 
+        val priorDtos = _askSessionTurns.value.takeLast(3).map {
+            com.personalai.protocol.AskPriorTurnDto(it.question, it.answer)
+        }
         scope.launch {
             bleClient.setConnectionPriorityHigh(true)
             val ack = bleClient.sendSovereignCommand(
                 type = CommandType.SV_ASK_QUESTION,
-                payloadJson = json.encodeToString(SovereignAskRequestPayload(queryId, clean)),
+                payloadJson = json.encodeToString(SovereignAskRequestPayload(queryId, clean, priorDtos)),
                 timeoutMs = 12_000L
             )
             if (ack == null || !ack.success) {
@@ -450,6 +460,12 @@ class RemoteSovereignController @Inject constructor(
                 _notice.value = ack?.message ?: "Could not send Ask Sunbo to Sovereign Vault."
             }
         }
+    }
+
+    fun startNewAskSession() {
+        stopRemoteAsk()
+        _latestAskAnswer.value = null
+        _askSessionTurns.value = emptyList()
     }
 
     fun stopRemoteAsk() {
@@ -520,6 +536,9 @@ class RemoteSovereignController @Inject constructor(
                 val id = payload.taskId ?: return
                 mirrorDao.updateTaskPriorityLocal(id, (payload.priority ?: 1).coerceIn(0, 2))
             }
+            SovereignMutationType.DELETE_SUMMARY -> payload.summaryId?.let { mirrorDao.deleteSummaryById(it) }
+            SovereignMutationType.DELETE_ASK_HISTORY_ITEM -> payload.queryId?.let { mirrorDao.deleteAskHistoryById(it) }
+            SovereignMutationType.CLEAR_ASK_HISTORY -> mirrorDao.deleteAllAskHistory()
             else -> Unit // Captures/creates appear immediately upon ACK + delta sync (or outbox flush)
         }
     }
@@ -572,7 +591,12 @@ class RemoteSovereignController @Inject constructor(
             _notice.value = "Connect to Sovereign Vault over Bluetooth to generate AI digests."
             return
         }
-        val reportType = if (type == SummaryType.WEEKLY) SovereignReportType.WEEKLY_DIGEST else SovereignReportType.DAILY_DIGEST
+        val reportType = when (type) {
+            SummaryType.WEEKLY -> SovereignReportType.WEEKLY_DIGEST
+            SummaryType.CONVERSATION -> SovereignReportType.CONVERSATION_DIGEST
+            SummaryType.MEETING -> SovereignReportType.MEETING_DIGEST
+            SummaryType.DAILY -> SovereignReportType.DAILY_DIGEST
+        }
         scope.launch {
             _isGeneratingReport.value = true
             bleClient.setConnectionPriorityHigh(true)
@@ -715,6 +739,7 @@ class RemoteSovereignController @Inject constructor(
             remoteAudioPlayer.clearCache()
             mirrorDao.wipeAllMirrorData()
             _latestAskAnswer.value = null
+            _askSessionTurns.value = emptyList()
             _aiBrief.value = null
             _syncStatus.value = RemoteSyncStatus()
             bleClient.unpair()

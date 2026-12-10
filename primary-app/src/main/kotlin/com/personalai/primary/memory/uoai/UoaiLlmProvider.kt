@@ -4,6 +4,8 @@ import com.personalai.primary.data.db.CertaintyLevel
 import com.personalai.primary.data.db.EntityNodeType
 import com.personalai.primary.data.db.MemoryCategory
 import com.personalai.primary.data.db.SummaryType
+import com.personalai.primary.memory.AskConversationTurn
+import com.personalai.primary.memory.DueTimeParser
 import com.personalai.primary.memory.EntityHygiene
 import com.personalai.primary.memory.ExtractedEntityDraft
 import com.personalai.primary.memory.ExtractedMemoryDraft
@@ -13,6 +15,10 @@ import com.personalai.primary.memory.LlmProvider
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonPrimitive
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -28,7 +34,7 @@ private data class UoaiMemoryJson(
     val content: String = "",
     val confidence: Float = 0.75f,
     val certainty: String = "INFERRED_MEDIUM",
-    val entities: List<String> = emptyList(),
+    val entities: List<JsonElement> = emptyList(),
     val dueLabel: String? = null
 )
 
@@ -67,7 +73,7 @@ class UoaiLlmProvider @Inject constructor(
             You are an offline personal AI memory extractor for spoken transcripts (English, Hindi, or Hinglish).
             Extract only information explicitly or plausibly stated in the transcript. NEVER invent facts.
             Respond ONLY with valid JSON (no markdown commentary):
-            {"memories":[{"category":"FACT|PREFERENCE|DECISION|COMMITMENT|TASK|DEADLINE|EVENT|IDEA|QUESTION|ENTITY|PROJECT|MEETING_NOTE|FOLLOW_UP","title":"short title","content":"concise memory","confidence":0.0,"certainty":"EXPLICIT|INFERRED_MEDIUM|UNCERTAIN","entities":["Name"],"dueLabel":null}]}
+            {"memories":[{"category":"FACT|PREFERENCE|DECISION|COMMITMENT|TASK|DEADLINE|EVENT|IDEA|QUESTION|ENTITY|PROJECT|MEETING_NOTE|FOLLOW_UP","title":"short executive headline","content":"concise memory","confidence":0.0,"certainty":"EXPLICIT|INFERRED_MEDIUM|UNCERTAIN","entities":[{"name":"Name","type":"PERSON|PROJECT|ORGANIZATION|PLACE|TOPIC"}],"dueLabel":"Tomorrow 5 PM or null"}]}
             If nothing meaningful exists, return {"memories":[]}.
         """.trimIndent()
 
@@ -81,23 +87,37 @@ class UoaiLlmProvider @Inject constructor(
         )
         val clean = UoaiProtocolHelpers.extractJsonObject(raw)
         val parsed = json.decodeFromString<UoaiExtractionWrapper>(clean)
+        val actionableCategories = setOf(
+            MemoryCategory.TASK,
+            MemoryCategory.COMMITMENT,
+            MemoryCategory.DEADLINE,
+            MemoryCategory.FOLLOW_UP,
+            MemoryCategory.EVENT
+        )
         parsed.memories.filter { it.content.isNotBlank() }.map { item ->
             val cat = runCatching { MemoryCategory.valueOf(item.category.trim().uppercase()) }
                 .getOrDefault(MemoryCategory.FACT)
             val cert = runCatching { CertaintyLevel.valueOf(item.certainty.trim().uppercase()) }
                 .getOrDefault(if (item.confidence >= 0.85f) CertaintyLevel.EXPLICIT else CertaintyLevel.INFERRED_MEDIUM)
+            val typedEntities = item.entities.mapNotNull { elem ->
+                parseEntityElement(elem, item.content)
+            }
+                .filter { EntityHygiene.isValidEntityName(it.name) }
+                .distinctBy { it.name.lowercase() }
+            val parsedDue = DueTimeParser.parseDueTime(
+                dueLabel = item.dueLabel,
+                fallbackText = if (cat in actionableCategories) item.content else null,
+                referenceMs = timestampMs
+            )
             ExtractedMemoryDraft(
                 category = cat,
                 title = item.title.ifBlank { item.content.take(64) },
                 content = item.content.trim(),
                 confidence = item.confidence.coerceIn(0.1f, 1.0f),
                 certaintyLevel = cert,
-                entities = item.entities
-                    .map { it.trim() }
-                    .filter { EntityHygiene.isValidEntityName(it) }
-                    .distinctBy { it.lowercase() }
-                    .map { ExtractedEntityDraft(it, EntityNodeType.TOPIC) },
-                dueLabel = item.dueLabel?.takeIf { it.isNotBlank() }
+                entities = typedEntities,
+                dueLabel = item.dueLabel?.takeIf { it.isNotBlank() } ?: parsedDue?.formattedLabel,
+                dueAtMs = parsedDue?.dueAtMs
             )
         }
     }
@@ -148,9 +168,10 @@ class UoaiLlmProvider @Inject constructor(
 
     override suspend fun answerGroundedQuestion(
         question: String,
-        sources: List<GroundedSourceSnippet>
+        sources: List<GroundedSourceSnippet>,
+        priorTurns: List<AskConversationTurn>
     ): Result<String> = runCatching {
-        val messages = buildGroundedQaMessages(question, sources)
+        val messages = buildGroundedQaMessages(question, sources, priorTurns)
         uoaiClient.chatCompletion(
             messages = messages,
             temperature = 0.15f,
@@ -160,9 +181,10 @@ class UoaiLlmProvider @Inject constructor(
 
     fun streamGroundedQuestion(
         question: String,
-        sources: List<GroundedSourceSnippet>
+        sources: List<GroundedSourceSnippet>,
+        priorTurns: List<AskConversationTurn> = emptyList()
     ): Flow<String> {
-        val messages = buildGroundedQaMessages(question, sources)
+        val messages = buildGroundedQaMessages(question, sources, priorTurns)
         return uoaiClient.chatCompletionStream(
             messages = messages,
             temperature = 0.15f,
@@ -199,22 +221,82 @@ class UoaiLlmProvider @Inject constructor(
 
     private fun buildGroundedQaMessages(
         question: String,
-        sources: List<GroundedSourceSnippet>
+        sources: List<GroundedSourceSnippet>,
+        priorTurns: List<AskConversationTurn> = emptyList()
     ): List<UoaiChatMessage> {
         val context = buildBoundedSourceContext(sources, computeSourceCharBudget())
         val systemPrompt = """
-            You are a 100% offline Personal AI Memory Assistant. Answer the user's question ONLY using the numbered transcript and memory sources below.
+            You are Sunbo, an executive Chief-of-Staff and 100% offline Personal AI Memory Assistant.
+            Answer the user's question concisely, directly, and actionably ONLY using the numbered transcript, memory, and task sources below (plus prior turns in this conversation if resolving follow-up references).
             Rules:
-            1. NEVER fabricate memories, names, dates, or facts not present in the sources.
-            2. Cite source tags like [S1], [S2] inline with timestamps when referencing facts.
-            3. If a source is marked [UNCERTAIN], explicitly state that it is uncertain rather than a verified fact.
-            4. If the sources do not answer the question, state clearly that no matching memory was found.
-            5. Respond clearly in the user's language (English, Hindi, or Hinglish).
+            1. Lead with the direct answer or bulleted executive takeaways — skip filler introductions.
+            2. NEVER fabricate memories, names, numbers, dates, or commitments not present in the sources.
+            3. Cite source tags like [S1], [S2] inline when referencing facts, decisions, or tasks.
+            4. If a source is marked [UNCERTAIN], explicitly note that it is uncertain.
+            5. If the sources do not answer the question, state clearly in one sentence that no matching memory was found.
+            6. Respond naturally in the user's language (English, Hindi, or Hinglish).
         """.trimIndent()
-        return listOf(
-            UoaiChatMessage("system", systemPrompt),
-            UoaiChatMessage("user", "Question: $question\n\nSources:\n$context")
-        )
+        return buildList {
+            add(UoaiChatMessage("system", systemPrompt))
+            for (turn in priorTurns.takeLast(3)) {
+                add(UoaiChatMessage("user", turn.question))
+                add(UoaiChatMessage("assistant", turn.answer.take(900)))
+            }
+            add(UoaiChatMessage("user", "Question: $question\n\nGrounded Sources:\n$context"))
+        }
+    }
+
+    private fun parseEntityElement(elem: JsonElement, contextText: String): ExtractedEntityDraft? {
+        return when (elem) {
+            is JsonPrimitive -> {
+                val rawName = elem.content.trim()
+                if (rawName.isEmpty()) null else ExtractedEntityDraft(rawName, inferEntityType(rawName, contextText))
+            }
+            is JsonObject -> {
+                val rawName = elem["name"]?.jsonPrimitive?.content?.trim().orEmpty()
+                if (rawName.isEmpty()) return null
+                val rawType = elem["type"]?.jsonPrimitive?.content?.trim()?.uppercase()
+                val mappedType = when (rawType) {
+                    "PERSON", "PEOPLE", "HUMAN" -> EntityNodeType.PERSON
+                    "PROJECT", "INITIATIVE", "PRODUCT" -> EntityNodeType.PROJECT
+                    "ORG", "ORGANIZATION", "COMPANY", "FIRM", "TEAM" -> EntityNodeType.ORGANIZATION
+                    "PLACE", "LOCATION", "CITY", "COUNTRY" -> EntityNodeType.PLACE
+                    "TOPIC" -> inferEntityType(rawName, contextText)
+                    else -> inferEntityType(rawName, contextText)
+                }
+                ExtractedEntityDraft(rawName, mappedType)
+            }
+            else -> null
+        }
+    }
+
+    companion object {
+        fun inferEntityType(name: String, contextText: String): EntityNodeType {
+            val lower = name.lowercase()
+            val ctx = contextText.lowercase()
+            val orgSuffixes = listOf(
+                " inc", " ltd", " llc", " corp", " ventures", " capital", " partners",
+                " labs", " technologies", " tech", " bank", " group", " studio", " foundation", " team"
+            )
+            if (lower.startsWith("project ") || lower.contains("series ") || lower.contains("sprint") ||
+                lower.contains("roadmap") || ctx.contains("project $lower")
+            ) {
+                return EntityNodeType.PROJECT
+            }
+            if (orgSuffixes.any { lower.endsWith(it) || lower.contains(it) }) {
+                return EntityNodeType.ORGANIZATION
+            }
+            val commonPlaces = setOf(
+                "mumbai", "delhi", "bengaluru", "bangalore", "hyderabad", "pune", "gurgaon",
+                "gurugram", "noida", "chennai", "london", "dubai", "singapore", "san francisco", "new york"
+            )
+            if (lower in commonPlaces) return EntityNodeType.PLACE
+            val words = name.trim().split(Regex("\\s+"))
+            if (words.size in 1..3 && words.all { w -> w.firstOrNull()?.isUpperCase() == true && w.drop(1).any { it.isLowerCase() } }) {
+                return EntityNodeType.PERSON
+            }
+            return EntityNodeType.TOPIC
+        }
     }
 
     private fun computeSourceCharBudget(): Int {

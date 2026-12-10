@@ -2,6 +2,18 @@ import Foundation
 import Security
 import UIKit
 
+public struct KeychainOutboxRecord: Codable, Sendable, Equatable {
+    public let mutationId: String
+    public let payloadJson: String
+    public let createdAtMs: Int64
+
+    public init(mutationId: String, payloadJson: String, createdAtMs: Int64) {
+        self.mutationId = mutationId
+        self.payloadJson = payloadJson
+        self.createdAtMs = createdAtMs
+    }
+}
+
 public struct SunboIosKeyBundle: Codable, Sendable, Equatable {
     public var clientDeviceId: String
     public var clientDeviceName: String
@@ -14,6 +26,8 @@ public struct SunboIosKeyBundle: Codable, Sendable, Equatable {
     public var lastVaultRevision: Int64
     public var lastSyncTimestampMs: Int64?
     public var statelessModeEnabled: Bool?
+    public var statelessOutboxQueue: [KeychainOutboxRecord]?
+    public var cachedProductivityBrief: String?
 
     public var isPaired: Bool {
         !(pairedServerDeviceId ?? "").isEmpty && !(masterKeyBase64 ?? "").isEmpty
@@ -132,10 +146,56 @@ public final class KeychainCredentialsStore: @unchecked Sendable {
         if enabled {
             cur.lastVaultRevision = 0
             cur.lastSyncTimestampMs = nil
+            cur.cachedProductivityBrief = nil
         }
         saveToKeychainLocked(cur)
         cached = cur
         return cur
+    }
+
+    public func enqueueStatelessOutbox(_ record: KeychainOutboxRecord) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var cur = cached ?? loadFromKeychainLocked() else { return }
+        var queue = cur.statelessOutboxQueue ?? []
+        queue.removeAll { $0.mutationId == record.mutationId }
+        queue.append(record)
+        // Bound queue to 64 offline mutations so Keychain item stays tiny (< 16 KB)
+        if queue.count > 64 {
+            queue = Array(queue.suffix(64))
+        }
+        cur.statelessOutboxQueue = queue
+        saveToKeychainLocked(cur)
+        cached = cur
+    }
+
+    public func removeStatelessOutbox(mutationId: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var cur = cached ?? loadFromKeychainLocked() else { return }
+        var queue = cur.statelessOutboxQueue ?? []
+        queue.removeAll { $0.mutationId == mutationId }
+        cur.statelessOutboxQueue = queue.isEmpty ? nil : queue
+        saveToKeychainLocked(cur)
+        cached = cur
+    }
+
+    public func getStatelessOutbox() -> [KeychainOutboxRecord] {
+        getOrCreateIdentity().statelessOutboxQueue ?? []
+    }
+
+    public func setCachedProductivityBrief(_ brief: String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var cur = cached ?? loadFromKeychainLocked() else { return }
+        if cur.isStatelessMode {
+            cur.cachedProductivityBrief = nil
+        } else {
+            let trimmed = brief?.trimmingCharacters(in: .whitespacesAndNewlines)
+            cur.cachedProductivityBrief = (trimmed?.isEmpty == false) ? trimmed : nil
+        }
+        saveToKeychainLocked(cur)
+        cached = cur
     }
 
     public func getMasterKey(forServerId serverId: String? = nil) -> Data? {
@@ -162,6 +222,8 @@ public final class KeychainCredentialsStore: @unchecked Sendable {
         cur.pairedAtMs = nil
         cur.lastVaultRevision = 0
         cur.lastSyncTimestampMs = nil
+        cur.statelessOutboxQueue = nil
+        cur.cachedProductivityBrief = nil
         saveToKeychainLocked(cur)
         cached = cur
         return cur

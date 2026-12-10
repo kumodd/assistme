@@ -140,13 +140,32 @@ public struct SovereignConfigUpdatePayload: Codable, Sendable, Equatable {
     }
 }
 
+public struct AskPriorTurnDto: Codable, Sendable, Equatable {
+    public let question: String
+    public let answer: String
+
+    public init(question: String, answer: String) {
+        self.question = question
+        self.answer = answer
+    }
+}
+
 public struct SovereignAskRequestPayload: Codable, Sendable, Equatable {
     public let queryId: String
     public let question: String
+    public let priorTurns: [AskPriorTurnDto]
 
-    public init(queryId: String, question: String) {
+    public init(queryId: String, question: String, priorTurns: [AskPriorTurnDto] = []) {
         self.queryId = queryId
         self.question = question
+        self.priorTurns = priorTurns
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.queryId = try c.decode(String.self, forKey: .queryId)
+        self.question = try c.decode(String.self, forKey: .question)
+        self.priorTurns = try c.decodeIfPresent([AskPriorTurnDto].self, forKey: .priorTurns) ?? []
     }
 }
 
@@ -194,10 +213,52 @@ public struct SovereignAskStreamEventPayload: Codable, Sendable, Equatable {
     public let isFinal: Bool
     public let fullAnswer: String?
     public let citedSources: [SovereignCitedSourceDto]
+    public let followUpSuggestions: [String]
     public let providerUsed: String?
     public let grounded: Bool
     public let errorMessage: String?
     public let vaultRevision: Int64
+
+    public init(
+        queryId: String,
+        chunkSeq: Int = 0,
+        deltaText: String = "",
+        isFinal: Bool = false,
+        fullAnswer: String? = nil,
+        citedSources: [SovereignCitedSourceDto] = [],
+        followUpSuggestions: [String] = [],
+        providerUsed: String? = nil,
+        grounded: Bool = true,
+        errorMessage: String? = nil,
+        vaultRevision: Int64 = 0
+    ) {
+        self.queryId = queryId
+        self.chunkSeq = chunkSeq
+        self.deltaText = deltaText
+        self.isFinal = isFinal
+        self.fullAnswer = fullAnswer
+        self.citedSources = citedSources
+        self.followUpSuggestions = followUpSuggestions
+        self.providerUsed = providerUsed
+        self.grounded = grounded
+        self.errorMessage = errorMessage
+        self.vaultRevision = vaultRevision
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.queryId = try c.decode(String.self, forKey: .queryId)
+        self.chunkSeq = try c.decodeIfPresent(Int.self, forKey: .chunkSeq) ?? 0
+        self.deltaText = try c.decodeIfPresent(String.self, forKey: .deltaText) ?? ""
+        self.isFinal = try c.decodeIfPresent(Bool.self, forKey: .isFinal) ?? false
+        self.fullAnswer = try c.decodeIfPresent(String.self, forKey: .fullAnswer)
+        self.citedSources = try c.decodeIfPresent([SovereignCitedSourceDto].self, forKey: .citedSources) ?? []
+        self.followUpSuggestions = try c.decodeIfPresent([String].self, forKey: .followUpSuggestions) ?? []
+        self.providerUsed = try c.decodeIfPresent(String.self, forKey: .providerUsed)
+        self.grounded = try c.decodeIfPresent(Bool.self, forKey: .grounded) ?? true
+        self.errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
+        self.vaultRevision = try c.decodeIfPresent(Int64.self, forKey: .vaultRevision) ?? 0
+    }
 }
 
 public struct SovereignVaultRevisionPayload: Codable, Sendable, Equatable {
@@ -218,6 +279,9 @@ public enum SovereignMutationType: String, Codable, Sendable {
     case editTask = "EDIT_TASK"
     case updateTaskStatus = "UPDATE_TASK_STATUS"
     case updateTaskPriority = "UPDATE_TASK_PRIORITY"
+    case deleteSummary = "DELETE_SUMMARY"
+    case deleteAskHistoryItem = "DELETE_ASK_HISTORY_ITEM"
+    case clearAskHistory = "CLEAR_ASK_HISTORY"
 }
 
 public struct SovereignVaultMutationPayload: Codable, Sendable, Equatable {
@@ -225,6 +289,8 @@ public struct SovereignVaultMutationPayload: Codable, Sendable, Equatable {
     public let type: SovereignMutationType
     public let memoryId: String?
     public let taskId: String?
+    public let summaryId: String?
+    public let queryId: String?
     public let title: String?
     public let content: String?
     public let categoryName: String?
@@ -241,6 +307,8 @@ public struct SovereignVaultMutationPayload: Codable, Sendable, Equatable {
         type: SovereignMutationType,
         memoryId: String? = nil,
         taskId: String? = nil,
+        summaryId: String? = nil,
+        queryId: String? = nil,
         title: String? = nil,
         content: String? = nil,
         categoryName: String? = nil,
@@ -256,6 +324,8 @@ public struct SovereignVaultMutationPayload: Codable, Sendable, Equatable {
         self.type = type
         self.memoryId = memoryId
         self.taskId = taskId
+        self.summaryId = summaryId
+        self.queryId = queryId
         self.title = title
         self.content = content
         self.categoryName = categoryName
@@ -278,6 +348,8 @@ public struct SovereignMutationAckData: Codable, Sendable, Equatable {
 public enum SovereignReportType: String, Codable, Sendable {
     case dailyDigest = "DAILY_DIGEST"
     case weeklyDigest = "WEEKLY_DIGEST"
+    case conversationDigest = "CONVERSATION_DIGEST"
+    case meetingDigest = "MEETING_DIGEST"
     case productivityBrief = "PRODUCTIVITY_BRIEF"
 }
 

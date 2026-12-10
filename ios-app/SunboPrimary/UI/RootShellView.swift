@@ -85,6 +85,14 @@ public struct RootShellView: View {
                     onOpenTranscript: { tid in
                         controller.highlightedTranscriptId = tid
                         selectedTab = .audio
+                    },
+                    onOpenMemoryInVault: { memId in
+                        controller.memoryVaultFilter = .active
+                        controller.selectedMemoryCategory = nil
+                        controller.selectedEntityFilter = nil
+                        controller.highlightedMemoryId = memId
+                        secondMindSegment = .vault
+                        selectedTab = .secondMind
                     }
                 )
                 .tabItem {
@@ -99,7 +107,15 @@ public struct RootShellView: View {
                         controller.highlightedTranscriptId = tid
                         selectedTab = .audio
                     },
-                    onOpenCaptureSheet: { showCaptureSheet = true }
+                    onOpenCaptureSheet: { showCaptureSheet = true },
+                    onAskAboutContext: { prompt in
+                        selectedTab = .ask
+                        if controller.isReady && !controller.isAskingRemote {
+                            controller.askQuestion(prompt)
+                        } else {
+                            controller.prefillAskQuestion = prompt
+                        }
+                    }
                 )
                 .tabItem {
                     Label("2nd Mind", systemImage: "brain.head.profile")
@@ -123,12 +139,16 @@ public struct RootShellView: View {
         .background(SunboPalette.canvas.ignoresSafeArea())
     }
 
+    private var pendingOutboxTotal: Int {
+        max(controller.snapshot.pendingOutboxCount, controller.keyBundle.statelessOutboxQueue?.count ?? 0)
+    }
+
     private var shouldShowTopStatusBar: Bool {
         if selectedTab == .live { return false }
         if controller.liveStatus?.isListening == true || controller.liveStatus?.isStandby == true {
             return true
         }
-        return controller.snapshot.pendingOutboxCount > 0
+        return pendingOutboxTotal > 0
     }
 
     private var compactLiveMicBar: some View {
@@ -143,7 +163,7 @@ public struct RootShellView: View {
             Text(
                 isListening
                 ? "Sovereign Vault Listening"
-                : (isStandby ? "Vault Mic in Standby" : "\(controller.snapshot.pendingOutboxCount) offline edit(s) queued")
+                : (isStandby ? "Vault Mic in Standby" : "\(pendingOutboxTotal) offline edit(s) queued")
             )
             .font(.caption.weight(.bold))
             .foregroundStyle(SunboPalette.inkPrimary)

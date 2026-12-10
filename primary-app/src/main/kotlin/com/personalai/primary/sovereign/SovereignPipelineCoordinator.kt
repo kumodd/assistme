@@ -218,11 +218,13 @@ class SovereignPipelineCoordinator @Inject constructor(
 
     suspend fun runInteractiveAsk(
         question: String,
+        priorTurns: List<com.personalai.primary.memory.AskConversationTurn> = emptyList(),
         onPartial: (String) -> Unit
     ): AskAiAnswer {
         return arbiter.withInteractivePriority {
             val answer = memoryCoordinator.askQuestion(
                 question = question,
+                priorTurns = priorTurns,
                 onStreamToken = onPartial
             )
             syncExporter.notifyVaultMutated("ask_completed")

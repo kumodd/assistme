@@ -139,6 +139,7 @@ data class PrimaryUiState(
     val aiProductivityBrief: String? = null,
     val isGeneratingBrief: Boolean = false,
     val latestAskAiAnswer: AskAiAnswer? = null,
+    val askSessionTurns: List<AskAiAnswer> = emptyList(),
     val askAiHistory: List<AskAiAuditEntity> = emptyList(),
     val highlightedTranscriptId: String? = null,
     // Universal Offline AI Provider (com.uoai.provider)
@@ -190,6 +191,7 @@ class PrimaryViewModel @Inject constructor(
     private val _searchResultOverride = MutableStateFlow<List<MemoryItemEntity>?>(null)
 
     private val _latestAskAnswer = MutableStateFlow<AskAiAnswer?>(null)
+    private val _askSessionTurns = MutableStateFlow<List<AskAiAnswer>>(emptyList())
     private val _highlightedTranscriptId = MutableStateFlow<String?>(null)
     private val _uoaiNotice = MutableStateFlow<String?>(null)
     private val _streamingAskText = MutableStateFlow("")
@@ -320,7 +322,7 @@ class PrimaryViewModel @Inject constructor(
 
     private val memoryQueryGroup = combine(
         memoryFiltersFlow,
-        combine(_latestAskAnswer, _streamingAskText) { ans, stream -> ans to stream },
+        combine(_latestAskAnswer, _askSessionTurns, _streamingAskText) { ans, turns, stream -> Triple(ans, turns, stream) },
         combine(_aiBrief, _isGeneratingBrief) { brief, busy -> brief to busy },
         combine(
             memoryDao.observeAskAiHistory(30),
@@ -331,10 +333,11 @@ class PrimaryViewModel @Inject constructor(
         ) { h, hi, uoaiConn, uoaiNotice, uoaiAudio ->
             UoaiHistoryBundle(h, hi, uoaiConn, uoaiNotice, uoaiAudio)
         }
-    ) { filters, (latestAsk, streamText), (brief, briefBusy), bundle ->
+    ) { filters, (latestAsk, sessionTurns, streamText), (brief, briefBusy), bundle ->
         MemoryQueryGroup(
             filters = filters,
             latestAsk = latestAsk,
+            sessionTurns = sessionTurns,
             askHistory = bundle.askHistory,
             highlightedTranscriptId = bundle.highlightedTranscriptId,
             uoaiConnection = bundle.uoaiConnection,
@@ -441,9 +444,10 @@ class PrimaryViewModel @Inject constructor(
             tasks = memLists.tasks,
             summaries = memLists.summaries,
             insights = memLists.insights,
-            aiProductivityBrief = memQuery.aiBrief,
+            aiProductivityBrief = memQuery.aiBrief ?: syncAsr.settings.cachedProductivityBrief,
             isGeneratingBrief = memQuery.isGeneratingBrief,
             latestAskAiAnswer = memQuery.latestAsk,
+            askSessionTurns = memQuery.sessionTurns,
             askAiHistory = memQuery.askHistory,
             highlightedTranscriptId = memQuery.highlightedTranscriptId,
             uoaiConnection = memQuery.uoaiConnection,
@@ -789,12 +793,19 @@ class PrimaryViewModel @Inject constructor(
         if (question.isBlank()) return
         activeAskJob?.cancel()
         _streamingAskText.value = ""
+        val prior = _askSessionTurns.value.takeLast(3).map {
+            com.personalai.primary.memory.AskConversationTurn(it.question, it.answer)
+        }
         activeAskJob = viewModelScope.launch(Dispatchers.IO) {
             try {
-                val ans = memoryCoordinator.askQuestion(question) { partial ->
+                val ans = memoryCoordinator.askQuestion(
+                    question = question,
+                    priorTurns = prior
+                ) { partial ->
                     _streamingAskText.value = partial
                 }
                 _latestAskAnswer.value = ans
+                _askSessionTurns.value = (_askSessionTurns.value + ans).takeLast(6)
                 _streamingAskText.value = ""
             } catch (_: CancellationException) {
                 val partial = _streamingAskText.value
@@ -803,6 +814,38 @@ class PrimaryViewModel @Inject constructor(
                     _uoaiNotice.value = "Generation stopped."
                 }
             }
+        }
+    }
+
+    fun startNewAskSession() {
+        stopAskAi()
+        _latestAskAnswer.value = null
+        _askSessionTurns.value = emptyList()
+    }
+
+    fun deleteSummary(summaryId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            memoryCoordinator.deleteSummary(summaryId)
+            _storageNotice.value = "Digest deleted."
+        }
+    }
+
+    fun deleteAskHistoryItem(queryId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            memoryCoordinator.deleteAskHistoryItem(queryId)
+            if (_latestAskAnswer.value?.queryId == queryId) {
+                _latestAskAnswer.value = null
+            }
+            _askSessionTurns.value = _askSessionTurns.value.filterNot { it.queryId == queryId }
+        }
+    }
+
+    fun clearAskHistory() {
+        viewModelScope.launch(Dispatchers.IO) {
+            memoryCoordinator.clearAskHistory()
+            _latestAskAnswer.value = null
+            _askSessionTurns.value = emptyList()
+            _storageNotice.value = "Cleared Ask history."
         }
     }
 
@@ -955,7 +998,9 @@ class PrimaryViewModel @Inject constructor(
             syncedContentDao.deleteAllSegments()
             syncedContentDao.deleteAllSessions()
             settingsRepo.resetSyncCursor()
+            settingsRepo.setCachedProductivityBrief(null)
             _latestAskAnswer.value = null
+            _askSessionTurns.value = emptyList()
             _searchResultOverride.value = null
             _aiBrief.value = null
         }
@@ -1051,6 +1096,7 @@ class PrimaryViewModel @Inject constructor(
     private data class MemoryQueryGroup(
         val filters: MemoryFilterBundle,
         val latestAsk: AskAiAnswer?,
+        val sessionTurns: List<AskAiAnswer>,
         val askHistory: List<AskAiAuditEntity>,
         val highlightedTranscriptId: String?,
         val uoaiConnection: UoaiConnectionState?,

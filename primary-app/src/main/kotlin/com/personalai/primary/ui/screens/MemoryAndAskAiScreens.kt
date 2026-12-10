@@ -1,6 +1,13 @@
 package com.personalai.primary.ui.screens
 
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.speech.RecognizerIntent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -33,15 +40,22 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddTask
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material3.AlertDialog
@@ -57,6 +71,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,6 +81,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -73,19 +89,63 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.personalai.primary.data.db.CertaintyLevel
+import com.personalai.primary.data.db.EntityNodeType
 import com.personalai.primary.data.db.MemoryCategory
 import com.personalai.primary.data.db.MemoryItemEntity
 import com.personalai.primary.data.db.SummaryType
 import com.personalai.primary.data.db.TaskReminderEntity
 import com.personalai.primary.data.db.TaskReminderStatus
+import com.personalai.primary.memory.AskAiAnswer
+import com.personalai.primary.memory.DueTimeParser
 import com.personalai.primary.memory.LlmProviderType
 import com.personalai.primary.memory.uoai.UoaiConnectionState
 import com.personalai.primary.ui.MemoryVaultFilter
 import com.personalai.primary.ui.PrimaryUiState
 import com.personalai.primary.ui.theme.SecondMindColors
+import kotlinx.serialization.json.Json
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+
+private val summaryArrayJson = Json { ignoreUnknownKeys = true }
+
+private fun decodeJsonStringList(raw: String): List<String> {
+    if (raw.isBlank() || raw == "[]") return emptyList()
+    return runCatching { summaryArrayJson.decodeFromString<List<String>>(raw) }
+        .getOrDefault(emptyList())
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+}
+
+private fun copyTextToClipboard(context: Context, label: String, text: String) {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+}
+
+private fun sharePlainText(context: Context, subject: String, body: String) {
+    val send = Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        putExtra(Intent.EXTRA_SUBJECT, subject)
+        putExtra(Intent.EXTRA_TEXT, body)
+    }
+    runCatching { context.startActivity(Intent.createChooser(send, subject)) }
+}
+
+private fun temporalBucketLabel(timestampMs: Long, nowMs: Long): String {
+    val calNow = Calendar.getInstance().apply { timeInMillis = nowMs }
+    val startToday = (calNow.clone() as Calendar).apply {
+        set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+    }.timeInMillis
+    val startYesterday = startToday - 86_400_000L
+    val startWeek = startToday - 6L * 86_400_000L
+    return when {
+        timestampMs >= startToday -> "Today"
+        timestampMs >= startYesterday -> "Yesterday"
+        timestampMs >= startWeek -> "Earlier This Week"
+        else -> SimpleDateFormat("MMMM yyyy", Locale.getDefault()).format(Date(timestampMs))
+    }
+}
 
 @Composable
 fun UoaiConnectionStatusCard(
@@ -267,19 +327,59 @@ fun AskAiTab(
     onOpenUoaiProvider: (Intent?) -> Unit,
     onRefreshUoaiConnection: () -> Unit,
     onClearUoaiCredentials: () -> Unit,
-    onInspectSourceTranscript: (String) -> Unit
+    onInspectSourceTranscript: (String) -> Unit,
+    onInspectMemoryInVault: (String) -> Unit = {},
+    onStartNewAskSession: () -> Unit = {},
+    onSaveAnswerToVault: (title: String, content: String) -> Unit = { _, _ -> },
+    onCreateTaskFromAnswer: (title: String, notes: String) -> Unit = { _, _ -> },
+    onDeleteAskHistoryItem: (String) -> Unit = {},
+    onClearAskHistory: () -> Unit = {},
+    prefillQuestion: String? = null,
+    onConsumePrefillQuestion: () -> Unit = {}
 ) {
     var questionText by rememberSaveable { mutableStateOf("") }
+    var historySearchQuery by rememberSaveable { mutableStateOf("") }
+    var expandedHistoryId by rememberSaveable { mutableStateOf<String?>(null) }
+    var confirmClearHistory by remember { mutableStateOf(false) }
+    var feedbackToast by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
     val formatter = remember { SimpleDateFormat("MMM dd, HH:mm", Locale.getDefault()) }
     val focusManager = LocalFocusManager.current
 
+    LaunchedEffect(prefillQuestion) {
+        val pre = prefillQuestion?.trim().orEmpty()
+        if (pre.isNotEmpty()) {
+            onConsumePrefillQuestion()
+            if (!uiState.memoryStatus.isAnswering) {
+                onAskQuestion(pre)
+            } else {
+                questionText = pre
+            }
+        }
+    }
+
+    val voiceAskLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        if (res.resultCode == Activity.RESULT_OK) {
+            val spoken = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.trim().orEmpty()
+            if (spoken.isNotEmpty()) {
+                if (!uiState.memoryStatus.isAnswering) {
+                    onAskQuestion(spoken)
+                } else {
+                    questionText = spoken
+                }
+            }
+        }
+    }
+
     val quickPrompts = remember {
         listOf(
-            "What did I discuss today?",
-            "What did I promise to do?",
+            "Summarize my open action items",
+            "What decisions did I make today?",
+            "What did I promise to do this week?",
             "What deadlines are coming up?",
-            "Key decisions & ideas this week",
-            "Summarize my conversations this week"
+            "Who did I talk to this week?"
         )
     }
 
@@ -292,9 +392,22 @@ fun AskAiTab(
         }
     }
 
-    val isFreshState = uiState.latestAskAiAnswer == null &&
+    val hasActiveThread = uiState.latestAskAiAnswer != null || uiState.askSessionTurns.isNotEmpty()
+    val isFreshState = !hasActiveThread &&
         uiState.askAiHistory.isEmpty() &&
         uiState.streamingAskText.isBlank()
+
+    val memoryById = remember(uiState.memories, uiState.archivedMemories) {
+        (uiState.memories + uiState.archivedMemories).associateBy { it.memoryId }
+    }
+
+    val filteredHistory = remember(uiState.askAiHistory, historySearchQuery) {
+        val q = historySearchQuery.trim().lowercase()
+        if (q.isEmpty()) uiState.askAiHistory
+        else uiState.askAiHistory.filter {
+            it.question.lowercase().contains(q) || it.answer.lowercase().contains(q)
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -310,24 +423,66 @@ fun AskAiTab(
             contentPadding = PaddingValues(vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            if (isFreshState) {
+            if (!hasActiveThread && uiState.streamingAskText.isBlank()) {
                 item {
                     val activeModelCaption = when {
                         uiState.appSettings.llmProviderType == LlmProviderType.LOCAL_HEURISTIC_OFFLINE ->
-                            "Built-in Offline Rule Engine • ${uiState.memories.size} memories indexed"
-                        uiState.uoaiConnection is UoaiConnectionState.Connected -> {
-                            val name = uiState.uoaiConnection.activeModel?.name?.ifBlank { "Gemma 4" } ?: "Gemma 4"
-                            "$name on-device • ${uiState.memories.size} memories indexed"
-                        }
+                            "Offline Memory Engine • ${uiState.memories.size} memories • ${uiState.insights.openTasksCount} open tasks"
+                        uiState.uoaiConnection is UoaiConnectionState.Connected ->
+                            "Private on-device AI • ${uiState.memories.size} memories • ${uiState.insights.openTasksCount} open tasks"
                         else -> "100% offline • ${uiState.memories.size} memories indexed"
                     }
                     GalleryHeroHeader(
                         icon = Icons.Default.AutoAwesome,
                         title = "Ask Sunbo",
-                        subtitle = "Chat with your on-device 2nd Mind memories",
+                        subtitle = "Instant executive recall across your talks, decisions, and tasks",
                         accentColor = SecondMindColors.HeroCoral,
                         metaCaption = activeModelCaption
                     )
+                }
+            } else {
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        StatusPill(
+                            label = if (uiState.askSessionTurns.size > 1) {
+                                "Active Thread • ${uiState.askSessionTurns.size} turns"
+                            } else {
+                                "Active Thread • Follow-ups enabled"
+                            },
+                            dotColor = SecondMindColors.EmeraldPrivacy,
+                            containerColor = SecondMindColors.EmeraldContainer
+                        )
+                        SoftPillButton(
+                            text = "New Chat",
+                            icon = Icons.Default.Refresh,
+                            compact = true,
+                            containerColor = SecondMindColors.CardSurface,
+                            onClick = onStartNewAskSession
+                        )
+                    }
+                }
+            }
+
+            feedbackToast?.let { msg ->
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = SecondMindColors.EmeraldContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(msg, style = MaterialTheme.typography.labelMedium, color = SecondMindColors.PrimaryInk)
+                            TextButton(onClick = { feedbackToast = null }) { Text("OK") }
+                        }
+                    }
                 }
             }
 
@@ -344,6 +499,33 @@ fun AskAiTab(
                         onClearCredentials = onClearUoaiCredentials,
                         compact = true
                     )
+                }
+            }
+
+            // Prior turns in the active multi-turn conversation thread
+            val priorThreadTurns = if (uiState.askSessionTurns.size > 1) {
+                uiState.askSessionTurns.dropLast(1)
+            } else {
+                emptyList()
+            }
+            items(priorThreadTurns, key = { "turn-${it.queryId}" }) { turn ->
+                MindSurfaceCard(
+                    containerColor = SecondMindColors.CardElevated,
+                    borderColor = SecondMindColors.HairlineBorder
+                ) {
+                    Text(
+                        text = turn.question,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SecondMindColors.PrimaryInk
+                    )
+                    SelectionContainer {
+                        MarkdownText(
+                            text = turn.answer,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SecondMindColors.SecondaryInk
+                        )
+                    }
                 }
             }
 
@@ -381,7 +563,7 @@ fun AskAiTab(
                         borderColor = SecondMindColors.VioletAi.copy(alpha = 0.35f)
                     ) {
                         StatusPill(
-                            label = "Streaming offline response...",
+                            label = "Synthesizing grounded answer…",
                             dotColor = SecondMindColors.VioletAi,
                             containerColor = SecondMindColors.VioletContainer
                         )
@@ -395,50 +577,70 @@ fun AskAiTab(
 
             uiState.latestAskAiAnswer?.let { latest ->
                 item {
-                    MindSurfaceCard(
-                        containerColor = SecondMindColors.CardSurface,
-                        borderColor = SecondMindColors.CyanAccent.copy(alpha = 0.3f)
-                    ) {
-                        StarEyebrowBadge(label = "Grounded answer • ${latest.providerUsed}")
+                    AskAnswerExecutiveCard(
+                        latest = latest,
+                        spokenTranscriptIds = uiState.spokenTranscriptIds,
+                        onInspectSourceTranscript = onInspectSourceTranscript,
+                        onInspectMemoryInVault = onInspectMemoryInVault,
+                        onFollowUpClick = { followUp ->
+                            if (!uiState.memoryStatus.isAnswering) onAskQuestion(followUp)
+                        },
+                        onCopy = {
+                            copyTextToClipboard(context, "Sunbo Answer", "${latest.question}\n\n${latest.answer}")
+                            feedbackToast = "Copied answer to clipboard."
+                        },
+                        onShare = {
+                            sharePlainText(context, latest.question, "${latest.question}\n\n${latest.answer}")
+                        },
+                        onSaveToVault = {
+                            onSaveAnswerToVault(latest.question.take(60), latest.answer)
+                            feedbackToast = "Pinned insight to 2nd Mind Vault."
+                        },
+                        onCreateTask = {
+                            onCreateTaskFromAnswer(latest.question.take(64), latest.answer.take(280))
+                            feedbackToast = "Created open task from answer."
+                        }
+                    )
+                }
+            }
+
+            if (!hasActiveThread && uiState.streamingAskText.isBlank()) {
+                item {
+                    MindSurfaceCard {
                         Text(
-                            text = latest.question,
-                            style = MaterialTheme.typography.titleMedium,
+                            "Quick Executive Prompts",
+                            style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             color = SecondMindColors.PrimaryInk
                         )
-                        SelectionContainer {
-                            MarkdownText(
-                                text = latest.answer,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = SecondMindColors.SecondaryInk
-                            )
-                        }
-
-                        if (latest.citedSources.isNotEmpty()) {
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                "Cited transcript sources",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = SecondMindColors.MutedText
-                            )
-                            latest.citedSources.forEach { src ->
-                                val canOpen = src.transcriptId in uiState.spokenTranscriptIds
-                                Surface(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(16.dp))
-                                        .clickable(enabled = canOpen) { onInspectSourceTranscript(src.transcriptId) },
-                                    shape = RoundedCornerShape(16.dp),
-                                    color = SecondMindColors.CardElevated
+                        quickPrompts.forEach { prompt ->
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable(enabled = !uiState.memoryStatus.isAnswering) {
+                                        onAskQuestion(prompt)
+                                        focusManager.clearFocus()
+                                    },
+                                shape = RoundedCornerShape(14.dp),
+                                color = SecondMindColors.CardElevated
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = "[${src.citationTag} • ${src.formattedTime}] ${src.text.take(84)}${if (src.text.length > 84) "…" else ""}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (canOpen) SecondMindColors.CyanAccent else SecondMindColors.MutedText,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                                        prompt,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = SecondMindColors.PrimaryInk,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Icon(
+                                        Icons.AutoMirrored.Filled.Send,
+                                        contentDescription = null,
+                                        tint = SecondMindColors.HeroCoral,
+                                        modifier = Modifier.size(16.dp)
                                     )
                                 }
                             }
@@ -449,19 +651,16 @@ fun AskAiTab(
 
             if (isFreshState) {
                 item {
-                    GallerySectionLabel("How Ask Sunbo works")
-                }
-                item {
                     MindSurfaceCard {
                         StarEyebrowBadge(label = "Strictly grounded • Zero cloud")
                         Text(
-                            "Every answer cites your real memories",
+                            "Every answer cites your real conversations & tasks",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = SecondMindColors.PrimaryInk
                         )
                         Text(
-                            "Ask about conversations, promises, decisions, or deadlines. Everything runs locally on your phone and links back to the exact spoken transcript.",
+                            "Ask follow-up questions naturally, verify any inline [S#] citation in one tap, or turn insights directly into Vault notes and scheduled tasks.",
                             style = MaterialTheme.typography.bodySmall,
                             color = SecondMindColors.SecondaryInk
                         )
@@ -471,104 +670,420 @@ fun AskAiTab(
 
             if (uiState.askAiHistory.isNotEmpty()) {
                 item {
-                    GallerySectionLabel("Recent Q&A")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        GallerySectionLabel("Ask History (${uiState.askAiHistory.size})")
+                        TextButton(onClick = { confirmClearHistory = true }) {
+                            Text("Clear All", style = MaterialTheme.typography.labelSmall, color = SecondMindColors.MutedText)
+                        }
+                    }
+                    if (uiState.askAiHistory.size >= 3) {
+                        OutlinedTextField(
+                            value = historySearchQuery,
+                            onValueChange = { historySearchQuery = it },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp),
+                            shape = RoundedCornerShape(50),
+                            colors = galleryTextFieldColors(),
+                            placeholder = { Text("Search past questions & answers…", maxLines = 1) },
+                            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                            trailingIcon = {
+                                if (historySearchQuery.isNotEmpty()) {
+                                    IconButton(onClick = { historySearchQuery = "" }) {
+                                        Icon(Icons.Default.Close, contentDescription = "Clear")
+                                    }
+                                }
+                            },
+                            singleLine = true
+                        )
+                    }
                 }
-                items(uiState.askAiHistory, key = { it.queryId }) { item ->
+                items(filteredHistory, key = { it.queryId }) { item ->
+                    val isExpanded = expandedHistoryId == item.queryId
+                    val citedMemIds = remember(item.citedMemoryIdsJson) { decodeJsonStringList(item.citedMemoryIdsJson) }
+                    val citedTrIds = remember(item.citedTranscriptIdsJson) { decodeJsonStringList(item.citedTranscriptIdsJson) }
                     MindSurfaceCard {
-                        Text(
-                            "${formatter.format(Date(item.createdAtMs))} • ${item.providerUsed}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = SecondMindColors.CyanAccent
-                        )
-                        Text(
-                            item.question,
-                            fontWeight = FontWeight.SemiBold,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = SecondMindColors.PrimaryInk
-                        )
-                        MarkdownText(
-                            text = item.answer,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = SecondMindColors.SecondaryInk
-                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { expandedHistoryId = if (isExpanded) null else item.queryId },
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    formatter.format(Date(item.createdAtMs)),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SecondMindColors.MutedText
+                                )
+                                Text(
+                                    item.question,
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = SecondMindColors.PrimaryInk
+                                )
+                            }
+                            Icon(
+                                imageVector = if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = null,
+                                tint = SecondMindColors.MutedText
+                            )
+                        }
+                        if (isExpanded) {
+                            SelectionContainer {
+                                MarkdownText(
+                                    text = item.answer,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = SecondMindColors.SecondaryInk
+                                )
+                            }
+                            if (citedMemIds.isNotEmpty() || citedTrIds.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    citedMemIds.take(4).forEach { mid ->
+                                        val label = memoryById[mid]?.title?.take(26) ?: "Vault Memory"
+                                        SoftPillButton(
+                                            text = label,
+                                            compact = true,
+                                            containerColor = SecondMindColors.BlueSoftContainer,
+                                            contentColor = SecondMindColors.CyanAccent,
+                                            onClick = { onInspectMemoryInVault(mid) }
+                                        )
+                                    }
+                                    citedTrIds.filter { it in uiState.spokenTranscriptIds }.take(4).forEachIndexed { idx, tid ->
+                                        SoftPillButton(
+                                            text = "Audio Clip ${idx + 1}",
+                                            compact = true,
+                                            containerColor = SecondMindColors.CardElevated,
+                                            contentColor = SecondMindColors.PrimaryInk,
+                                            onClick = { onInspectSourceTranscript(tid) }
+                                        )
+                                    }
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                SoftPillButton(
+                                    text = "Ask Follow-Up",
+                                    compact = true,
+                                    onClick = {
+                                        questionText = "Regarding \"${item.question.take(42)}\": "
+                                    }
+                                )
+                                SoftPillButton(
+                                    text = "Copy",
+                                    icon = Icons.Default.ContentCopy,
+                                    compact = true,
+                                    onClick = {
+                                        copyTextToClipboard(context, "Sunbo Q&A", "${item.question}\n\n${item.answer}")
+                                        feedbackToast = "Copied Q&A."
+                                    }
+                                )
+                                SoftPillButton(
+                                    text = "Delete",
+                                    icon = Icons.Default.DeleteOutline,
+                                    compact = true,
+                                    containerColor = SecondMindColors.HeroCoralSoft,
+                                    contentColor = SecondMindColors.CoralAlert,
+                                    onClick = { onDeleteAskHistoryItem(item.queryId) }
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = item.answer.replace("\n", " "),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SecondMindColors.SecondaryInk,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }
         }
 
-        // Docked white bottom prompt strip + pill composer (always reachable above keyboard)
-        Surface(
-            color = SecondMindColors.TopBarSurface
-        ) {
+        // Thumb-friendly bottom composer with voice dictation + send/stop
+        Surface(color = SecondMindColors.TopBarSurface) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 HorizontalDivider(thickness = 0.75.dp, color = SecondMindColors.HairlineBorder)
-                Column(
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    val promptChipColors = galleryFilterChipColors(onWhiteCard = true)
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    IconButton(
+                        onClick = {
+                            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                                putExtra(RecognizerIntent.EXTRA_PROMPT, "Ask Sunbo anything…")
+                            }
+                            runCatching { voiceAskLauncher.launch(intent) }
+                        },
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(CircleShape)
+                            .background(SecondMindColors.CardElevated)
                     ) {
-                        quickPrompts.forEach { prompt ->
-                            FilterChip(
-                                selected = false,
-                                onClick = {
-                                    if (!uiState.memoryStatus.isAnswering) {
-                                        onAskQuestion(prompt)
-                                        focusManager.clearFocus()
-                                    }
-                                },
-                                colors = promptChipColors,
-                                border = null,
-                                shape = RoundedCornerShape(50),
-                                label = { Text(prompt, style = MaterialTheme.typography.labelSmall, maxLines = 1) }
+                        Icon(
+                            Icons.Default.Mic,
+                            contentDescription = "Voice Ask",
+                            tint = SecondMindColors.HeroCoral,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    OutlinedTextField(
+                        value = questionText,
+                        onValueChange = { questionText = it },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(24.dp),
+                        colors = galleryTextFieldColors(containerColor = SecondMindColors.CardElevated),
+                        placeholder = {
+                            Text(
+                                if (hasActiveThread) "Ask a follow-up question…" else "Ask your 2nd Mind anything…",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        maxLines = 3,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        keyboardActions = KeyboardActions(onSend = { submitQuestion() })
+                    )
+                    val canSend = questionText.isNotBlank() && !uiState.memoryStatus.isAnswering
+                    Box(
+                        modifier = Modifier
+                            .size(46.dp)
+                            .clip(CircleShape)
+                            .background(if (canSend) SecondMindColors.HeroCoral else SecondMindColors.CardElevated),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        IconButton(
+                            onClick = submitQuestion,
+                            enabled = canSend
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.Send,
+                                contentDescription = "Send question",
+                                tint = if (canSend) Color.White else SecondMindColors.MutedText
                             )
                         }
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = questionText,
-                            onValueChange = { questionText = it },
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(24.dp),
-                            colors = galleryTextFieldColors(containerColor = SecondMindColors.CardElevated),
-                            placeholder = {
-                                Text(
-                                    "Ask about talks, promises, ideas...",
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            },
-                            maxLines = 3,
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                            keyboardActions = KeyboardActions(onSend = { submitQuestion() })
-                        )
-                        val canSend = questionText.isNotBlank() && !uiState.memoryStatus.isAnswering
-                        Box(
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clip(CircleShape)
-                                .background(if (canSend) SecondMindColors.HeroCoral else SecondMindColors.CardElevated),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            IconButton(
-                                onClick = submitQuestion,
-                                enabled = canSend
-                            ) {
-                                Icon(
-                                    Icons.AutoMirrored.Filled.Send,
-                                    contentDescription = "Send question",
-                                    tint = if (canSend) Color.White else SecondMindColors.MutedText
-                                )
+                }
+            }
+        }
+    }
+
+    if (confirmClearHistory) {
+        AlertDialog(
+            onDismissRequest = { confirmClearHistory = false },
+            containerColor = SecondMindColors.CardSurface,
+            title = { Text("Clear all Ask history?") },
+            text = { Text("This permanently deletes past Q&A entries from your Vault while keeping all transcripts, memories, and tasks intact.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmClearHistory = false
+                    onClearAskHistory()
+                }) { Text("Clear History", color = SecondMindColors.CoralAlert) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearHistory = false }) { Text("Cancel") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun AskAnswerExecutiveCard(
+    latest: AskAiAnswer,
+    spokenTranscriptIds: Set<String>,
+    onInspectSourceTranscript: (String) -> Unit,
+    onInspectMemoryInVault: (String) -> Unit,
+    onFollowUpClick: (String) -> Unit,
+    onCopy: () -> Unit,
+    onShare: () -> Unit,
+    onSaveToVault: () -> Unit,
+    onCreateTask: () -> Unit
+) {
+    MindSurfaceCard(
+        containerColor = SecondMindColors.CardSurface,
+        borderColor = SecondMindColors.CyanAccent.copy(alpha = 0.3f)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            StatusPill(
+                label = "Grounded Answer",
+                dotColor = SecondMindColors.EmeraldPrivacy,
+                containerColor = SecondMindColors.EmeraldContainer
+            )
+            if (latest.citedSources.isNotEmpty()) {
+                Text(
+                    "${latest.citedSources.size} cited source(s)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SecondMindColors.MutedText
+                )
+            }
+        }
+        Text(
+            text = latest.question,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            color = SecondMindColors.PrimaryInk
+        )
+        SelectionContainer {
+            MarkdownText(
+                text = latest.answer,
+                style = MaterialTheme.typography.bodyMedium,
+                color = SecondMindColors.SecondaryInk
+            )
+        }
+
+        // 1-Tap Executive Action Row
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            SoftPillButton(
+                text = "Copy",
+                icon = Icons.Default.ContentCopy,
+                compact = true,
+                onClick = onCopy
+            )
+            SoftPillButton(
+                text = "Share",
+                icon = Icons.Default.Share,
+                compact = true,
+                onClick = onShare
+            )
+            SoftPillButton(
+                text = "Save to Vault",
+                icon = Icons.Default.BookmarkAdd,
+                compact = true,
+                onClick = onSaveToVault
+            )
+            SoftPillButton(
+                text = "+ Task",
+                icon = Icons.Default.AddTask,
+                compact = true,
+                onClick = onCreateTask
+            )
+        }
+
+        if (latest.citedSources.isNotEmpty()) {
+            HorizontalDivider(thickness = 0.5.dp, color = SecondMindColors.HairlineBorder)
+            Text(
+                "Verified Sources",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = SecondMindColors.MutedText
+            )
+            latest.citedSources.forEach { src ->
+                val isSpokenClip = src.transcriptId in spokenTranscriptIds
+                val canOpenVaultMem = !isSpokenClip && !src.memoryId.isNullOrBlank()
+                val canOpen = isSpokenClip || canOpenVaultMem
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(enabled = canOpen) {
+                            if (isSpokenClip) {
+                                onInspectSourceTranscript(src.transcriptId)
+                            } else if (!src.memoryId.isNullOrBlank()) {
+                                onInspectMemoryInVault(src.memoryId)
                             }
+                        },
+                    shape = RoundedCornerShape(14.dp),
+                    color = SecondMindColors.CardElevated
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = SecondMindColors.CyanAccent
+                        ) {
+                            Text(
+                                text = src.citationTag,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            val typeTag = when {
+                                isSpokenClip -> "Audio Transcript • ${src.formattedTime}"
+                                canOpenVaultMem -> "${src.category?.name?.let(::formatHumanEnum) ?: "Vault Note"} • ${src.formattedTime}"
+                                else -> "${src.category?.name?.let(::formatHumanEnum) ?: "Task"} • ${src.formattedTime}"
+                            }
+                            Text(
+                                text = typeTag,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (canOpen) SecondMindColors.CyanAccent else SecondMindColors.MutedText
+                            )
+                            Text(
+                                text = src.text,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SecondMindColors.SecondaryInk,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (latest.followUpSuggestions.isNotEmpty()) {
+            Text(
+                "Suggested Follow-Ups",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = SecondMindColors.MutedText
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                latest.followUpSuggestions.forEach { suggestion ->
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onFollowUpClick(suggestion) },
+                        shape = RoundedCornerShape(12.dp),
+                        color = SecondMindColors.BlueSoftContainer.copy(alpha = 0.65f)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = suggestion,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = SecondMindColors.PrimaryInk,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Icon(
+                                Icons.AutoMirrored.Filled.Send,
+                                contentDescription = null,
+                                tint = SecondMindColors.CyanAccent,
+                                modifier = Modifier.size(14.dp)
+                            )
                         }
                     }
                 }
@@ -604,7 +1119,11 @@ fun MemoryHubTab(
     onEditTask: (TaskReminderEntity, String, String, String?, Int) -> Unit,
     onShowUndoSnackbar: (String, () -> Unit) -> Unit,
     onInspectSourceTranscript: (String) -> Unit,
-    onOpenAudioStorage: () -> Unit
+    onOpenAudioStorage: () -> Unit,
+    onDeleteSummary: (String) -> Unit = {},
+    onAskAboutContext: (String) -> Unit = {},
+    highlightedMemoryId: String? = null,
+    onClearHighlightedMemory: () -> Unit = {}
 ) {
     var showCaptureDialog by remember { mutableStateOf(false) }
     var editingMemory by remember { mutableStateOf<MemoryItemEntity?>(null) }
@@ -678,7 +1197,10 @@ fun MemoryHubTab(
                 onDeletePermanently = onDeleteMemoryPermanently,
                 onPromoteToTask = onPromoteMemoryToTask,
                 onInspectSourceTranscript = onInspectSourceTranscript,
-                onOpenCaptureDialog = { showCaptureDialog = true }
+                onOpenCaptureDialog = { showCaptureDialog = true },
+                onAskAboutContext = onAskAboutContext,
+                highlightedMemoryId = highlightedMemoryId,
+                onClearHighlightedMemory = onClearHighlightedMemory
             )
             1 -> InsightsSubTab(
                 uiState = uiState,
@@ -693,11 +1215,27 @@ fun MemoryHubTab(
                     onEntityFilterChange(entityName)
                     onSelectSubTab(0)
                 },
+                onOpenTasksJump = { onSelectSubTab(3) },
                 onOpenAudioStorage = onOpenAudioStorage
             )
             2 -> SummariesSubTab(
                 uiState = uiState,
-                onGenerateSummary = onGenerateSummary
+                onGenerateSummary = onGenerateSummary,
+                onDeleteSummary = onDeleteSummary,
+                onCreateTaskFromDigest = { taskText ->
+                    onCreateManualTask(taskText.take(96), "From Sunbo Digest", null, 1)
+                    onShowUndoSnackbar("Added to Open Tasks") {}
+                },
+                onPinDecisionToVault = { decisionText ->
+                    onCaptureManualMemory(
+                        decisionText.take(60),
+                        decisionText,
+                        MemoryCategory.DECISION,
+                        true,
+                        false
+                    )
+                    onShowUndoSnackbar("Pinned decision to Vault") {}
+                }
             )
             3 -> TasksAndRemindersSubTab(
                 uiState = uiState,
@@ -750,12 +1288,34 @@ private fun MemoryVaultSubTab(
     onDeletePermanently: (String) -> Unit,
     onPromoteToTask: (MemoryItemEntity) -> Unit,
     onInspectSourceTranscript: (String) -> Unit,
-    onOpenCaptureDialog: () -> Unit
+    onOpenCaptureDialog: () -> Unit,
+    onAskAboutContext: (String) -> Unit,
+    highlightedMemoryId: String?,
+    onClearHighlightedMemory: () -> Unit
 ) {
     val formatter = remember { SimpleDateFormat("MMM dd, HH:mm", Locale.getDefault()) }
     val focusManager = LocalFocusManager.current
     var pendingDeleteMemory by remember { mutableStateOf<MemoryItemEntity?>(null) }
     val chipColors = galleryFilterChipColors(onWhiteCard = false)
+    val nowMs = remember(uiState.filteredMemories.size) { System.currentTimeMillis() }
+
+    val groupedMemories = remember(uiState.filteredMemories, highlightedMemoryId, nowMs) {
+        val sorted = if (highlightedMemoryId != null) {
+            uiState.filteredMemories.sortedByDescending { it.memoryId == highlightedMemoryId }
+        } else {
+            uiState.filteredMemories
+        }
+        val sections = linkedMapOf<String, MutableList<MemoryItemEntity>>()
+        for (m in sorted) {
+            val bucket = when {
+                m.memoryId == highlightedMemoryId -> "Cited Memory"
+                m.isPinned && uiState.memoryVaultFilter == MemoryVaultFilter.ACTIVE -> "Pinned"
+                else -> temporalBucketLabel(m.sourceTimestampMs, nowMs)
+            }
+            sections.getOrPut(bucket) { mutableListOf() }.add(m)
+        }
+        sections
+    }
 
     LazyColumn(
         state = listState,
@@ -769,7 +1329,7 @@ private fun MemoryVaultSubTab(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(50),
                 colors = galleryTextFieldColors(),
-                placeholder = { Text("Search memories & topics...", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                placeholder = { Text("Search memories, people, decisions…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                 trailingIcon = {
                     if (uiState.memorySearchQuery.isNotEmpty()) {
@@ -829,22 +1389,7 @@ private fun MemoryVaultSubTab(
                         colors = chipColors,
                         border = null,
                         shape = RoundedCornerShape(50),
-                        label = { Text(cat.name.replace('_', ' '), style = MaterialTheme.typography.labelSmall, maxLines = 1) }
-                    )
-                }
-            }
-
-            uiState.selectedEntityFilter?.let { ent ->
-                Row(
-                    modifier = Modifier.padding(top = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    StatusPill(
-                        label = "Topic: $ent (tap to clear)",
-                        dotColor = SecondMindColors.VioletAi,
-                        containerColor = SecondMindColors.VioletContainer,
-                        onClick = { onEntityFilterChange(null) }
+                        label = { Text(formatHumanEnum(cat.name), style = MaterialTheme.typography.labelSmall, maxLines = 1) }
                     )
                 }
             }
@@ -867,6 +1412,13 @@ private fun MemoryVaultSubTab(
                     containerColor = SecondMindColors.CardElevated,
                     onClick = onRetryFailedExtraction
                 )
+                if (highlightedMemoryId != null) {
+                    SoftPillButton(
+                        text = "Clear Highlight",
+                        compact = true,
+                        onClick = onClearHighlightedMemory
+                    )
+                }
             }
             if (uiState.memoryStatus.isExtracting) {
                 LinearProgressIndicator(
@@ -886,14 +1438,74 @@ private fun MemoryVaultSubTab(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    uiState.topEntities.take(10).forEach { entity ->
+                    uiState.topEntities.take(12).forEach { entity ->
+                        val prefix = when (entity.entityType) {
+                            EntityNodeType.PERSON -> "@"
+                            EntityNodeType.PROJECT -> "★ "
+                            EntityNodeType.ORGANIZATION -> "◆ "
+                            else -> "#"
+                        }
                         FilterChip(
-                            selected = uiState.selectedEntityFilter == entity.name,
+                            selected = uiState.selectedEntityFilter.equals(entity.name, ignoreCase = true),
                             onClick = { onEntityFilterChange(entity.name) },
                             colors = chipColors,
                             border = null,
                             shape = RoundedCornerShape(50),
-                            label = { Text("${entity.name} (${entity.mentionCount})", style = MaterialTheme.typography.labelSmall) }
+                            label = { Text("$prefix${entity.name} (${entity.mentionCount})", style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
+            }
+        }
+
+        // Executive Person / Project / Organization Dossier Card when an entity is selected
+        uiState.selectedEntityFilter?.let { ent ->
+            item(key = "dossier-$ent") {
+                val entNode = uiState.topEntities.firstOrNull { it.name.equals(ent, ignoreCase = true) }
+                val relatedTasksCount = uiState.tasks.count {
+                    it.status == TaskReminderStatus.OPEN &&
+                        (it.title.contains(ent, ignoreCase = true) || it.notes.contains(ent, ignoreCase = true))
+                }
+                val decisionsCount = uiState.filteredMemories.count { it.category == MemoryCategory.DECISION }
+                MindSurfaceCard(
+                    containerColor = SecondMindColors.CardSurface,
+                    borderColor = SecondMindColors.VioletAi.copy(alpha = 0.45f)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        StatusPill(
+                            label = "${entNode?.entityType?.name?.let(::formatHumanEnum) ?: "Entity"} Dossier",
+                            dotColor = SecondMindColors.VioletAi,
+                            containerColor = SecondMindColors.VioletContainer
+                        )
+                        TextButton(onClick = { onEntityFilterChange(null) }) {
+                            Text("Close", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                    Text(
+                        text = ent,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = SecondMindColors.PrimaryInk
+                    )
+                    Text(
+                        text = "${uiState.filteredMemories.size} memory mention(s) • $relatedTasksCount open commitment(s) • $decisionsCount decision(s)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SecondMindColors.SecondaryInk
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SoftPillButton(
+                            text = "Brief me on $ent",
+                            icon = Icons.Default.AutoAwesome,
+                            compact = true,
+                            containerColor = SecondMindColors.PrimaryInk,
+                            contentColor = Color.White,
+                            onClick = {
+                                onAskAboutContext("Give me a concise executive pre-meeting brief on $ent: recent discussions, key decisions, and open commitments.")
+                            }
                         )
                     }
                 }
@@ -911,7 +1523,7 @@ private fun MemoryVaultSubTab(
                             hasActiveFilter -> "No memories match the active search or filter."
                             uiState.memoryVaultFilter == MemoryVaultFilter.PINNED -> "No pinned memories yet. Tap the pin icon on any key decision, idea, or fact to keep it at the top of your 2nd Mind."
                             uiState.memoryVaultFilter == MemoryVaultFilter.ARCHIVED -> "No archived memories."
-                            else -> "No memories yet. Sync speech from your Secondary Recorder or capture a quick note."
+                            else -> "No memories yet. Speak near your recorder or capture a quick thought."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = SecondMindColors.SecondaryInk
@@ -939,134 +1551,176 @@ private fun MemoryVaultSubTab(
                 }
             }
         } else {
-            items(uiState.filteredMemories, key = { it.memoryId }) { mem ->
-                val accent = categoryAccentColor(mem.category)
-                MindSurfaceCard(
-                    borderColor = if (mem.isPinned) SecondMindColors.StarGold else SecondMindColors.HairlineBorder
-                ) {
-                    if (mem.isPinned) {
-                        StarEyebrowBadge(label = "Pinned in 2nd Mind")
+            groupedMemories.forEach { (sectionTitle, sectionItems) ->
+                item(key = "sec-$sectionTitle") {
+                    GallerySectionLabel("$sectionTitle (${sectionItems.size})")
+                }
+                items(sectionItems, key = { it.memoryId }) { mem ->
+                    val accent = categoryAccentColor(mem.category)
+                    val isHighlighted = mem.memoryId == highlightedMemoryId
+                    val entityTags = remember(mem.entitiesCsv) {
+                        mem.entitiesCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() }
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            modifier = Modifier.weight(1f),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            StatusPill(
-                                label = mem.category.name.replace('_', ' '),
-                                dotColor = accent,
-                                containerColor = SecondMindColors.CardElevated
-                            )
-                            Text(
-                                formatter.format(Date(mem.sourceTimestampMs)),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = SecondMindColors.MutedText,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                    MindSurfaceCard(
+                        borderColor = when {
+                            isHighlighted -> SecondMindColors.CyanAccent
+                            mem.isPinned -> SecondMindColors.StarGold
+                            else -> SecondMindColors.HairlineBorder
                         }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = when (mem.certaintyLevel) {
-                                    CertaintyLevel.EXPLICIT -> "Verified ${(mem.confidence * 100).toInt()}%"
-                                    CertaintyLevel.INFERRED_MEDIUM -> "Inferred ${(mem.confidence * 100).toInt()}%"
-                                    CertaintyLevel.UNCERTAIN -> "Uncertain ${(mem.confidence * 100).toInt()}%"
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (mem.certaintyLevel == CertaintyLevel.UNCERTAIN) SecondMindColors.CoralAlert else SecondMindColors.MutedText,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                            if (!mem.isArchived) {
-                                IconButton(
-                                    onClick = { onTogglePin(mem.memoryId, mem.isPinned) },
-                                    modifier = Modifier.size(44.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = if (mem.isPinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
-                                        contentDescription = if (mem.isPinned) "Unpin memory" else "Pin memory",
-                                        tint = if (mem.isPinned) SecondMindColors.AmberHighlight else SecondMindColors.MutedText,
-                                        modifier = Modifier.size(18.dp)
-                                    )
+                    ) {
+                        if (isHighlighted) {
+                            StarEyebrowBadge(label = "Cited Source in Ask Sunbo")
+                        } else if (mem.isPinned) {
+                            StarEyebrowBadge(label = "Pinned in 2nd Mind")
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                StatusPill(
+                                    label = formatHumanEnum(mem.category.name),
+                                    dotColor = accent,
+                                    containerColor = SecondMindColors.CardElevated
+                                )
+                                Text(
+                                    formatter.format(Date(mem.sourceTimestampMs)),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SecondMindColors.MutedText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = when (mem.certaintyLevel) {
+                                        CertaintyLevel.EXPLICIT -> "Verified"
+                                        CertaintyLevel.INFERRED_MEDIUM -> "Inferred"
+                                        CertaintyLevel.UNCERTAIN -> "Uncertain"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (mem.certaintyLevel == CertaintyLevel.UNCERTAIN) SecondMindColors.CoralAlert else SecondMindColors.MutedText,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                                if (!mem.isArchived) {
+                                    IconButton(
+                                        onClick = { onTogglePin(mem.memoryId, mem.isPinned) },
+                                        modifier = Modifier.size(40.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (mem.isPinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
+                                            contentDescription = if (mem.isPinned) "Unpin memory" else "Pin memory",
+                                            tint = if (mem.isPinned) SecondMindColors.AmberHighlight else SecondMindColors.MutedText,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    Text(
-                        mem.title,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = SecondMindColors.PrimaryInk
-                    )
-                    Text(
-                        mem.content,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = SecondMindColors.SecondaryInk
-                    )
-
-                    if (mem.entitiesCsv.isNotBlank()) {
                         Text(
-                            "Topics: ${mem.entitiesCsv}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = SecondMindColors.CyanAccent
+                            mem.title,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = SecondMindColors.PrimaryInk
                         )
-                    }
+                        if (!mem.content.equals(mem.title, ignoreCase = true)) {
+                            Text(
+                                mem.content,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SecondMindColors.SecondaryInk
+                            )
+                        }
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (!mem.isArchived) {
-                            SoftPillButton(
-                                text = "Edit",
-                                icon = Icons.Default.Edit,
-                                compact = true,
-                                onClick = { onEditClick(mem) }
-                            )
-                            SoftPillButton(
-                                text = "+Task",
-                                icon = Icons.Default.AddTask,
-                                compact = true,
-                                onClick = { onPromoteToTask(mem) }
-                            )
-                            if (mem.sessionId != "manual_notes" && mem.sourceTranscriptId in uiState.spokenTranscriptIds) {
+                        if (entityTags.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                entityTags.take(6).forEach { tag ->
+                                    Surface(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(50))
+                                            .clickable { onEntityFilterChange(tag) },
+                                        shape = RoundedCornerShape(50),
+                                        color = SecondMindColors.BlueSoftContainer
+                                    ) {
+                                        Text(
+                                            text = "#$tag",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Medium,
+                                            color = SecondMindColors.CyanAccent,
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (!mem.isArchived) {
                                 SoftPillButton(
-                                    text = "Source",
+                                    text = "Ask",
+                                    icon = Icons.Default.AutoAwesome,
                                     compact = true,
-                                    containerColor = SecondMindColors.BlueSoftContainer,
-                                    contentColor = SecondMindColors.CyanAccent,
-                                    onClick = { onInspectSourceTranscript(mem.sourceTranscriptId) }
+                                    onClick = {
+                                        onAskAboutContext("Regarding \"${mem.title}\": summarize related context, decisions, and next steps.")
+                                    }
+                                )
+                                SoftPillButton(
+                                    text = "+Task",
+                                    icon = Icons.Default.AddTask,
+                                    compact = true,
+                                    onClick = { onPromoteToTask(mem) }
+                                )
+                                SoftPillButton(
+                                    text = "Edit",
+                                    icon = Icons.Default.Edit,
+                                    compact = true,
+                                    onClick = { onEditClick(mem) }
+                                )
+                                if (mem.sessionId != "manual_notes" && mem.sourceTranscriptId in uiState.spokenTranscriptIds) {
+                                    SoftPillButton(
+                                        text = "Clip",
+                                        compact = true,
+                                        containerColor = SecondMindColors.BlueSoftContainer,
+                                        contentColor = SecondMindColors.CyanAccent,
+                                        onClick = { onInspectSourceTranscript(mem.sourceTranscriptId) }
+                                    )
+                                }
+                                TextButton(onClick = { onArchiveMemory(mem.memoryId) }) {
+                                    Icon(Icons.Outlined.Archive, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Archive", style = MaterialTheme.typography.labelSmall)
+                                }
+                            } else {
+                                SoftPillButton(
+                                    text = "Restore",
+                                    icon = Icons.Default.Restore,
+                                    compact = true,
+                                    onClick = { onRestoreMemory(mem.memoryId) }
+                                )
+                                SoftPillButton(
+                                    text = "Delete",
+                                    icon = Icons.Default.Delete,
+                                    compact = true,
+                                    containerColor = SecondMindColors.HeroCoralSoft,
+                                    contentColor = SecondMindColors.CoralAlert,
+                                    onClick = { pendingDeleteMemory = mem }
                                 )
                             }
-                            TextButton(onClick = { onArchiveMemory(mem.memoryId) }) {
-                                Icon(Icons.Outlined.Archive, contentDescription = null, modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Archive", style = MaterialTheme.typography.labelSmall)
-                            }
-                        } else {
-                            SoftPillButton(
-                                text = "Restore",
-                                icon = Icons.Default.Restore,
-                                compact = true,
-                                onClick = { onRestoreMemory(mem.memoryId) }
-                            )
-                            SoftPillButton(
-                                text = "Delete",
-                                icon = Icons.Default.Delete,
-                                compact = true,
-                                containerColor = SecondMindColors.HeroCoralSoft,
-                                contentColor = SecondMindColors.CoralAlert,
-                                onClick = { pendingDeleteMemory = mem }
-                            )
                         }
                     }
                 }
@@ -1099,49 +1753,87 @@ private fun InsightsSubTab(
     onGenerateBrief: () -> Unit,
     onSelectCategoryJump: (MemoryCategory) -> Unit,
     onSelectEntityJump: (String) -> Unit,
+    onOpenTasksJump: () -> Unit,
     onOpenAudioStorage: () -> Unit
 ) {
     val ins = uiState.insights
+    val context = LocalContext.current
     val cardChipColors = galleryFilterChipColors(onWhiteCard = true)
+    val nowMs = remember(uiState.tasks.size) { System.currentTimeMillis() }
+    val overdueCount = remember(uiState.tasks, nowMs) {
+        uiState.tasks.count { it.status == TaskReminderStatus.OPEN && it.dueAtMs != null && it.dueAtMs < nowMs }
+    }
+    val highPriorityOpenCount = remember(uiState.tasks) {
+        uiState.tasks.count { it.status == TaskReminderStatus.OPEN && it.priority >= 2 }
+    }
+    val recentDecisionsCount = remember(uiState.memories) {
+        uiState.memories.count { it.category == MemoryCategory.DECISION }
+    }
 
     LazyColumn(
         contentPadding = PaddingValues(bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // 1. Executive Attention Signal Card
         item {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                MetricTile(
-                    value = "${ins.captureStreakDays}d",
-                    label = "Active Streak",
-                    accent = SecondMindColors.HeroCoral,
-                    modifier = Modifier.weight(1f)
+            MindSurfaceCard(
+                borderColor = if (overdueCount > 0) SecondMindColors.CoralAlert.copy(alpha = 0.4f) else SecondMindColors.HairlineBorder
+            ) {
+                StarEyebrowBadge(label = "Executive Signal")
+                Text(
+                    "What Needs Your Attention",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = SecondMindColors.PrimaryInk
                 )
-                MetricTile(
-                    value = formatDurationFriendly(ins.totalSpokenSeconds),
-                    label = "Total Speech",
-                    accent = SecondMindColors.CyanAccent,
-                    modifier = Modifier.weight(1f)
-                )
-                MetricTile(
-                    value = "${(ins.taskCompletionRate * 100).toInt()}%",
-                    label = "Tasks Done",
-                    accent = SecondMindColors.EmeraldPrivacy,
-                    modifier = Modifier.weight(1f)
-                )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MetricTile(
+                        value = "$overdueCount",
+                        label = "Overdue",
+                        accent = if (overdueCount > 0) SecondMindColors.CoralAlert else SecondMindColors.EmeraldPrivacy,
+                        modifier = Modifier.weight(1f)
+                    )
+                    MetricTile(
+                        value = "$highPriorityOpenCount",
+                        label = "High Priority",
+                        accent = SecondMindColors.HeroCoral,
+                        modifier = Modifier.weight(1f)
+                    )
+                    MetricTile(
+                        value = "$recentDecisionsCount",
+                        label = "Decisions",
+                        accent = SecondMindColors.CyanAccent,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SoftPillButton(
+                        text = "Triage Open Tasks (${ins.openTasksCount})",
+                        compact = true,
+                        onClick = onOpenTasksJump
+                    )
+                    if (recentDecisionsCount > 0) {
+                        SoftPillButton(
+                            text = "View Decisions",
+                            compact = true,
+                            onClick = { onSelectCategoryJump(MemoryCategory.DECISION) }
+                        )
+                    }
+                }
             }
         }
 
-        // Offline AI Productivity Brief Card
+        // 2. Persisted Executive AI Productivity Brief Card
         item {
             MindSurfaceCard {
-                StarEyebrowBadge(label = "On-device Gemma synthesis")
+                StarEyebrowBadge(label = "On-device Gemma synthesis • Persisted")
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        "Offline AI Productivity Brief",
+                        "Executive Productivity Brief",
                         modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
@@ -1177,13 +1869,83 @@ private fun InsightsSubTab(
                             color = SecondMindColors.SecondaryInk
                         )
                     }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SoftPillButton(
+                            text = "Copy",
+                            icon = Icons.Default.ContentCopy,
+                            compact = true,
+                            onClick = { copyTextToClipboard(context, "Executive Brief", briefText) }
+                        )
+                        SoftPillButton(
+                            text = "Share",
+                            icon = Icons.Default.Share,
+                            compact = true,
+                            onClick = { sharePlainText(context, "Sunbo Executive Brief", briefText) }
+                        )
+                    }
                 } else {
                     Text(
-                        "Synthesize your recent memories, open commitments, and focus themes locally on-device with zero cloud calls.",
+                        "Synthesize your focus themes, priority next actions, and open commitments locally on-device with zero cloud calls.",
                         style = MaterialTheme.typography.bodySmall,
                         color = SecondMindColors.SecondaryInk
                     )
                 }
+            }
+        }
+
+        if (ins.cleanTopEntities.isNotEmpty()) {
+            item {
+                MindSurfaceCard {
+                    Text(
+                        "Key People, Projects & Organizations",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SecondMindColors.PrimaryInk
+                    )
+                    Text(
+                        "Tap any counterparty or project to open its Dossier",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SecondMindColors.MutedText
+                    )
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        ins.cleanTopEntities.take(14).forEach { ent ->
+                            FilterChip(
+                                selected = false,
+                                onClick = { onSelectEntityJump(ent.name) },
+                                colors = cardChipColors,
+                                border = null,
+                                shape = RoundedCornerShape(50),
+                                label = { Text("${ent.name} • ${ent.mentionCount}", style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MetricTile(
+                    value = "${ins.captureStreakDays}d",
+                    label = "Active Streak",
+                    accent = SecondMindColors.HeroCoral,
+                    modifier = Modifier.weight(1f)
+                )
+                MetricTile(
+                    value = formatDurationFriendly(ins.totalSpokenSeconds),
+                    label = "Total Speech",
+                    accent = SecondMindColors.CyanAccent,
+                    modifier = Modifier.weight(1f)
+                )
+                MetricTile(
+                    value = "${(ins.taskCompletionRate * 100).toInt()}%",
+                    label = "Tasks Done",
+                    accent = SecondMindColors.EmeraldPrivacy,
+                    modifier = Modifier.weight(1f)
+                )
             }
         }
 
@@ -1202,71 +1964,10 @@ private fun InsightsSubTab(
                         fontWeight = FontWeight.SemiBold,
                         color = SecondMindColors.PrimaryInk
                     )
-                    Text(
-                        "Tap any category to filter your Vault",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = SecondMindColors.MutedText
-                    )
                     CategoryBreakdownBars(
                         shares = ins.topCategories,
                         onSelectCategory = onSelectCategoryJump
                     )
-                }
-            }
-        }
-
-        if (ins.languageBreakdown.isNotEmpty() || ins.cleanTopEntities.isNotEmpty()) {
-            item {
-                MindSurfaceCard {
-                    if (ins.languageBreakdown.isNotEmpty()) {
-                        Text(
-                            "Language Mix",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = SecondMindColors.PrimaryInk
-                        )
-                        Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            ins.languageBreakdown.forEach { lang ->
-                                StatusPill(
-                                    label = "${lang.label}: ${lang.count} (${(lang.ratio * 100).toInt()}%)",
-                                    dotColor = when (lang.code) {
-                                        "hi" -> SecondMindColors.HeroCoral
-                                        "hi-en" -> SecondMindColors.VioletAi
-                                        else -> SecondMindColors.CyanAccent
-                                    },
-                                    containerColor = SecondMindColors.CardElevated
-                                )
-                            }
-                        }
-                    }
-
-                    if (ins.cleanTopEntities.isNotEmpty()) {
-                        Text(
-                            "Recurring People & Topics",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = SecondMindColors.PrimaryInk,
-                            modifier = Modifier.padding(top = 4.dp)
-                        )
-                        Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            ins.cleanTopEntities.take(12).forEach { ent ->
-                                FilterChip(
-                                    selected = false,
-                                    onClick = { onSelectEntityJump(ent.name) },
-                                    colors = cardChipColors,
-                                    border = null,
-                                    shape = RoundedCornerShape(50),
-                                    label = { Text("${ent.name} • ${ent.mentionCount}", style = MaterialTheme.typography.labelSmall) }
-                                )
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -1301,9 +2002,13 @@ private fun InsightsSubTab(
 @Composable
 private fun SummariesSubTab(
     uiState: PrimaryUiState,
-    onGenerateSummary: (SummaryType) -> Unit
+    onGenerateSummary: (SummaryType) -> Unit,
+    onDeleteSummary: (String) -> Unit,
+    onCreateTaskFromDigest: (String) -> Unit,
+    onPinDecisionToVault: (String) -> Unit
 ) {
     val formatter = remember { SimpleDateFormat("MMM dd, HH:mm", Locale.getDefault()) }
+    val context = LocalContext.current
 
     LazyColumn(
         contentPadding = PaddingValues(bottom = 16.dp),
@@ -1312,7 +2017,7 @@ private fun SummariesSubTab(
         item {
             MindSurfaceCard {
                 Text(
-                    "Generate Offline Digest",
+                    "Synthesize Executive Digest",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = SecondMindColors.PrimaryInk
@@ -1322,7 +2027,7 @@ private fun SummariesSubTab(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     SoftPillButton(
-                        text = "Daily Digest",
+                        text = "Daily Brief",
                         compact = true,
                         enabled = !uiState.memoryStatus.isSummarizing,
                         containerColor = SecondMindColors.PrimaryInk,
@@ -1336,16 +2041,16 @@ private fun SummariesSubTab(
                         onClick = { onGenerateSummary(SummaryType.WEEKLY) }
                     )
                     SoftPillButton(
-                        text = "Conversation",
-                        compact = true,
-                        enabled = !uiState.memoryStatus.isSummarizing,
-                        onClick = { onGenerateSummary(SummaryType.CONVERSATION) }
-                    )
-                    SoftPillButton(
                         text = "Meeting",
                         compact = true,
                         enabled = !uiState.memoryStatus.isSummarizing,
                         onClick = { onGenerateSummary(SummaryType.MEETING) }
+                    )
+                    SoftPillButton(
+                        text = "Conversation",
+                        compact = true,
+                        enabled = !uiState.memoryStatus.isSummarizing,
+                        onClick = { onGenerateSummary(SummaryType.CONVERSATION) }
                     )
                 }
                 if (uiState.memoryStatus.isSummarizing) {
@@ -1364,7 +2069,7 @@ private fun SummariesSubTab(
             item {
                 MindSurfaceCard {
                     Text(
-                        "Tap Daily, Weekly, Conversation, or Meeting above to generate a source-grounded digest from your transcripts.",
+                        "Tap Daily Brief, Weekly Digest, Meeting, or Conversation above to synthesize decisions, action items, and takeaways.",
                         style = MaterialTheme.typography.bodySmall,
                         color = SecondMindColors.SecondaryInk
                     )
@@ -1372,23 +2077,134 @@ private fun SummariesSubTab(
             }
         } else {
             items(uiState.summaries, key = { it.summaryId }) { summary ->
+                val decisions = remember(summary.keyDecisionsJson) { decodeJsonStringList(summary.keyDecisionsJson) }
+                val actionItems = remember(summary.pendingTasksJson, summary.followUpsJson) {
+                    (decodeJsonStringList(summary.pendingTasksJson) + decodeJsonStringList(summary.followUpsJson)).distinct()
+                }
                 MindSurfaceCard {
-                    Text(
-                        "${formatHumanEnum(summary.summaryType.name)} • ${formatter.format(Date(summary.createdAtMs))}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = SecondMindColors.CyanAccent
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        StatusPill(
+                            label = "${formatHumanEnum(summary.summaryType.name)} • ${formatter.format(Date(summary.createdAtMs))}",
+                            dotColor = SecondMindColors.CyanAccent,
+                            containerColor = SecondMindColors.BlueSoftContainer
+                        )
+                        IconButton(
+                            onClick = { onDeleteSummary(summary.summaryId) },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.DeleteOutline,
+                                contentDescription = "Delete digest",
+                                tint = SecondMindColors.MutedText,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
                     Text(
                         summary.title,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = SecondMindColors.PrimaryInk
                     )
+
+                    if (decisions.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = SecondMindColors.EmeraldContainer.copy(alpha = 0.7f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    "Key Decisions (${decisions.size})",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = SecondMindColors.EmeraldPrivacy
+                                )
+                                decisions.take(5).forEach { dec ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            "• $dec",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = SecondMindColors.PrimaryInk,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        TextButton(onClick = { onPinDecisionToVault(dec) }) {
+                                            Text("Pin", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (actionItems.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = SecondMindColors.AmberContainer.copy(alpha = 0.75f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    "Action Items & Follow-Ups (${actionItems.size})",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = SecondMindColors.PrimaryInk
+                                )
+                                actionItems.take(6).forEach { act ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            "• $act",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = SecondMindColors.PrimaryInk,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        TextButton(onClick = { onCreateTaskFromDigest(act) }) {
+                                            Text("+Task", style = MaterialTheme.typography.labelSmall, color = SecondMindColors.HeroCoral)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     SelectionContainer {
                         MarkdownText(
                             text = summary.markdownBody,
                             style = MaterialTheme.typography.bodySmall,
                             color = SecondMindColors.SecondaryInk
+                        )
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SoftPillButton(
+                            text = "Copy",
+                            icon = Icons.Default.ContentCopy,
+                            compact = true,
+                            onClick = { copyTextToClipboard(context, summary.title, "${summary.title}\n\n${summary.markdownBody}") }
+                        )
+                        SoftPillButton(
+                            text = "Share",
+                            icon = Icons.Default.Share,
+                            compact = true,
+                            onClick = { sharePlainText(context, summary.title, "${summary.title}\n\n${summary.markdownBody}") }
                         )
                     }
                 }
@@ -1407,13 +2223,55 @@ private fun TasksAndRemindersSubTab(
     onShowUndoSnackbar: (String, () -> Unit) -> Unit,
     onInspectSourceTranscript: (String) -> Unit
 ) {
-    var showCompleted by rememberSaveable { mutableStateOf(true) }
+    var statusFilter by rememberSaveable { mutableStateOf("OPEN") }
+    var taskSearchQuery by rememberSaveable { mutableStateOf("") }
     var showNewTaskDialog by remember { mutableStateOf(false) }
     var editingTask by remember { mutableStateOf<TaskReminderEntity?>(null) }
     val chipColors = galleryFilterChipColors(onWhiteCard = false)
+    val nowMs = remember(uiState.tasks.size, statusFilter) { System.currentTimeMillis() }
 
-    val visibleTasks = remember(uiState.tasks, showCompleted) {
-        if (showCompleted) uiState.tasks else uiState.tasks.filter { it.status == TaskReminderStatus.OPEN }
+    val endOfTodayMs = remember(nowMs) {
+        Calendar.getInstance().apply {
+            timeInMillis = nowMs
+            set(Calendar.HOUR_OF_DAY, 23); set(Calendar.MINUTE, 59); set(Calendar.SECOND, 59)
+        }.timeInMillis
+    }
+
+    val filteredTasks = remember(uiState.tasks, statusFilter, taskSearchQuery) {
+        val q = taskSearchQuery.trim().lowercase()
+        uiState.tasks.filter { t ->
+            val statusOk = when (statusFilter) {
+                "OPEN" -> t.status == TaskReminderStatus.OPEN
+                "DONE" -> t.status == TaskReminderStatus.DONE
+                "DISMISSED" -> t.status == TaskReminderStatus.DISMISSED
+                else -> true
+            }
+            val queryOk = q.isEmpty() ||
+                t.title.lowercase().contains(q) ||
+                t.notes.lowercase().contains(q) ||
+                (t.dueLabel?.lowercase()?.contains(q) == true)
+            statusOk && queryOk
+        }
+    }
+
+    val groupedTasks = remember(filteredTasks, statusFilter, nowMs, endOfTodayMs) {
+        val map = linkedMapOf<String, MutableList<TaskReminderEntity>>()
+        for (t in filteredTasks) {
+            val section = if (t.status != TaskReminderStatus.OPEN) {
+                formatHumanEnum(t.status.name)
+            } else {
+                val due = t.dueAtMs
+                when {
+                    due != null && due < nowMs -> "Overdue"
+                    due != null && due <= endOfTodayMs -> "Due Today"
+                    due != null -> "Upcoming"
+                    t.priority >= 2 -> "High Priority • Unscheduled"
+                    else -> "Open Action Items"
+                }
+            }
+            map.getOrPut(section) { mutableListOf() }.add(t)
+        }
+        map
     }
 
     LazyColumn(
@@ -1421,27 +2279,53 @@ private fun TasksAndRemindersSubTab(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item {
-            Row(
+            OutlinedTextField(
+                value = taskSearchQuery,
+                onValueChange = { taskSearchQuery = it },
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                shape = RoundedCornerShape(50),
+                colors = galleryTextFieldColors(),
+                placeholder = { Text("Search commitments, people, due dates…", maxLines = 1) },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (taskSearchQuery.isNotEmpty()) {
+                        IconButton(onClick = { taskSearchQuery = "" }) {
+                            Icon(Icons.Default.Close, contentDescription = "Clear")
+                        }
+                    }
+                },
+                singleLine = true
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    "${uiState.insights.openTasksCount} open • ${uiState.insights.completedTasksCount} done",
-                    modifier = Modifier.weight(1f),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = SecondMindColors.MutedText,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                FilterChip(
-                    selected = !showCompleted,
-                    onClick = { showCompleted = !showCompleted },
-                    colors = chipColors,
-                    border = null,
-                    shape = RoundedCornerShape(50),
-                    label = { Text(if (showCompleted) "Hide Done" else "Show All", style = MaterialTheme.typography.labelSmall, maxLines = 1) }
-                )
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        "OPEN" to "Open (${uiState.insights.openTasksCount})",
+                        "DONE" to "Done (${uiState.insights.completedTasksCount})",
+                        "DISMISSED" to "Dismissed",
+                        "ALL" to "All"
+                    ).forEach { (code, label) ->
+                        FilterChip(
+                            selected = statusFilter == code,
+                            onClick = { statusFilter = code },
+                            colors = chipColors,
+                            border = null,
+                            shape = RoundedCornerShape(50),
+                            label = { Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1) }
+                        )
+                    }
+                }
                 SoftPillButton(
                     text = "Task",
                     icon = Icons.Default.Add,
@@ -1453,139 +2337,157 @@ private fun TasksAndRemindersSubTab(
             }
         }
 
-        if (visibleTasks.isEmpty()) {
+        if (filteredTasks.isEmpty()) {
             item {
                 MindSurfaceCard {
                     Text(
-                        "No tasks match this view. Speak commitments, promote any Vault memory with +Task, or tap + Task above.",
+                        if (statusFilter == "OPEN" && taskSearchQuery.isEmpty()) {
+                            "All caught up — zero open commitments pending. Tap + Task above or promote any Vault memory."
+                        } else {
+                            "No tasks match this filter."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = SecondMindColors.SecondaryInk
                     )
                 }
             }
         } else {
-            items(visibleTasks, key = { it.taskId }) { task ->
-                val isDone = task.status == TaskReminderStatus.DONE
-                val isDismissed = task.status == TaskReminderStatus.DISMISSED
-                val priorityColor = when (task.priority) {
-                    2 -> SecondMindColors.CoralAlert
-                    0 -> SecondMindColors.MutedText
-                    else -> SecondMindColors.AmberHighlight
+            groupedTasks.forEach { (sectionTitle, tasksInSection) ->
+                item(key = "tsec-$sectionTitle") {
+                    GallerySectionLabel("$sectionTitle (${tasksInSection.size})")
                 }
-                val priorityBg = when (task.priority) {
-                    2 -> SecondMindColors.HeroCoralSoft
-                    0 -> SecondMindColors.CardElevated
-                    else -> SecondMindColors.AmberContainer
-                }
-                val priorityLabel = when (task.priority) {
-                    2 -> "High"
-                    0 -> "Low"
-                    else -> "Normal"
-                }
+                items(tasksInSection, key = { it.taskId }) { task ->
+                    val isDone = task.status == TaskReminderStatus.DONE
+                    val isDismissed = task.status == TaskReminderStatus.DISMISSED
+                    val isOverdue = !isDone && !isDismissed && task.dueAtMs != null && task.dueAtMs < nowMs
+                    val priorityColor = when (task.priority) {
+                        2 -> SecondMindColors.CoralAlert
+                        0 -> SecondMindColors.MutedText
+                        else -> SecondMindColors.AmberHighlight
+                    }
+                    val priorityBg = when (task.priority) {
+                        2 -> SecondMindColors.HeroCoralSoft
+                        0 -> SecondMindColors.CardElevated
+                        else -> SecondMindColors.AmberContainer
+                    }
+                    val priorityLabel = when (task.priority) {
+                        2 -> "High"
+                        0 -> "Low"
+                        else -> "Normal"
+                    }
 
-                MindSurfaceCard(
-                    borderColor = if (!isDone && !isDismissed && task.priority == 2) SecondMindColors.CoralAlert.copy(alpha = 0.35f) else SecondMindColors.HairlineBorder
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    MindSurfaceCard(
+                        borderColor = when {
+                            isOverdue -> SecondMindColors.CoralAlert.copy(alpha = 0.55f)
+                            !isDone && !isDismissed && task.priority == 2 -> SecondMindColors.CoralAlert.copy(alpha = 0.35f)
+                            else -> SecondMindColors.HairlineBorder
+                        }
                     ) {
-                        Checkbox(
-                            checked = isDone,
-                            onCheckedChange = { checked ->
-                                val prev = task.status
-                                val next = if (checked) TaskReminderStatus.DONE else TaskReminderStatus.OPEN
-                                onUpdateTaskStatus(task.taskId, next)
-                                if (checked) {
-                                    onShowUndoSnackbar("Task marked complete") { onUpdateTaskStatus(task.taskId, prev) }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Checkbox(
+                                checked = isDone,
+                                onCheckedChange = { checked ->
+                                    val prev = task.status
+                                    val next = if (checked) TaskReminderStatus.DONE else TaskReminderStatus.OPEN
+                                    onUpdateTaskStatus(task.taskId, next)
+                                    if (checked) {
+                                        onShowUndoSnackbar("Task marked complete") { onUpdateTaskStatus(task.taskId, prev) }
+                                    }
                                 }
-                            }
-                        )
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = task.title,
-                                    fontWeight = FontWeight.SemiBold,
-                                    textDecoration = if (isDone || isDismissed) TextDecoration.LineThrough else null,
-                                    color = if (isDismissed) SecondMindColors.MutedText else SecondMindColors.PrimaryInk,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Surface(
-                                    shape = RoundedCornerShape(50),
-                                    color = if (isDismissed) SecondMindColors.CardElevated else priorityBg
+                            )
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = if (isDismissed) "Dismissed" else priorityLabel,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Medium,
-                                        color = if (isDismissed) SecondMindColors.MutedText else priorityColor,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                                        text = task.title,
+                                        fontWeight = FontWeight.SemiBold,
+                                        textDecoration = if (isDone || isDismissed) TextDecoration.LineThrough else null,
+                                        color = if (isDismissed) SecondMindColors.MutedText else SecondMindColors.PrimaryInk,
+                                        modifier = Modifier.weight(1f)
                                     )
-                                }
-                            }
-                            if (task.notes.isNotBlank()) {
-                                Text(task.notes, style = MaterialTheme.typography.bodySmall, color = SecondMindColors.SecondaryInk)
-                            }
-                            task.dueLabel?.let { due ->
-                                Text(
-                                    "Due: $due ${if (task.notificationScheduled) "• Reminder Scheduled" else ""}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = SecondMindColors.CyanAccent
-                                )
-                            }
-                            Row(
-                                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                SoftPillButton(
-                                    text = "Edit",
-                                    icon = Icons.Default.Edit,
-                                    compact = true,
-                                    onClick = { editingTask = task }
-                                )
-                                SoftPillButton(
-                                    text = "Priority",
-                                    icon = Icons.Default.Flag,
-                                    compact = true,
-                                    onClick = { onUpdateTaskPriority(task.taskId, (task.priority + 1) % 3) }
-                                )
-                                if (task.sourceTranscriptId in uiState.spokenTranscriptIds) {
-                                    SoftPillButton(
-                                        text = "Source",
-                                        compact = true,
-                                        containerColor = SecondMindColors.BlueSoftContainer,
-                                        contentColor = SecondMindColors.CyanAccent,
-                                        onClick = { onInspectSourceTranscript(task.sourceTranscriptId) }
-                                    )
-                                }
-                                if (!isDismissed) {
-                                    TextButton(onClick = {
-                                        val prev = task.status
-                                        onUpdateTaskStatus(task.taskId, TaskReminderStatus.DISMISSED)
-                                        onShowUndoSnackbar("Task dismissed") { onUpdateTaskStatus(task.taskId, prev) }
-                                    }) {
-                                        Text("Dismiss", style = MaterialTheme.typography.labelSmall, color = SecondMindColors.MutedText)
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        color = if (isDismissed) SecondMindColors.CardElevated else priorityBg
+                                    ) {
+                                        Text(
+                                            text = if (isDismissed) "Dismissed" else priorityLabel,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Medium,
+                                            color = if (isDismissed) SecondMindColors.MutedText else priorityColor,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                                        )
                                     }
-                                } else {
-                                    SoftPillButton(
-                                        text = "Reopen",
-                                        icon = Icons.Default.Restore,
-                                        compact = true,
-                                        onClick = { onUpdateTaskStatus(task.taskId, TaskReminderStatus.OPEN) }
+                                }
+                                if (task.notes.isNotBlank() && !task.notes.equals(task.title, ignoreCase = true)) {
+                                    Text(task.notes, style = MaterialTheme.typography.bodySmall, color = SecondMindColors.SecondaryInk)
+                                }
+                                val displayDue = task.dueAtMs?.let { DueTimeParser.formatFriendlyDue(it, nowMs) } ?: task.dueLabel
+                                if (!displayDue.isNullOrBlank()) {
+                                    val duePrefix = if (isOverdue) "Overdue • " else "Due: "
+                                    val schedSuffix = if (!isDone && !isDismissed && task.dueAtMs != null && task.dueAtMs > nowMs) " • Reminder Active" else ""
+                                    Text(
+                                        "$duePrefix$displayDue$schedSuffix",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = if (isOverdue) FontWeight.Bold else FontWeight.Normal,
+                                        color = if (isOverdue) SecondMindColors.CoralAlert else SecondMindColors.CyanAccent
                                     )
                                 }
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    SoftPillButton(
+                                        text = "Edit",
+                                        icon = Icons.Default.Edit,
+                                        compact = true,
+                                        onClick = { editingTask = task }
+                                    )
+                                    SoftPillButton(
+                                        text = "Priority",
+                                        icon = Icons.Default.Flag,
+                                        compact = true,
+                                        onClick = { onUpdateTaskPriority(task.taskId, (task.priority + 1) % 3) }
+                                    )
+                                    if (task.sourceTranscriptId in uiState.spokenTranscriptIds) {
+                                        SoftPillButton(
+                                            text = "Source",
+                                            compact = true,
+                                            containerColor = SecondMindColors.BlueSoftContainer,
+                                            contentColor = SecondMindColors.CyanAccent,
+                                            onClick = { onInspectSourceTranscript(task.sourceTranscriptId) }
+                                        )
+                                    }
+                                    if (!isDismissed) {
+                                        TextButton(onClick = {
+                                            val prev = task.status
+                                            onUpdateTaskStatus(task.taskId, TaskReminderStatus.DISMISSED)
+                                            onShowUndoSnackbar("Task dismissed") { onUpdateTaskStatus(task.taskId, prev) }
+                                        }) {
+                                            Text("Dismiss", style = MaterialTheme.typography.labelSmall, color = SecondMindColors.MutedText)
+                                        }
+                                    } else {
+                                        SoftPillButton(
+                                            text = "Reopen",
+                                            icon = Icons.Default.Restore,
+                                            compact = true,
+                                            onClick = { onUpdateTaskStatus(task.taskId, TaskReminderStatus.OPEN) }
+                                        )
+                                    }
+                                }
                             }
-                        }
-                        if (isDone) {
-                            Icon(Icons.Default.CheckCircle, contentDescription = "Completed", tint = SecondMindColors.EmeraldPrivacy)
+                            if (isDone) {
+                                Icon(Icons.Default.CheckCircle, contentDescription = "Completed", tint = SecondMindColors.EmeraldPrivacy)
+                            }
                         }
                     }
                 }

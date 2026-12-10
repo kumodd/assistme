@@ -73,7 +73,7 @@ class MemoryEngineTest {
         })
         assertTrue("Should extract decision", enDrafts.any { it.category == MemoryCategory.DECISION })
         assertTrue("Should extract idea", enDrafts.any { it.category == MemoryCategory.IDEA })
-        assertTrue("Should infer tomorrow due date", enDrafts.any { it.dueLabel == "Tomorrow 10:00" && it.dueAtMs != null })
+        assertTrue("Should infer tomorrow due date", enDrafts.any { it.dueLabel?.startsWith("Tomorrow 10:00") == true && it.dueAtMs != null })
         assertTrue("Should extract Rahul Verma entity", enDrafts.any { d -> d.entities.any { it.name.contains("Rahul") } })
         assertTrue("Heuristic extractor must not overclaim EXPLICIT certainty", enDrafts.none { it.certaintyLevel == CertaintyLevel.EXPLICIT })
 
@@ -83,7 +83,7 @@ class MemoryEngineTest {
             timestampMs = baseTs
         ).getOrThrow()
         assertTrue("Should extract Hindi task/deadline", hiDrafts.isNotEmpty())
-        assertTrue("Should infer Hindi tomorrow due label", hiDrafts.any { it.dueLabel == "Tomorrow 10:00" })
+        assertTrue("Should infer Hindi tomorrow due label", hiDrafts.any { it.dueLabel?.startsWith("Tomorrow 10:00") == true && it.dueAtMs != null })
 
         val inaudible = offlineProvider.extractMemories("[Inaudible audio]", "en", baseTs).getOrThrow()
         assertTrue("Inaudible placeholder should yield no memories", inaudible.isEmpty())
@@ -215,6 +215,88 @@ class MemoryEngineTest {
         assertTrue("Expected zero hits for unrelated query, got: $unrelatedHits", unrelatedHits.isEmpty())
     }
 
+    @Test
+    fun `full corpus FTS retrieves beyond 200 clips and Ask reflects open vs completed tasks`() = runTest {
+        val nowMs = 1_765_000_000_000L
+        // Create 240 recent filler transcripts + 1 deep historical transcript (#241) matching "Sequoia"
+        val filler = (1..240).map { idx ->
+            TranscriptEntity(
+                transcriptId = "tr-$idx",
+                segmentId = "seg-$idx",
+                sessionId = "sess",
+                text = "Routine daily standup status update number $idx.",
+                language = "en",
+                startTimeMs = nowMs - idx * 60_000L,
+                endTimeMs = nowMs - idx * 60_000L + 5_000L,
+                confidence = 0.9f,
+                asrProvider = "test",
+                createdAtMs = nowMs - idx * 60_000L
+            )
+        }
+        val historical = TranscriptEntity(
+            transcriptId = "tr-sequoia-old",
+            segmentId = "seg-old",
+            sessionId = "sess-old",
+            text = "Sequoia quoted a 14x ARR valuation multiple during the term sheet call.",
+            language = "en",
+            startTimeMs = nowMs - 30L * 86_400_000L,
+            endTimeMs = nowMs - 30L * 86_400_000L + 10_000L,
+            confidence = 0.95f,
+            asrProvider = "test",
+            createdAtMs = nowMs - 30L * 86_400_000L
+        )
+
+        val completedMem = MemoryItemEntity(
+            memoryId = "mem-done",
+            category = MemoryCategory.TASK,
+            title = "Pay cloud invoice",
+            content = "Pay cloud invoice before Friday",
+            sourceTranscriptId = "tr-1",
+            sourceSegmentId = "seg-1",
+            sessionId = "sess",
+            sourceTimestampMs = nowMs - 60_000L,
+            confidence = 0.9f,
+            certaintyLevel = CertaintyLevel.EXPLICIT,
+            extractedAtMs = nowMs
+        )
+
+        val fakeTranscriptDao = FakeTranscriptDao(filler + historical)
+        val fakeMemoryDao = FakeMemoryDao(listOf(completedMem))
+        fakeMemoryDao.insertTasks(
+            listOf(
+                TaskReminderEntity(
+                    taskId = "task-done",
+                    memoryId = "mem-done",
+                    sourceTranscriptId = "tr-1",
+                    title = "Pay cloud invoice",
+                    notes = "",
+                    status = TaskReminderStatus.DONE,
+                    createdAtMs = nowMs
+                ),
+                TaskReminderEntity(
+                    taskId = "task-manual-open",
+                    memoryId = null,
+                    sourceTranscriptId = "manual_task_1",
+                    title = "Send cap table to Ananya",
+                    notes = "Include ESOP pool expansion",
+                    dueLabel = "Tomorrow 5:00 PM",
+                    status = TaskReminderStatus.OPEN,
+                    priority = 2,
+                    createdAtMs = nowMs
+                )
+            )
+        )
+
+        val engine = MemorySearchEngine(fakeTranscriptDao, fakeMemoryDao)
+
+        val sequoiaHits = engine.retrieveGroundedContextForQuestion("What valuation multiple did Sequoia quote?", nowMs = nowMs)
+        assertTrue("Historical FTS hit beyond 200 clips must be retrieved", sequoiaHits.any { it.transcriptId == "tr-sequoia-old" })
+
+        val taskHits = engine.retrieveGroundedContextForQuestion("Summarize my open action items", nowMs = nowMs)
+        assertTrue("Manual open task must be grounded in Ask", taskHits.any { it.text.contains("Send cap table to Ananya") })
+        assertTrue("Completed task memory must not appear as open task", taskHits.none { it.memoryId == "mem-done" })
+    }
+
     private class FakeTranscriptDao(initial: List<TranscriptEntity>) : TranscriptDao {
         private val items = initial.toMutableList()
         override suspend fun upsert(transcript: TranscriptEntity) {
@@ -271,6 +353,14 @@ class MemoryEngineTest {
         override suspend fun getByIds(ids: List<String>) = memories.filter { it.memoryId in ids }
         override suspend fun getByDateRange(startMs: Long, endMs: Long) =
             memories.filter { !it.isArchived && it.sourceTimestampMs in startMs..endMs }
+        override suspend fun searchActiveMemoriesKeyword(query: String, limit: Int) =
+            memories.filter {
+                !it.isArchived && (
+                    it.title.contains(query, ignoreCase = true) ||
+                        it.content.contains(query, ignoreCase = true) ||
+                        it.entitiesCsv.contains(query, ignoreCase = true)
+                    )
+            }.take(limit)
         override suspend fun deleteBySourceTranscript(transcriptId: String) { memories.removeAll { it.sourceTranscriptId == transcriptId } }
         override suspend fun archiveMemory(memoryId: String, updatedAtMs: Long) {}
         override suspend fun restoreMemory(memoryId: String, updatedAtMs: Long) {}
@@ -284,15 +374,20 @@ class MemoryEngineTest {
         override fun observeTopEntities(limit: Int): Flow<List<EntityNodeEntity>> = flowOf(emptyList())
         override suspend fun insertMemoryEntityRefs(refs: List<MemoryEntityCrossRef>) {}
         override suspend fun deleteAllEntities() {}
-        override suspend fun insertTasks(tasks: List<TaskReminderEntity>) {}
-        override fun observeTasks(): Flow<List<TaskReminderEntity>> = flowOf(emptyList())
-        override suspend fun getOpenTasks(): List<TaskReminderEntity> = emptyList()
+        private val tasks = mutableListOf<TaskReminderEntity>()
+        override suspend fun insertTasks(tasks: List<TaskReminderEntity>) { this.tasks.addAll(tasks) }
+        override fun observeTasks(): Flow<List<TaskReminderEntity>> = flowOf(tasks)
+        override suspend fun getAllTasksList(): List<TaskReminderEntity> = tasks.toList()
+        override suspend fun getTaskById(taskId: String): TaskReminderEntity? = tasks.find { it.taskId == taskId }
+        override suspend fun getOpenTasks(): List<TaskReminderEntity> = tasks.filter { it.status == TaskReminderStatus.OPEN }
         override suspend fun updateTaskStatus(taskId: String, status: TaskReminderStatus) {}
         override suspend fun updateTaskPriority(taskId: String, priority: Int) {}
         override suspend fun markTaskNotificationScheduled(taskId: String) {}
-        override suspend fun deleteAllTasks() {}
+        override suspend fun deleteAllTasks() { tasks.clear() }
         override suspend fun upsertSummary(summary: SummaryEntity) {}
         override fun observeSummaries(limit: Int): Flow<List<SummaryEntity>> = flowOf(emptyList())
+        override suspend fun findRecentSummaryByType(type: SummaryType, sinceStartMs: Long): SummaryEntity? = null
+        override suspend fun deleteSummaryById(summaryId: String) {}
         override suspend fun deleteAllSummaries() {}
         override suspend fun upsertEmbedding(vector: EmbeddingVectorEntity) {
             embeddings.removeAll { it.ownerType == vector.ownerType && it.ownerId == vector.ownerId && it.modelId == vector.modelId }
@@ -302,6 +397,7 @@ class MemoryEngineTest {
         override suspend fun deleteAllEmbeddings() { embeddings.clear() }
         override suspend fun insertAskAiAudit(audit: AskAiAuditEntity) {}
         override fun observeAskAiHistory(limit: Int): Flow<List<AskAiAuditEntity>> = flowOf(emptyList())
+        override suspend fun deleteAskAiAuditById(queryId: String) {}
         override suspend fun deleteAllAskAiHistory() {}
     }
 }

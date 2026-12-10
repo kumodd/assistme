@@ -301,15 +301,15 @@ public struct MarkdownBlockText: View {
     }
 }
 
-/// Priority indicator pill for tasks.
+/// Priority indicator pill for tasks (canonical 0 = Low, 1 = Normal, 2 = High).
 public struct PriorityBadge: View {
     public let priority: Int
 
     public var body: some View {
         let (label, fg, bg): (String, Color, Color) = switch priority {
-        case 3...: ("High", SunboPalette.heroCoral, SunboPalette.heroCoralSoft)
-        case 2: ("Medium", SunboPalette.amber, SunboPalette.amberSoft)
-        default: ("Normal", SunboPalette.linkBlue, SunboPalette.linkBlueSoft)
+        case 2...: ("High", SunboPalette.heroCoral, SunboPalette.heroCoralSoft)
+        case 1: ("Normal", SunboPalette.amber, SunboPalette.amberSoft)
+        default: ("Low", SunboPalette.linkBlue, SunboPalette.linkBlueSoft)
         }
         StatusPill(label, fg: fg, bg: bg)
     }
@@ -331,19 +331,27 @@ public struct BleStateBadge: View {
     }
 }
 
-/// Reusable modal sheet to capture a manual thought into Sovereign Vault (with offline outbox fallback).
+/// Low-friction executive quick-capture modal sheet with automatic Sovereign Vault entity & reminder enrichment.
 public struct QuickCaptureThoughtSheet: View {
     @Environment(\.dismiss) private var dismiss
     public let isConnected: Bool
     public let onSave: (_ title: String, _ content: String, _ category: String, _ pinned: Bool, _ createTask: Bool) -> Void
 
-    @State private var title: String = ""
     @State private var content: String = ""
-    @State private var category: String = "FACT"
+    @State private var title: String = ""
+    @State private var category: String = "IDEA"
     @State private var pinned: Bool = false
     @State private var createTask: Bool = false
+    @State private var showMoreOptions: Bool = false
+    @FocusState private var contentFocused: Bool
 
-    private let categories = ["FACT", "IDEA", "DECISION", "ACTION_ITEM", "MEETING", "PERSON", "NOTE"]
+    public init(
+        isConnected: Bool,
+        onSave: @escaping (_ title: String, _ content: String, _ category: String, _ pinned: Bool, _ createTask: Bool) -> Void
+    ) {
+        self.isConnected = isConnected
+        self.onSave = onSave
+    }
 
     public var body: some View {
         NavigationStack {
@@ -351,34 +359,58 @@ public struct QuickCaptureThoughtSheet: View {
                 if !isConnected {
                     Section {
                         Label(
-                            "Offline mode — your thought will save locally and sync automatically once Bluetooth reconnects.",
-                            systemImage: "clock.arrow.circlepath"
+                            "Offline mode — securely queued in Keychain and synced automatically once Bluetooth reconnects.",
+                            systemImage: "lock.rotation"
                         )
                         .font(.footnote)
                         .foregroundStyle(SunboPalette.amber)
                     }
                 }
 
-                Section("Thought Details") {
-                    TextField("Headline or title", text: $title)
-                    TextField("Details, context, or quote…", text: $content, axis: .vertical)
-                        .lineLimit(4...8)
+                Section("Jot or Dictate Thought") {
+                    TextField("e.g., Send Series A deck to Rahul tomorrow 5 PM…", text: $content, axis: .vertical)
+                        .lineLimit(3...8)
+                        .focused($contentFocused)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(SunboFormatters.quickCaptureCategories, id: \.self) { cat in
+                                let selected = category == cat
+                                Button {
+                                    category = cat
+                                    if ["TASK", "COMMITMENT", "DEADLINE"].contains(cat) {
+                                        createTask = true
+                                    }
+                                } label: {
+                                    Text(SunboFormatters.formatHumanEnum(cat))
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(selected ? .white : SunboPalette.inkSecondary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(selected ? SunboPalette.inkPrimary : SunboPalette.tonalPill)
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
                 }
 
-                Section("Category & Options") {
-                    Picker("Category", selection: $category) {
-                        ForEach(categories, id: \.self) { cat in
-                            Text(SunboFormatters.formatHumanEnum(cat)).tag(cat)
-                        }
+                Section {
+                    DisclosureGroup("More options (custom headline, pin, follow-up task)", isExpanded: $showMoreOptions) {
+                        TextField("Custom headline (auto-generated if blank)", text: $title)
+                        Toggle("Pin to top of Vault", isOn: $pinned)
+                        Toggle("Track in Open Tasks", isOn: $createTask)
                     }
-                    Toggle("Pin to top of Vault", isOn: $pinned)
-                    Toggle("Also create a follow-up Task", isOn: $createTask)
+                    .font(.footnote.weight(.semibold))
                 }
             }
             .scrollContentBackground(.hidden)
             .background(SunboPalette.canvas)
-            .navigationTitle("Capture Thought")
+            .navigationTitle("Quick Capture")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear { contentFocused = true }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
@@ -387,9 +419,8 @@ public struct QuickCaptureThoughtSheet: View {
                     Button("Save") {
                         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
                         let cleanContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let finalTitle = cleanTitle.isEmpty ? String(cleanContent.prefix(48)) : cleanTitle
-                        let finalContent = cleanContent.isEmpty ? finalTitle : cleanContent
-                        onSave(finalTitle, finalContent, category, pinned, createTask)
+                        let finalContent = cleanContent.isEmpty ? cleanTitle : cleanContent
+                        onSave(cleanTitle, finalContent, category, pinned, createTask)
                         dismiss()
                     }
                     .fontWeight(.semibold)

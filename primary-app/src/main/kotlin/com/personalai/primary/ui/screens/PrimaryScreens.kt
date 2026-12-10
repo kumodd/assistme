@@ -165,6 +165,10 @@ fun PrimaryAppShell(
     onClearExportFeedback: () -> Unit,
     onAskQuestion: (String) -> Unit,
     onStopAskAi: () -> Unit,
+    onStartNewAskSession: () -> Unit = {},
+    onDeleteAskHistoryItem: (String) -> Unit = {},
+    onClearAskHistory: () -> Unit = {},
+    onDeleteSummary: (String) -> Unit = {},
     onMemorySearchChange: (String) -> Unit,
     onMemoryCategoryChange: (MemoryCategory?) -> Unit,
     onMemoryVaultFilterChange: (MemoryVaultFilter) -> Unit,
@@ -209,6 +213,8 @@ fun PrimaryAppShell(
     var deviceSubTab by rememberSaveable { mutableIntStateOf(2) } // 0=Recorder, 1=Pairing, 2=AI & Storage
     var memoryHubSubTab by rememberSaveable { mutableIntStateOf(0) } // 0=Vault, 1=Insights, 2=Digests, 3=Tasks
     var showQuickCaptureOnHome by remember { mutableStateOf(false) }
+    var highlightedVaultMemoryId by remember { mutableStateOf<String?>(null) }
+    var prefillAskQuestion by remember { mutableStateOf<String?>(null) }
 
     val askListState = rememberLazyListState()
     val vaultListState = rememberLazyListState()
@@ -478,7 +484,26 @@ fun PrimaryAppShell(
                     onOpenUoaiProvider = onOpenUoaiProvider,
                     onRefreshUoaiConnection = onRefreshUoaiConnection,
                     onClearUoaiCredentials = onClearUoaiCredentials,
-                    onInspectSourceTranscript = openTranscriptSource
+                    onInspectSourceTranscript = openTranscriptSource,
+                    onInspectMemoryInVault = { memId ->
+                        onMemoryVaultFilterChange(MemoryVaultFilter.ACTIVE)
+                        onMemoryCategoryChange(null)
+                        onEntityFilterChange(null)
+                        highlightedVaultMemoryId = memId
+                        memoryHubSubTab = 0
+                        selectedTab = 2
+                    },
+                    onStartNewAskSession = onStartNewAskSession,
+                    onSaveAnswerToVault = { title, content ->
+                        onCaptureManualMemory(title, content, MemoryCategory.FACT, true, false)
+                    },
+                    onCreateTaskFromAnswer = { title, notes ->
+                        onCreateManualTask(title, notes, null, 1)
+                    },
+                    onDeleteAskHistoryItem = onDeleteAskHistoryItem,
+                    onClearAskHistory = onClearAskHistory,
+                    prefillQuestion = prefillAskQuestion,
+                    onConsumePrefillQuestion = { prefillAskQuestion = null }
                 )
                 2 -> MemoryHubTab(
                     uiState = uiState,
@@ -506,7 +531,14 @@ fun PrimaryAppShell(
                     onEditTask = onEditTask,
                     onShowUndoSnackbar = showUndoSnackbar,
                     onInspectSourceTranscript = openTranscriptSource,
-                    onOpenAudioStorage = { selectedTab = 3 }
+                    onOpenAudioStorage = { selectedTab = 3 },
+                    onDeleteSummary = onDeleteSummary,
+                    onAskAboutContext = { prompt ->
+                        prefillAskQuestion = prompt
+                        selectedTab = 1
+                    },
+                    highlightedMemoryId = highlightedVaultMemoryId,
+                    onClearHighlightedMemory = { highlightedVaultMemoryId = null }
                 )
                 3 -> AudioAndTranscriptsTab(
                     uiState = uiState,

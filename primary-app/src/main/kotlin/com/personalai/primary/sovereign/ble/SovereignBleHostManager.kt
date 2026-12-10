@@ -1267,7 +1267,10 @@ class SovereignBleHostManager @Inject constructor(
             var sentLen = 0
             var lastPushElapsedMs = 0L
             try {
-                val answer = pipelineCoordinator.runInteractiveAsk(req.question) { fullSoFar ->
+                val priorTurns = req.priorTurns.map {
+                    com.personalai.primary.memory.AskConversationTurn(it.question, it.answer)
+                }
+                val answer = pipelineCoordinator.runInteractiveAsk(req.question, priorTurns) { fullSoFar ->
                     val now = SystemClock.elapsedRealtime()
                     if (fullSoFar.length > sentLen && (now - lastPushElapsedMs >= 100L || fullSoFar.length - sentLen >= 100)) {
                         val delta = fullSoFar.substring(sentLen)
@@ -1286,8 +1289,9 @@ class SovereignBleHostManager @Inject constructor(
                 }
                 val rev = syncExporter.currentRevision()
                 val citedDtos = answer.citedSources.mapIndexed { idx, src ->
+                    val parsedIdx = src.citationTag.removePrefix("S").removePrefix("s").toIntOrNull() ?: (idx + 1)
                     SovereignCitedSourceDto(
-                        sourceIndex = idx + 1,
+                        sourceIndex = parsedIdx,
                         ownerType = src.category?.name ?: "TRANSCRIPT",
                         transcriptId = src.transcriptId,
                         memoryId = src.memoryId,
@@ -1306,6 +1310,7 @@ class SovereignBleHostManager @Inject constructor(
                         isFinal = true,
                         fullAnswer = answer.answer,
                         citedSources = citedDtos,
+                        followUpSuggestions = answer.followUpSuggestions,
                         providerUsed = answer.providerUsed,
                         grounded = answer.grounded,
                         vaultRevision = rev
@@ -1390,6 +1395,22 @@ class SovereignBleHostManager @Inject constructor(
                     }
                     SovereignReportType.WEEKLY_DIGEST -> {
                         val sum = memoryCoordinator.generateSummary(SummaryType.WEEKLY).getOrThrow()
+                        SovereignReportResponsePayload(
+                            reportType = req.reportType,
+                            summaryId = sum.summaryId,
+                            vaultRevision = syncExporter.currentRevision()
+                        )
+                    }
+                    SovereignReportType.CONVERSATION_DIGEST -> {
+                        val sum = memoryCoordinator.generateSummary(SummaryType.CONVERSATION).getOrThrow()
+                        SovereignReportResponsePayload(
+                            reportType = req.reportType,
+                            summaryId = sum.summaryId,
+                            vaultRevision = syncExporter.currentRevision()
+                        )
+                    }
+                    SovereignReportType.MEETING_DIGEST -> {
+                        val sum = memoryCoordinator.generateSummary(SummaryType.MEETING).getOrThrow()
                         SovereignReportResponsePayload(
                             reportType = req.reportType,
                             summaryId = sum.summaryId,

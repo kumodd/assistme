@@ -321,6 +321,10 @@ public actor SovereignMirrorStore {
                     try runStatement(db, "DELETE FROM summaries WHERE summaryId = ?;") { Self.bindText($0, 1, tomb.entityId) }
                 case "SEGMENT":
                     try runStatement(db, "DELETE FROM synced_segments WHERE segmentId = ?;") { Self.bindText($0, 1, tomb.entityId) }
+                case "ASK_AUDIT":
+                    try runStatement(db, "DELETE FROM ask_ai_audit WHERE queryId = ?;") { Self.bindText($0, 1, tomb.entityId) }
+                case "ASK_AUDIT_ALL":
+                    try Self.execRaw(db, "DELETE FROM ask_ai_audit;")
                 default:
                     break
                 }
@@ -446,12 +450,105 @@ public actor SovereignMirrorStore {
                 Self.bindText($0, 1, payload.taskStatusName ?? "DONE")
                 Self.bindText($0, 2, id)
             }
+        case .captureManualMemory:
+            let memId = "local-\(payload.mutationId)"
+            let trId = "local-tr-\(payload.mutationId)"
+            let segId = "local-seg-\(payload.mutationId)"
+            let content = (payload.content ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let titleRaw = (payload.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalContent = content.isEmpty ? titleRaw : content
+            guard !finalContent.isEmpty else { return }
+            let finalTitle = titleRaw.isEmpty ? String(finalContent.prefix(56)) : titleRaw
+            let cat = payload.categoryName ?? "IDEA"
+            let pinVal: Int32 = (payload.pinned ?? false) ? 1 : 0
+            try runStatement(
+                db,
+                """
+                INSERT OR REPLACE INTO memory_items
+                (memoryId, categoryName, title, content, sourceTranscriptId, sourceSegmentId, sessionId,
+                 sourceTimestampMs, confidence, certaintyLevelName, entitiesCsv, extractedAtMs,
+                 isArchived, isPinned, updatedAtMs)
+                VALUES (?, ?, ?, ?, ?, ?, 'manual_notes', ?, 1.0, 'EXPLICIT', '', ?, 0, ?, ?);
+                """
+            ) { stmt in
+                Self.bindText(stmt, 1, memId)
+                Self.bindText(stmt, 2, cat)
+                Self.bindText(stmt, 3, finalTitle)
+                Self.bindText(stmt, 4, finalContent)
+                Self.bindText(stmt, 5, trId)
+                Self.bindText(stmt, 6, segId)
+                sqlite3_bind_int64(stmt, 7, now)
+                sqlite3_bind_int64(stmt, 8, now)
+                sqlite3_bind_int(stmt, 9, pinVal)
+                sqlite3_bind_int64(stmt, 10, now)
+            }
+            try syncMemoryFtsLocked(db, memoryId: memId, title: finalTitle, content: finalContent, entitiesCsv: "")
+            if (payload.createTask ?? false) || ["TASK", "COMMITMENT", "DEADLINE", "FOLLOW_UP"].contains(cat) {
+                let taskId = "local-task-\(payload.mutationId)"
+                try runStatement(
+                    db,
+                    """
+                    INSERT OR REPLACE INTO task_reminders
+                    (taskId, memoryId, sourceTranscriptId, title, notes, dueAtMs, dueLabel, statusName, createdAtMs, priority)
+                    VALUES (?, ?, ?, ?, ?, NULL, NULL, 'OPEN', ?, ?);
+                    """
+                ) { stmt in
+                    Self.bindText(stmt, 1, taskId)
+                    Self.bindText(stmt, 2, memId)
+                    Self.bindText(stmt, 3, trId)
+                    Self.bindText(stmt, 4, finalTitle)
+                    Self.bindText(stmt, 5, finalContent)
+                    sqlite3_bind_int64(stmt, 6, now)
+                    sqlite3_bind_int(stmt, 7, Int32(pinVal == 1 ? 2 : 1))
+                }
+            }
+        case .createManualTask:
+            let title = (payload.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else { return }
+            let taskId = "local-task-\(payload.mutationId)"
+            let prio = max(0, min(2, payload.priority ?? 1))
+            try runStatement(
+                db,
+                """
+                INSERT OR REPLACE INTO task_reminders
+                (taskId, memoryId, sourceTranscriptId, title, notes, dueAtMs, dueLabel, statusName, createdAtMs, priority)
+                VALUES (?, NULL, 'manual_task', ?, ?, NULL, ?, 'OPEN', ?, ?);
+                """
+            ) { stmt in
+                Self.bindText(stmt, 1, taskId)
+                Self.bindText(stmt, 2, title)
+                Self.bindText(stmt, 3, payload.notes ?? "")
+                Self.bindOptionalText(stmt, 4, payload.dueLabel)
+                sqlite3_bind_int64(stmt, 5, now)
+                sqlite3_bind_int(stmt, 6, Int32(prio))
+            }
+        case .editTask:
+            guard let id = payload.taskId else { return }
+            let prio = max(0, min(2, payload.priority ?? 1))
+            try runStatement(
+                db,
+                "UPDATE task_reminders SET title = COALESCE(?, title), notes = COALESCE(?, notes), dueLabel = ?, priority = ? WHERE taskId = ?;"
+            ) { stmt in
+                Self.bindOptionalText(stmt, 1, payload.title)
+                Self.bindOptionalText(stmt, 2, payload.notes)
+                Self.bindOptionalText(stmt, 3, payload.dueLabel)
+                sqlite3_bind_int(stmt, 4, Int32(prio))
+                Self.bindText(stmt, 5, id)
+            }
         case .updateTaskPriority:
             guard let id = payload.taskId else { return }
             try runStatement(db, "UPDATE task_reminders SET priority = ? WHERE taskId = ?;") {
                 sqlite3_bind_int($0, 1, Int32(max(0, min(2, payload.priority ?? 1))))
                 Self.bindText($0, 2, id)
             }
+        case .deleteSummary:
+            guard let id = payload.summaryId else { return }
+            try runStatement(db, "DELETE FROM summaries WHERE summaryId = ?;") { Self.bindText($0, 1, id) }
+        case .deleteAskHistoryItem:
+            guard let id = payload.queryId else { return }
+            try runStatement(db, "DELETE FROM ask_ai_audit WHERE queryId = ?;") { Self.bindText($0, 1, id) }
+        case .clearAskHistory:
+            try Self.execRaw(db, "DELETE FROM ask_ai_audit;")
         default:
             break
         }

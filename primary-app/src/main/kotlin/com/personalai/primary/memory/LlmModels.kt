@@ -45,13 +45,19 @@ data class GroundedSourceSnippet(
     val text: String
 )
 
+data class AskConversationTurn(
+    val question: String,
+    val answer: String
+)
+
 data class AskAiAnswer(
     val queryId: String,
     val question: String,
     val answer: String,
     val citedSources: List<GroundedSourceSnippet>,
     val providerUsed: String,
-    val grounded: Boolean
+    val grounded: Boolean,
+    val followUpSuggestions: List<String> = emptyList()
 )
 
 interface LlmProvider {
@@ -71,6 +77,7 @@ interface LlmProvider {
 
     suspend fun answerGroundedQuestion(
         question: String,
-        sources: List<GroundedSourceSnippet>
+        sources: List<GroundedSourceSnippet>,
+        priorTurns: List<AskConversationTurn> = emptyList()
     ): Result<String>
 }

@@ -50,7 +50,9 @@ data class PrimaryAppSettings(
     val autoSyncOnReconnect: Boolean = true,
     val autoTranscribeSynced: Boolean = true,
     val autoExtractMemory: Boolean = true,
-    val lastSyncedSequence: Long = 0L
+    val lastSyncedSequence: Long = 0L,
+    val cachedProductivityBrief: String? = null,
+    val cachedProductivityBriefAtMs: Long = 0L
 )
 
 @Singleton
@@ -72,6 +74,8 @@ class PrimarySettingsRepository @Inject constructor(
         val AUTO_TRANSCRIBE = booleanPreferencesKey("auto_transcribe_synced")
         val AUTO_EXTRACT_MEMORY = booleanPreferencesKey("auto_extract_memory")
         val LAST_SYNCED_SEQ = longPreferencesKey("last_synced_seq")
+        val CACHED_BRIEF_TEXT = stringPreferencesKey("cached_productivity_brief_text")
+        val CACHED_BRIEF_AT_MS = longPreferencesKey("cached_productivity_brief_at_ms")
     }
 
     val settingsFlow: Flow<PrimaryAppSettings> = context.primaryDataStore.data.map { prefs ->
@@ -105,7 +109,9 @@ class PrimarySettingsRepository @Inject constructor(
             autoSyncOnReconnect = prefs[Keys.AUTO_SYNC] ?: true,
             autoTranscribeSynced = prefs[Keys.AUTO_TRANSCRIBE] ?: true,
             autoExtractMemory = prefs[Keys.AUTO_EXTRACT_MEMORY] ?: true,
-            lastSyncedSequence = prefs[Keys.LAST_SYNCED_SEQ] ?: 0L
+            lastSyncedSequence = prefs[Keys.LAST_SYNCED_SEQ] ?: 0L,
+            cachedProductivityBrief = prefs[Keys.CACHED_BRIEF_TEXT]?.takeIf { it.isNotBlank() },
+            cachedProductivityBriefAtMs = prefs[Keys.CACHED_BRIEF_AT_MS] ?: 0L
         )
     }
 
@@ -185,5 +191,17 @@ class PrimarySettingsRepository @Inject constructor(
 
     suspend fun resetSyncCursor() {
         context.primaryDataStore.edit { it[Keys.LAST_SYNCED_SEQ] = 0L }
+    }
+
+    suspend fun setCachedProductivityBrief(brief: String?) {
+        context.primaryDataStore.edit { prefs ->
+            if (brief.isNullOrBlank()) {
+                prefs.remove(Keys.CACHED_BRIEF_TEXT)
+                prefs.remove(Keys.CACHED_BRIEF_AT_MS)
+            } else {
+                prefs[Keys.CACHED_BRIEF_TEXT] = brief.trim()
+                prefs[Keys.CACHED_BRIEF_AT_MS] = System.currentTimeMillis()
+            }
+        }
     }
 }

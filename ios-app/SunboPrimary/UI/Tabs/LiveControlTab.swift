@@ -143,9 +143,9 @@ public struct LiveControlTab: View {
             if let st = status {
                 HStack(spacing: 8) {
                     StatusPill(
-                        st.uoaiReady ? (st.uoaiActiveModelName ?? "Gemma 4 Ready") : st.uoaiStatusLabel,
-                        fg: st.uoaiReady ? SunboPalette.emerald : SunboPalette.amber,
-                        bg: st.uoaiReady ? SunboPalette.emeraldSoft : SunboPalette.amberSoft,
+                        st.localAiReady ? (st.activeLlmModelName ?? "Gemma 4 Ready") : st.localAiStatusLabel,
+                        fg: st.localAiReady ? SunboPalette.emerald : SunboPalette.amber,
+                        bg: st.localAiReady ? SunboPalette.emeraldSoft : SunboPalette.amberSoft,
                         systemImage: "sparkles"
                     )
                     if st.queuedCount > 0 {

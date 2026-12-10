@@ -37,8 +37,12 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.personalai.primary.MainActivity
+import com.personalai.primary.ai.contracts.AsrBackendId
+import com.personalai.primary.ai.contracts.AsrScriptMode
+import com.personalai.primary.ai.models.LocalModelRegistry
+import com.personalai.primary.ai.models.ModelCategory
+import com.personalai.primary.ai.runtime.DeviceTierManager
 import com.personalai.primary.asr.AsrLanguageMode
-import com.personalai.primary.asr.UoaiAsrScript
 import com.personalai.primary.audio.AudioRetentionManager
 import com.personalai.primary.audio.AudioRetentionPolicy
 import com.personalai.primary.data.db.AsrProcessingStatus
@@ -49,8 +53,6 @@ import com.personalai.primary.data.prefs.PrimarySettingsRepository
 import com.personalai.primary.memory.LlmProviderType
 import com.personalai.primary.memory.MemoryCoordinator
 import com.personalai.primary.memory.SecondMindInsightsEngine
-import com.personalai.primary.memory.uoai.UoaiClient
-import com.personalai.primary.memory.uoai.UoaiConnectionState
 import com.personalai.primary.sovereign.SovereignCaptureEvent
 import com.personalai.primary.sovereign.SovereignPipelineCoordinator
 import com.personalai.primary.sovereign.SovereignRoomCommandDedupeStore
@@ -151,7 +153,7 @@ data class SovereignBleHostRuntimeState(
  * Sovereign Vault BLE GATT Server & Encrypted Command Dispatcher.
  *
  * Allows a paired Primary phone to remotely control Sovereign Vault's Live capture, stream
- * Priority-1 Ask Sunbo responses from UOAI Gemma 4, and sync/mutate the 2nd Mind vault — while
+ * Priority-1 Ask Sunbo responses from the in-process LiteRT-LM engine, and sync/mutate the 2nd Mind vault — while
  * keeping 100% of audio processing & AI inference strictly on this Sovereign Vault device.
  */
 @OptIn(FlowPreview::class)
@@ -166,7 +168,8 @@ class SovereignBleHostManager @Inject constructor(
     private val memoryDao: MemoryDao,
     private val memoryCoordinator: MemoryCoordinator,
     private val audioRetentionManager: AudioRetentionManager,
-    private val uoaiClient: UoaiClient,
+    private val deviceTierManager: DeviceTierManager,
+    private val localModelRegistry: LocalModelRegistry,
     private val syncExporter: SovereignVaultSyncExporter,
     private val credentialsStore: SovereignBleCredentialsStore,
     private val dedupeStore: SovereignRoomCommandDedupeStore,
@@ -539,11 +542,11 @@ class SovereignBleHostManager @Inject constructor(
             combine(
                 stateMachine.captureSnapshot,
                 pipelineCoordinator.pipelineSnapshot.map { it.copy(streamingTranscriptText = "") },
-                uoaiClient.connectionState,
+                deviceTierManager.snapshot,
                 sovereignSettingsRepo.settingsFlow,
                 primarySettingsRepo.settingsFlow
-            ) { cap, pipe, uoai, sv, pri ->
-                listOf(cap, pipe, uoai, sv, pri)
+            ) { cap, pipe, tier, sv, pri ->
+                listOf(cap, pipe, tier, sv, pri)
             }
                 .distinctUntilChanged()
                 .debounce(280L)
@@ -1167,9 +1170,9 @@ class SovereignBleHostManager @Inject constructor(
         req.asrLanguageName?.let { name ->
             runCatching { AsrLanguageMode.valueOf(name) }.getOrNull()?.let { primarySettingsRepo.setAsrLanguage(it) }
         }
-        req.uoaiAsrProviderId?.let { primarySettingsRepo.setUoaiAsrProviderId(it) }
-        req.uoaiAsrScriptName?.let { name ->
-            runCatching { UoaiAsrScript.valueOf(name) }.getOrNull()?.let { primarySettingsRepo.setUoaiAsrScript(it) }
+        req.asrBackendId?.let { primarySettingsRepo.setAsrBackendId(AsrBackendId.fromWireId(it)) }
+        req.asrScriptName?.let { name ->
+            primarySettingsRepo.setAsrScriptMode(AsrScriptMode.fromWire(name))
         }
         req.llmProviderName?.let { name ->
             runCatching { LlmProviderType.valueOf(name) }.getOrNull()?.let { primarySettingsRepo.setLlmProvider(it) }
@@ -1201,12 +1204,12 @@ class SovereignBleHostManager @Inject constructor(
         val message = when (req.action) {
             SovereignPipelineAction.RUN_PENDING_ASR -> {
                 pipelineCoordinator.triggerDrainAsync()
-                "Triggered pending UOAI transcription"
+                "Triggered pending local ASR transcription"
             }
             SovereignPipelineAction.RETRY_SEGMENT_ASR -> {
                 val segId = req.segmentId ?: return buildAck(envelope.commandId, CommandType.SV_TRIGGER_PIPELINE, false, ProtocolErrorCode.INVALID_ARGUMENT, "segmentId required")
                 pipelineCoordinator.retrySegment(segId)
-                "Re-queued clip for UOAI transcription"
+                "Re-queued clip for local ASR transcription"
             }
             SovereignPipelineAction.RETRY_ALL_FAILED_ASR -> {
                 pipelineCoordinator.retryAllFailed()
@@ -1234,9 +1237,9 @@ class SovereignBleHostManager @Inject constructor(
                 syncExporter.notifyVaultMutated("audio_deleted")
                 "Deleted raw audio on Sovereign Vault (transcript preserved)"
             }
-            SovereignPipelineAction.REFRESH_UOAI -> {
-                uoaiClient.checkConnection()
-                "Refreshed UOAI Provider status"
+            SovereignPipelineAction.REFRESH_LOCAL_AI -> {
+                deviceTierManager.refreshTelemetry()
+                "Refreshed local AI runtime & model status"
             }
         }
         return buildAck(
@@ -1634,17 +1637,27 @@ class SovereignBleHostManager @Inject constructor(
         val pipe = pipelineCoordinator.pipelineSnapshot.value
         val sv = sovereignSettingsRepo.getSettings()
         val pri = primarySettingsRepo.getSettings()
-        val uoaiConn = uoaiClient.connectionState.value
-        val uoaiReady = uoaiConn is UoaiConnectionState.Connected
-        val uoaiModel = (uoaiConn as? UoaiConnectionState.Connected)?.activeModel?.name
-        val uoaiLabel = when (uoaiConn) {
-            is UoaiConnectionState.Connected -> uoaiModel?.takeIf { it.isNotBlank() } ?: "UOAI Gemma 4 Ready"
-            UoaiConnectionState.ProviderNotInstalled -> "UOAI Not Installed"
-            is UoaiConnectionState.NeedsRegistration -> "UOAI Needs Approval"
-            is UoaiConnectionState.ProviderNotRunning -> "UOAI Provider Stopped"
-            is UoaiConnectionState.ModelNotReady -> "UOAI Model Loading"
-            is UoaiConnectionState.Error -> uoaiConn.message.take(40)
-            null -> "Checking UOAI"
+        val tierSnapshot = deviceTierManager.snapshot.value
+        val installedModels = localModelRegistry.models.value
+        val hasInstalledLlm = installedModels.any { it.spec.category == ModelCategory.LLM && it.isPresent }
+        val hasInstalledAsr = installedModels.any { it.spec.category == ModelCategory.ASR && it.isPresent }
+        val activeLlmModelName = tierSnapshot.activeLlmModelId
+            ?: pri.preferredLlmModelId.takeIf { it != "auto" && hasInstalledLlm }
+            ?: installedModels.firstOrNull { it.spec.category == ModelCategory.LLM && it.isPresent }?.spec?.id
+        val localAiReady = tierSnapshot.llmResident || tierSnapshot.asrResident || hasInstalledAsr || hasInstalledLlm
+        val localAiStatusLabel = buildString {
+            append(tierSnapshot.activeProfile.label.substringBefore(" "))
+            append(" · ")
+            if (tierSnapshot.llmResident && tierSnapshot.activeLlmModelId != null) {
+                append(tierSnapshot.activeLlmModelId)
+            } else if (tierSnapshot.asrResident && tierSnapshot.activeAsrBackend != null) {
+                append("${tierSnapshot.activeAsrBackend.displayName} Ready")
+            } else if (hasInstalledAsr || hasInstalledLlm) {
+                append(tierSnapshot.statusLabel)
+            } else {
+                append("Models Not Sideloaded")
+            }
+            append(" (${tierSnapshot.totalPssMb}MB)")
         }
 
         val (battPct, charging) = readBattery()
@@ -1677,11 +1690,11 @@ class SovereignBleHostManager @Inject constructor(
             lastProviderUsed = pipe.lastProviderUsed,
             pipelineBackoffMessage = pipe.backoffMessage,
             pipelineError = pipe.lastError,
-            uoaiStatusLabel = uoaiLabel,
-            uoaiReady = uoaiReady,
-            uoaiActiveModelName = uoaiModel,
-            uoaiAsrProviderId = pri.uoaiAsrProviderId,
-            uoaiAsrScriptName = pri.uoaiAsrScript.name,
+            localAiStatusLabel = localAiStatusLabel,
+            localAiReady = localAiReady,
+            activeLlmModelName = activeLlmModelName,
+            asrBackendId = pri.asrBackendId.wireId,
+            asrScriptName = pri.asrScriptMode.name,
             asrLanguageName = pri.asrLanguageMode.name,
             llmProviderName = pri.llmProviderType.name,
             autoTranscribe = pri.autoTranscribeSynced,

@@ -106,6 +106,7 @@ fun GalleryTopBar(
     title: String,
     modifier: Modifier = Modifier,
     centered: Boolean = true,
+    leading: (@Composable () -> Unit)? = null,
     trailing: (@Composable RowScope.() -> Unit)? = null
 ) {
     Surface(
@@ -120,15 +121,23 @@ fun GalleryTopBar(
                     .heightIn(min = 56.dp)
                     .padding(horizontal = 16.dp, vertical = 8.dp)
             ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Medium,
-                    color = SecondMindColors.PrimaryInk,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.align(if (centered && trailing == null) Alignment.Center else Alignment.CenterStart)
-                )
+                Row(
+                    modifier = Modifier.align(if (centered && trailing == null && leading == null) Alignment.Center else Alignment.CenterStart),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (leading != null) {
+                        leading()
+                    }
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Medium,
+                        color = SecondMindColors.PrimaryInk,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 if (trailing != null) {
                     Row(
                         modifier = Modifier.align(Alignment.CenterEnd),

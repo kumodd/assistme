@@ -28,6 +28,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,6 +48,8 @@ import com.personalai.primary.sovereign.SovereignVaultShell
 import com.personalai.primary.sovereign.SovereignVaultViewModel
 import com.personalai.primary.ui.AppRoleViewModel
 import com.personalai.primary.ui.PrimaryViewModel
+import com.personalai.primary.ui.screens.AiBenchmarkScreen
+import com.personalai.primary.ui.screens.LocalModelManagerScreen
 import com.personalai.primary.ui.screens.PrimaryAppShell
 import com.personalai.primary.ui.screens.RoleSelectionScreen
 import com.personalai.primary.ui.theme.PrimaryTheme
@@ -189,10 +192,12 @@ private fun PrimaryModeHost(
     ) {
         viewModel.refreshPermissions()
     }
-    val uoaiRegistrationLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        viewModel.onUoaiRegistrationResult(result.resultCode, result.data)
+    var activeToolOverlay by rememberSaveable { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(activeToolOverlay) {
+        if (activeToolOverlay == null) {
+            viewModel.refreshLocalAiRuntime()
+        }
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -200,7 +205,7 @@ private fun PrimaryModeHost(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.refreshPermissions()
-                viewModel.refreshUoaiConnection()
+                viewModel.refreshLocalAiRuntime()
                 viewModel.refreshOfflineSpeechPacks()
                 viewModel.ensureBackgroundLinkIfNeeded()
             }
@@ -209,6 +214,15 @@ private fun PrimaryModeHost(
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
         }
+    }
+
+    if (activeToolOverlay == "MODEL_MANAGER") {
+        LocalModelManagerScreen(onBack = { activeToolOverlay = null })
+        return
+    }
+    if (activeToolOverlay == "BENCHMARK_LAB") {
+        AiBenchmarkScreen(onBack = { activeToolOverlay = null })
+        return
     }
 
     PrimaryAppShell(
@@ -260,14 +274,11 @@ private fun PrimaryModeHost(
         onDeleteAskHistoryItem = viewModel::deleteAskHistoryItem,
         onClearAskHistory = viewModel::clearAskHistory,
         onDeleteSummary = viewModel::deleteSummary,
-        onLaunchUoaiRegistration = { regIntent ->
-            uoaiRegistrationLauncher.launch(regIntent)
-        },
-        onOpenUoaiProvider = { launchIntent ->
-            launchIntent?.let(onStartActivity)
-        },
-        onRefreshUoaiConnection = viewModel::refreshUoaiConnection,
-        onClearUoaiCredentials = viewModel::clearUoaiCredentials,
+        onRefreshLocalAiRuntime = viewModel::refreshLocalAiRuntime,
+        onReleaseTransientAiModels = viewModel::releaseTransientAiModels,
+        onRunNightDeepBriefNow = viewModel::runNightDeepBriefNow,
+        onOpenModelManager = { activeToolOverlay = "MODEL_MANAGER" },
+        onOpenBenchmarkLab = { activeToolOverlay = "BENCHMARK_LAB" },
         onMemorySearchChange = viewModel::setMemorySearchQuery,
         onMemoryCategoryChange = viewModel::setMemoryCategoryFilter,
         onMemoryVaultFilterChange = viewModel::setMemoryVaultFilter,
@@ -288,15 +299,16 @@ private fun PrimaryModeHost(
         onCreateManualTask = viewModel::createManualTask,
         onEditTask = viewModel::editTask,
         onHighlightTranscript = viewModel::highlightTranscript,
-        onSetAsrProvider = viewModel::setAsrProvider,
+        onSetAsrBackendId = viewModel::setAsrBackendId,
         onSetAsrLanguage = viewModel::setAsrLanguage,
-        onSetUoaiAsrProviderId = viewModel::setUoaiAsrProviderId,
-        onSetUoaiAsrScript = viewModel::setUoaiAsrScript,
-        onLoadUoaiAudioModel = viewModel::loadUoaiAudioModel,
-        onUnloadUoaiAudioModels = viewModel::unloadUoaiAudioModels,
+        onSetAsrScriptMode = viewModel::setAsrScriptMode,
+        onSetPreferredLlmModelId = viewModel::setPreferredLlmModelId,
+        onSetEmbeddingBackendId = viewModel::setEmbeddingBackendId,
+        onSetDeviceTierOverride = viewModel::setDeviceTierOverride,
+        onSetEnableMtp = viewModel::setEnableMtp,
+        onSetEodThinkingBudget = viewModel::setEodThinkingBudget,
         onSetLlmProvider = viewModel::setLlmProvider,
         onSetAutoExtractMemory = viewModel::setAutoExtractMemory,
-        onSetLocalWhisperUrl = viewModel::setLocalWhisperUrl,
         onSetKeepBackgroundLinkAlive = viewModel::setKeepBackgroundLinkAlive,
         onSetAutoSync = viewModel::setAutoSyncOnReconnect,
         onSetAutoTranscribe = viewModel::setAutoTranscribeSynced,
@@ -433,10 +445,12 @@ private fun SovereignVaultHost(
     ) {
         viewModel.refreshPermissions()
     }
-    val uoaiRegistrationLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        viewModel.onUoaiRegistrationResult(result.resultCode, result.data)
+    var activeToolOverlay by rememberSaveable { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(activeToolOverlay) {
+        if (activeToolOverlay == null) {
+            viewModel.refreshLocalAiAndResumeQueue()
+        }
     }
 
     LaunchedEffect(autoArmMicRequested) {
@@ -452,13 +466,22 @@ private fun SovereignVaultHost(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.refreshPermissions()
-                viewModel.refreshUoaiAndResumeQueue()
+                viewModel.refreshLocalAiAndResumeQueue()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
         }
+    }
+
+    if (activeToolOverlay == "MODEL_MANAGER") {
+        LocalModelManagerScreen(onBack = { activeToolOverlay = null })
+        return
+    }
+    if (activeToolOverlay == "BENCHMARK_LAB") {
+        AiBenchmarkScreen(onBack = { activeToolOverlay = null })
+        return
     }
 
     SovereignVaultShell(
@@ -480,16 +503,11 @@ private fun SovereignVaultHost(
         onResumeStandby = viewModel::resumeStandby,
         onStopListening = viewModel::stopListening,
         onClearCaptureError = viewModel::clearCaptureError,
-        onLaunchUoaiRegistration = { regIntent ->
-            uoaiRegistrationLauncher.launch(regIntent)
-        },
-        onOpenUoaiProvider = { launchIntent ->
-            launchIntent?.let(onStartActivity)
-        },
-        onRefreshUoai = viewModel::refreshUoaiAndResumeQueue,
-        onClearUoaiCredentials = viewModel::clearUoaiCredentials,
-        onLoadUoaiAudioModel = viewModel::loadUoaiAudioModel,
-        onUnloadUoaiAudioModels = viewModel::unloadUoaiAudioModels,
+        onRefreshLocalAiRuntime = viewModel::refreshLocalAiAndResumeQueue,
+        onReleaseTransientAiModels = viewModel::releaseTransientAiModels,
+        onRunNightDeepBriefNow = viewModel::runNightDeepBriefNow,
+        onOpenModelManager = { activeToolOverlay = "MODEL_MANAGER" },
+        onOpenBenchmarkLab = { activeToolOverlay = "BENCHMARK_LAB" },
         onRunPendingAsrNow = viewModel::runPendingAsrNow,
         onRetrySegmentAsr = viewModel::retrySegmentAsr,
         onRetryAllFailedAsr = viewModel::retryAllFailedAsr,
@@ -537,9 +555,14 @@ private fun SovereignVaultHost(
         onSetAudioSource = viewModel::setAudioSource,
         onSetUseStreamingAsr = viewModel::setUseStreamingAsr,
         onSetPrivacyKillSwitch = viewModel::setPrivacyKillSwitch,
+        onSetAsrBackendId = viewModel::setAsrBackendId,
         onSetAsrLanguage = viewModel::setAsrLanguage,
-        onSetUoaiAsrProviderId = viewModel::setUoaiAsrProviderId,
-        onSetUoaiAsrScript = viewModel::setUoaiAsrScript,
+        onSetAsrScriptMode = viewModel::setAsrScriptMode,
+        onSetPreferredLlmModelId = viewModel::setPreferredLlmModelId,
+        onSetEmbeddingBackendId = viewModel::setEmbeddingBackendId,
+        onSetDeviceTierOverride = viewModel::setDeviceTierOverride,
+        onSetEnableMtp = viewModel::setEnableMtp,
+        onSetEodThinkingBudget = viewModel::setEodThinkingBudget,
         onSetLlmProvider = viewModel::setLlmProvider,
         onSetAutoTranscribe = viewModel::setAutoTranscribe,
         onSetAutoExtractMemory = viewModel::setAutoExtractMemory,
@@ -614,7 +637,7 @@ private fun RemoteSovereignHost(
         onRetryFailedExtraction = viewModel::retryFailedExtraction,
         onPurgeExpiredAudio = viewModel::purgeExpiredAudio,
         onDeleteRemoteSegmentAudio = viewModel::deleteRemoteSegmentAudio,
-        onRefreshRemoteUoai = viewModel::refreshRemoteUoai,
+        onRefreshRemoteLocalAi = viewModel::refreshRemoteLocalAi,
         onToggleRemoteAudioPlayback = viewModel::toggleRemoteAudioPlayback,
         onSearchQueryChange = viewModel::setSearchQuery,
         onLanguageFilterChange = viewModel::setLanguageFilter,
@@ -650,8 +673,8 @@ private fun RemoteSovereignHost(
         onSetRemoteUseStreamingAsr = viewModel::setRemoteUseStreamingAsr,
         onSetRemotePrivacyKillSwitch = viewModel::setRemotePrivacyKillSwitch,
         onSetRemoteAsrLanguage = viewModel::setRemoteAsrLanguage,
-        onSetRemoteUoaiAsrProviderId = viewModel::setRemoteUoaiAsrProviderId,
-        onSetRemoteUoaiAsrScript = viewModel::setRemoteUoaiAsrScript,
+        onSetRemoteAsrBackendId = viewModel::setRemoteAsrBackendId,
+        onSetRemoteAsrScript = viewModel::setRemoteAsrScriptMode,
         onSetRemoteAutoTranscribe = viewModel::setRemoteAutoTranscribe,
         onSetRemoteAutoExtractMemory = viewModel::setRemoteAutoExtractMemory,
         onSetRemoteRetentionPolicy = viewModel::setRemoteRetentionPolicy,

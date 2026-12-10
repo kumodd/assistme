@@ -1,14 +1,19 @@
 package com.personalai.primary.memory
 
+import com.personalai.primary.ai.contracts.EmbeddingEngine
+import com.personalai.primary.data.db.CertaintyLevel
 import com.personalai.primary.data.db.EmbeddingOwnerType
 import com.personalai.primary.data.db.EmbeddingVectorEntity
 import com.personalai.primary.data.db.MemoryCategory
 import com.personalai.primary.data.db.MemoryDao
 import com.personalai.primary.data.db.MemoryItemEntity
+import com.personalai.primary.data.db.SummaryEntity
+import com.personalai.primary.data.db.TaskReminderStatus
+import com.personalai.primary.data.db.TranscriptChunkDao
+import com.personalai.primary.data.db.TranscriptChunkEntity
 import com.personalai.primary.data.db.TranscriptDao
 import com.personalai.primary.data.db.TranscriptEntity
 import java.text.SimpleDateFormat
-import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
@@ -33,25 +38,53 @@ data class TemporalWindow(
     val label: String
 )
 
+data class ChunkRetrievalHit(
+    val chunk: TranscriptChunkEntity,
+    val score: Float
+)
+
 @Singleton
 class MemorySearchEngine @Inject constructor(
     private val transcriptDao: TranscriptDao,
-    private val memoryDao: MemoryDao
+    private val memoryDao: MemoryDao,
+    private val transcriptChunkDao: TranscriptChunkDao?,
+    private val embeddingEngine: EmbeddingEngine?
 ) {
+    constructor(transcriptDao: TranscriptDao, memoryDao: MemoryDao) : this(
+        transcriptDao = transcriptDao,
+        memoryDao = memoryDao,
+        transcriptChunkDao = null,
+        embeddingEngine = null
+    )
+
     private val timeFormatter = SimpleDateFormat("MMM dd HH:mm", Locale.getDefault())
 
-    // In-memory vector cache avoids repeatedly querying & deserializing SQLite BLOBs on every keystroke/query.
+    // In-memory vector cache keyed by (ownerType, ownerId) for the active embedding modelId.
     private val vectorCache = ConcurrentHashMap<Pair<EmbeddingOwnerType, String>, FloatArray>()
     @Volatile
-    private var cacheWarmed: Boolean = false
+    private var cachedModelId: String? = null
+
+    private fun activeModelId(): String = embeddingEngine?.activeModelId ?: LocalSemanticEmbedder.MODEL_ID
+
+    private suspend fun embedDoc(text: String): FloatArray {
+        return embeddingEngine?.embedDocument(text)?.getOrNull() ?: LocalSemanticEmbedder.embed(text)
+    }
+
+    private suspend fun embedQuery(text: String): FloatArray {
+        return embeddingEngine?.embedQuery(text)?.getOrNull() ?: LocalSemanticEmbedder.embed(text)
+    }
 
     private suspend fun ensureVectorCacheWarmed() {
-        if (cacheWarmed) return
-        val rows = memoryDao.getEmbeddingsByModel(LocalSemanticEmbedder.MODEL_ID)
+        val modelId = activeModelId()
+        if (cachedModelId == modelId && vectorCache.isNotEmpty()) return
+        if (cachedModelId != modelId) {
+            vectorCache.clear()
+        }
+        val rows = memoryDao.getEmbeddingsByModel(modelId)
         for (row in rows) {
             vectorCache[row.ownerType to row.ownerId] = LocalSemanticEmbedder.fromByteArray(row.vectorBlob)
         }
-        cacheWarmed = true
+        cachedModelId = modelId
     }
 
     fun evictMemoryVector(memoryId: String) {
@@ -60,19 +93,70 @@ class MemorySearchEngine @Inject constructor(
 
     fun clearVectorCache() {
         vectorCache.clear()
-        cacheWarmed = false
+        cachedModelId = null
     }
 
     suspend fun indexTranscript(transcript: TranscriptEntity) {
-        val vector = LocalSemanticEmbedder.embed(transcript.text)
-        vectorCache[EmbeddingOwnerType.TRANSCRIPT to transcript.transcriptId] = vector
+        val modelId = activeModelId()
+        val vector = embedDoc(transcript.text)
+        if (cachedModelId == modelId || cachedModelId == null) {
+            cachedModelId = modelId
+            vectorCache[EmbeddingOwnerType.TRANSCRIPT to transcript.transcriptId] = vector
+        }
         memoryDao.upsertEmbedding(
             EmbeddingVectorEntity(
                 vectorId = UUID.randomUUID().toString(),
                 ownerType = EmbeddingOwnerType.TRANSCRIPT,
                 ownerId = transcript.transcriptId,
-                modelId = LocalSemanticEmbedder.MODEL_ID,
-                dimensions = LocalSemanticEmbedder.DIMENSIONS,
+                modelId = modelId,
+                dimensions = vector.size,
+                vectorBlob = LocalSemanticEmbedder.toByteArray(vector),
+                updatedAtMs = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun indexTranscriptChunk(chunk: TranscriptChunkEntity) {
+        val modelId = activeModelId()
+        val text = buildString {
+            chunk.rollingSummary?.takeIf { it.isNotBlank() }?.let {
+                appendLine(it)
+            }
+            append(chunk.mergedText)
+        }.trim()
+        if (text.isBlank()) return
+        val vector = embedDoc(text)
+        if (cachedModelId == modelId || cachedModelId == null) {
+            cachedModelId = modelId
+            vectorCache[EmbeddingOwnerType.TRANSCRIPT_CHUNK to chunk.chunkId] = vector
+        }
+        memoryDao.upsertEmbedding(
+            EmbeddingVectorEntity(
+                vectorId = UUID.randomUUID().toString(),
+                ownerType = EmbeddingOwnerType.TRANSCRIPT_CHUNK,
+                ownerId = chunk.chunkId,
+                modelId = modelId,
+                dimensions = vector.size,
+                vectorBlob = LocalSemanticEmbedder.toByteArray(vector),
+                updatedAtMs = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun indexSummary(summary: SummaryEntity) {
+        val modelId = activeModelId()
+        val vector = embedDoc("${summary.title}\n${summary.markdownBody}")
+        if (cachedModelId == modelId || cachedModelId == null) {
+            cachedModelId = modelId
+            vectorCache[EmbeddingOwnerType.SUMMARY to summary.summaryId] = vector
+        }
+        memoryDao.upsertEmbedding(
+            EmbeddingVectorEntity(
+                vectorId = UUID.randomUUID().toString(),
+                ownerType = EmbeddingOwnerType.SUMMARY,
+                ownerId = summary.summaryId,
+                modelId = modelId,
+                dimensions = vector.size,
                 vectorBlob = LocalSemanticEmbedder.toByteArray(vector),
                 updatedAtMs = System.currentTimeMillis()
             )
@@ -80,20 +164,57 @@ class MemorySearchEngine @Inject constructor(
     }
 
     suspend fun indexMemory(memory: MemoryItemEntity) {
+        val modelId = activeModelId()
         val text = "${memory.category.name} ${memory.title} ${memory.content} ${memory.entitiesCsv}"
-        val vector = LocalSemanticEmbedder.embed(text)
-        vectorCache[EmbeddingOwnerType.MEMORY to memory.memoryId] = vector
+        val vector = embedDoc(text)
+        if (cachedModelId == modelId || cachedModelId == null) {
+            cachedModelId = modelId
+            vectorCache[EmbeddingOwnerType.MEMORY to memory.memoryId] = vector
+        }
         memoryDao.upsertEmbedding(
             EmbeddingVectorEntity(
                 vectorId = UUID.randomUUID().toString(),
                 ownerType = EmbeddingOwnerType.MEMORY,
                 ownerId = memory.memoryId,
-                modelId = LocalSemanticEmbedder.MODEL_ID,
-                dimensions = LocalSemanticEmbedder.DIMENSIONS,
+                modelId = modelId,
+                dimensions = vector.size,
                 vectorBlob = LocalSemanticEmbedder.toByteArray(vector),
                 updatedAtMs = System.currentTimeMillis()
             )
         )
+    }
+
+    suspend fun retrieveTopChunksForQuery(
+        query: String,
+        topK: Int = 3,
+        startMs: Long? = null,
+        endMs: Long? = null
+    ): List<ChunkRetrievalHit> {
+        val dao = transcriptChunkDao ?: return emptyList()
+        val chunks = if (startMs != null && endMs != null) {
+            dao.getByDateRange(startMs, endMs)
+        } else {
+            dao.getRecent(160)
+        }
+        if (chunks.isEmpty()) return emptyList()
+
+        ensureVectorCacheWarmed()
+        val qVec = embedQuery(query)
+        val qTokens = tokenizeForBoost(query)
+
+        return chunks.map { chunk ->
+            val chunkText = chunk.rollingSummary?.takeIf { it.isNotBlank() }?.let { "$it\n${chunk.mergedText}" }
+                ?: chunk.mergedText
+            val vec = vectorCache[EmbeddingOwnerType.TRANSCRIPT_CHUNK to chunk.chunkId]
+                ?: embedDoc(chunkText).also { vectorCache[EmbeddingOwnerType.TRANSCRIPT_CHUNK to chunk.chunkId] = it }
+            val sem = LocalSemanticEmbedder.cosineSimilarity(qVec, vec).coerceAtLeast(0f)
+            val lower = chunkText.lowercase()
+            val lex = if (qTokens.isEmpty()) 0f else qTokens.count { lower.contains(it) }.toFloat() / qTokens.size
+            val score = (sem * 0.65f) + (lex * 0.35f)
+            ChunkRetrievalHit(chunk, score)
+        }
+            .sortedByDescending { it.score }
+            .take(topK)
     }
 
     suspend fun searchMemoriesHybrid(
@@ -122,18 +243,18 @@ class MemorySearchEngine @Inject constructor(
         }
 
         ensureVectorCacheWarmed()
-        val queryVec = LocalSemanticEmbedder.embed(q)
+        val queryVec = embedQuery(q)
 
         return basePool.mapNotNull { mem ->
             val rawText = "${mem.title} ${mem.content} ${mem.entitiesCsv}".lowercase()
             val keywordHits = queryTokens.count { tok -> rawText.contains(tok) }
             val keywordScore = if (queryTokens.isEmpty()) 0f else keywordHits.toFloat() / queryTokens.size
             val storedVec = vectorCache[EmbeddingOwnerType.MEMORY to mem.memoryId]
-                ?: LocalSemanticEmbedder.embed("${mem.category.name} ${mem.title} ${mem.content} ${mem.entitiesCsv}")
+                ?: embedDoc("${mem.category.name} ${mem.title} ${mem.content} ${mem.entitiesCsv}")
                     .also { vectorCache[EmbeddingOwnerType.MEMORY to mem.memoryId] = it }
             val semScore = LocalSemanticEmbedder.cosineSimilarity(queryVec, storedVec).coerceAtLeast(0f)
             val pinBoost = if (mem.isPinned) 0.05f else 0f
-            val combined = (keywordScore * 0.65f) + (semScore * 0.35f) + pinBoost
+            val combined = (keywordScore * 0.60f) + (semScore * 0.40f) + pinBoost
             if (combined >= 0.14f || keywordHits > 0) {
                 ScoredMemoryResult(mem, combined)
             } else {
@@ -154,10 +275,10 @@ class MemorySearchEngine @Inject constructor(
         val temporal = parseTemporalWindow(question, nowMs) ?: parseTemporalWindow(expandedQuestion, nowMs)
         val boostedCategories = detectIntentCategories(expandedQuestion)
         val isAskingTasksOrCommitments = isTaskOrCommitmentQuery(question) || isTaskOrCommitmentQuery(expandedQuestion)
-        val queryVec = LocalSemanticEmbedder.embed(expandedQuestion)
+        val queryVec = embedQuery(expandedQuestion)
         val queryTokens = tokenizeForBoost(expandedQuestion)
 
-        // Full-corpus lexical FTS4 + substring retrieval (never truncated to last 200 clips!)
+        // Full-corpus lexical FTS4 + substring retrieval
         val ftsTranscripts = mutableListOf<TranscriptEntity>()
         val ftsMatchedIds = mutableSetOf<String>()
         val ftsQuery = buildSafeFtsQuery(queryTokens)
@@ -194,13 +315,17 @@ class MemorySearchEngine @Inject constructor(
             (memoryDao.getActiveMemories(350) + keywordMemories).distinctBy { it.memoryId }
         }
 
+        val candidateChunks = transcriptChunkDao?.let { dao ->
+            if (temporal != null) dao.getByDateRange(temporal.startMs, temporal.endMs) else dao.getRecent(120)
+        }.orEmpty()
+
         val allTasks = runCatching { memoryDao.getAllTasksList() }.getOrDefault(emptyList())
-        val openTasks = allTasks.filter { it.status == com.personalai.primary.data.db.TaskReminderStatus.OPEN }
+        val openTasks = allTasks.filter { it.status == TaskReminderStatus.OPEN }
         val resolvedTaskStatusByMemoryId = allTasks
-            .filter { it.memoryId != null && it.status != com.personalai.primary.data.db.TaskReminderStatus.OPEN }
+            .filter { it.memoryId != null && it.status != TaskReminderStatus.OPEN }
             .associate { it.memoryId!! to it.status }
 
-        if (candidateTranscripts.isEmpty() && candidateMemories.isEmpty() && openTasks.isEmpty()) {
+        if (candidateTranscripts.isEmpty() && candidateMemories.isEmpty() && openTasks.isEmpty() && candidateChunks.isEmpty()) {
             return emptyList()
         }
 
@@ -212,14 +337,14 @@ class MemorySearchEngine @Inject constructor(
             val memoryId: String?,
             val timestampMs: Long,
             val category: MemoryCategory?,
-            val certainty: com.personalai.primary.data.db.CertaintyLevel?,
+            val certainty: CertaintyLevel?,
             val text: String
         )
 
         val ranked = mutableListOf<RankedSnippet>()
         val isBroadTemporalAsk = temporal != null && isGenericSummaryOrRecallQuestion(question)
 
-        // 1. Authoritative Open Tasks (includes manual + Task items and due/priority metadata!)
+        // 1. Authoritative Open Tasks
         for (task in openTasks) {
             if (temporal != null && task.createdAtMs !in temporal.startMs..temporal.endMs &&
                 (task.dueAtMs == null || task.dueAtMs !in temporal.startMs..temporal.endMs)
@@ -230,7 +355,7 @@ class MemorySearchEngine @Inject constructor(
             val tokenRatio = if (queryTokens.isEmpty()) 0f else queryTokens.count { lower.contains(it) }.toFloat() / queryTokens.size
             val sem = LocalSemanticEmbedder.cosineSimilarity(
                 queryVec,
-                LocalSemanticEmbedder.embed("TASK ${task.title} ${task.notes}")
+                embedDoc("TASK ${task.title} ${task.notes}")
             ).coerceAtLeast(0f)
             val taskIntentBoost = if (isAskingTasksOrCommitments) 0.52f else 0f
             val priorityBoost = when (task.priority) {
@@ -258,24 +383,23 @@ class MemorySearchEngine @Inject constructor(
                         memoryId = task.memoryId,
                         timestampMs = task.dueAtMs ?: task.createdAtMs,
                         category = MemoryCategory.TASK,
-                        certainty = com.personalai.primary.data.db.CertaintyLevel.EXPLICIT,
+                        certainty = CertaintyLevel.EXPLICIT,
                         text = "[OPEN TASK • $prioLabel$duePart] ${task.title}$detailPart"
                     )
                 )
             }
         }
 
-        // 2. Active Vault Memories (completion-aware so checked-off tasks are never hallucinated as still open!)
+        // 2. Active Vault Memories
         for (mem in candidateMemories) {
             val resolvedStatus = resolvedTaskStatusByMemoryId[mem.memoryId]
             if (isAskingTasksOrCommitments && resolvedStatus != null) {
-                // Suppress completed/dismissed task memories when executive asks for open tasks/commitments
                 continue
             }
             val lower = "${mem.title} ${mem.content} ${mem.entitiesCsv}".lowercase()
             val tokenRatio = if (queryTokens.isEmpty()) 0f else queryTokens.count { lower.contains(it) }.toFloat() / queryTokens.size
             val vec = vectorCache[EmbeddingOwnerType.MEMORY to mem.memoryId]
-                ?: LocalSemanticEmbedder.embed("${mem.category.name} ${mem.title} ${mem.content} ${mem.entitiesCsv}")
+                ?: embedDoc("${mem.category.name} ${mem.title} ${mem.content} ${mem.entitiesCsv}")
                     .also { vectorCache[EmbeddingOwnerType.MEMORY to mem.memoryId] = it }
             val sem = LocalSemanticEmbedder.cosineSimilarity(queryVec, vec).coerceAtLeast(0f)
             val catBoost = if (mem.category in boostedCategories && resolvedStatus == null) 0.28f else 0f
@@ -300,15 +424,40 @@ class MemorySearchEngine @Inject constructor(
             }
         }
 
-        // 3. Spoken & Manual Transcripts across Full FTS Corpus
+        // 3. 5–10 Minute Transcript Chunks (Full-Day / Multi-Week RAG)
+        for (chunk in candidateChunks) {
+            val body = chunk.rollingSummary?.takeIf { it.isNotBlank() }?.let { "$it\n${chunk.mergedText}" } ?: chunk.mergedText
+            if (body.isBlank()) continue
+            val lower = body.lowercase()
+            val tokenRatio = if (queryTokens.isEmpty()) 0f else queryTokens.count { lower.contains(it) }.toFloat() / queryTokens.size
+            val vec = vectorCache[EmbeddingOwnerType.TRANSCRIPT_CHUNK to chunk.chunkId]
+                ?: embedDoc(body).also { vectorCache[EmbeddingOwnerType.TRANSCRIPT_CHUNK to chunk.chunkId] = it }
+            val sem = LocalSemanticEmbedder.cosineSimilarity(queryVec, vec).coerceAtLeast(0f)
+            val temporalBoost = if (isBroadTemporalAsk) 0.35f else 0f
+            val totalScore = (tokenRatio * 0.42f) + (sem * 0.45f) + temporalBoost
+            if (totalScore >= 0.24f) {
+                ranked.add(
+                    RankedSnippet(
+                        score = totalScore,
+                        transcriptId = chunk.chunkId,
+                        memoryId = null,
+                        timestampMs = chunk.startTimeMs,
+                        category = null,
+                        certainty = null,
+                        text = body.take(900)
+                    )
+                )
+            }
+        }
+
+        // 4. Spoken & Manual Transcripts across Full FTS Corpus
         for (tr in candidateTranscripts) {
             if (tr.text.isBlank() || tr.text.startsWith("[Inaudible")) continue
             val lower = tr.text.lowercase()
             val tokenRatio = if (queryTokens.isEmpty()) 0f else queryTokens.count { lower.contains(it) }.toFloat() / queryTokens.size
             val ftsBoost = if (tr.transcriptId in ftsMatchedIds) 0.34f else 0f
             val vec = vectorCache[EmbeddingOwnerType.TRANSCRIPT to tr.transcriptId]
-                ?: LocalSemanticEmbedder.embed(tr.text)
-                    .also { vectorCache[EmbeddingOwnerType.TRANSCRIPT to tr.transcriptId] = it }
+                ?: embedDoc(tr.text).also { vectorCache[EmbeddingOwnerType.TRANSCRIPT to tr.transcriptId] = it }
             val sem = LocalSemanticEmbedder.cosineSimilarity(queryVec, vec).coerceAtLeast(0f)
             val temporalBoost = if (isBroadTemporalAsk) 0.35f else 0f
             val totalScore = (tokenRatio * 0.45f) + (sem * 0.35f) + ftsBoost + temporalBoost

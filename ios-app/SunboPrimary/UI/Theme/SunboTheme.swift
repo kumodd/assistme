@@ -85,7 +85,7 @@ public enum SunboFormatters {
             .split(separator: " ")
             .map { part in
                 let lower = part.lowercased()
-                if ["ai", "asr", "ble", "vad", "uoai", "en", "hi", "sse"].contains(lower) {
+                if ["ai", "asr", "ble", "vad", "llm", "en", "hi", "rag"].contains(lower) {
                     return lower.uppercased()
                 }
                 return lower.prefix(1).uppercased() + lower.dropFirst()

@@ -102,14 +102,14 @@ fun RoleSelectionScreen(
             )
 
             RoleOptionCard(
-                recommendedLabel = "Single-phone • Simultaneous Listen & UOAI AI",
+                recommendedLabel = "Single-phone • Standalone Local AI",
                 title = "Sovereign Vault — All-in-One Live AI",
-                description = "Listens on-device with Silero VAD and transcribes & extracts memories simultaneously via your running on-device UOAI Provider — no second phone or Bluetooth needed.",
+                description = "Listens on-device with Silero VAD and transcribes, embeds, & extracts memories in-process with Maya/Whisper ASR and LiteRT-LM Gemma 4 — zero external apps or network.",
                 highlights = listOf(
-                    "Simultaneous on-device Silero VAD capture + live UOAI Gemma 4 ASR",
-                    "Real-time streaming captions & automatic memory/task extraction",
-                    "AES-256-GCM encrypted vault shared seamlessly with Sunbo 2nd Mind",
-                    "100% single-device offline — zero Bluetooth & zero cloud APIs"
+                    "Simultaneous on-device Silero VAD + CPU/NPU Hinglish ASR",
+                    "In-process LiteRT-LM Gemma 4 memory extraction & RAG retrieval",
+                    "Hardware-aware 12GB Mode B / 16GB+ Mode A residency management",
+                    "100% single-device air-gapped — zero Bluetooth & zero network"
                 ),
                 icon = Icons.Default.Shield,
                 accentColor = SecondMindColors.EmeraldPrivacy,

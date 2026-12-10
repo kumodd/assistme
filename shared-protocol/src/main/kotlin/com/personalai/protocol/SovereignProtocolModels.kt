@@ -24,7 +24,7 @@ enum class SovereignPipelineAction {
     RETRY_FAILED_EXTRACTION,
     PURGE_EXPIRED_AUDIO,
     DELETE_SEGMENT_AUDIO,
-    REFRESH_UOAI
+    REFRESH_LOCAL_AI
 }
 
 @Serializable
@@ -49,13 +49,13 @@ data class SovereignLiveStatusPayload(
     val lastProviderUsed: String? = null,
     val pipelineBackoffMessage: String? = null,
     val pipelineError: String? = null,
-    val uoaiStatusLabel: String = "Checking UOAI",
-    val uoaiReady: Boolean = false,
-    val uoaiActiveModelName: String? = null,
-    val uoaiAsrProviderId: String = "gemma4",
-    val uoaiAsrScriptName: String = "CANONICAL",
+    val localAiStatusLabel: String = "Initializing Local AI",
+    val localAiReady: Boolean = false,
+    val activeLlmModelName: String? = null,
+    val asrBackendId: String = "maya_transcribe",
+    val asrScriptName: String = "CANONICAL",
     val asrLanguageName: String = "HINGLISH",
-    val llmProviderName: String = "UOAI_OFFLINE",
+    val llmProviderName: String = "LOCAL_LITERT_LM",
     val autoTranscribe: Boolean = true,
     val autoExtractMemory: Boolean = true,
     val audioRetentionPolicyName: String = "DAYS_3",
@@ -97,8 +97,8 @@ data class SovereignConfigUpdatePayload(
     val useStreamingAsr: Boolean? = null,
     val privacyKillSwitch: Boolean? = null,
     val asrLanguageName: String? = null,
-    val uoaiAsrProviderId: String? = null,
-    val uoaiAsrScriptName: String? = null,
+    val asrBackendId: String? = null,
+    val asrScriptName: String? = null,
     val llmProviderName: String? = null,
     val autoTranscribe: Boolean? = null,
     val autoExtractMemory: Boolean? = null,

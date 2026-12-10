@@ -437,7 +437,7 @@ class RemoteSovereignController @Inject constructor(
             if (activeAskQueryId == queryId && _isAskingRemote.value) {
                 _isAskingRemote.value = false
                 activeAskQueryId = null
-                _notice.value = "Remote Ask timed out — check Sovereign Vault UOAI Provider."
+                _notice.value = "Remote Ask timed out — check Sovereign Vault Local AI runtime."
                 bleClient.setConnectionPriorityHigh(false)
             }
         }

@@ -96,8 +96,12 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.personalai.primary.ai.contracts.AsrBackendId
+import com.personalai.primary.ai.contracts.AsrScriptMode
+import com.personalai.primary.ai.contracts.EmbeddingBackendId
+import com.personalai.primary.ai.models.LocalModelScanner
+import com.personalai.primary.ai.models.ModelCategory as AiModelCategory
 import com.personalai.primary.asr.AsrLanguageMode
-import com.personalai.primary.asr.UoaiAsrScript
 import com.personalai.primary.audio.AudioRetentionPolicy
 import com.personalai.primary.audio.ExportedAudioResult
 import com.personalai.primary.data.db.AsrProcessingStatus
@@ -107,14 +111,14 @@ import com.personalai.primary.data.db.SummaryType
 import com.personalai.primary.data.db.SyncedSegmentEntity
 import com.personalai.primary.data.db.TaskReminderEntity
 import com.personalai.primary.data.db.TaskReminderStatus
+import com.personalai.primary.data.prefs.DeviceTierOverride
 import com.personalai.primary.memory.LlmProviderType
-import com.personalai.primary.memory.uoai.UoaiConnectionState
-import com.personalai.primary.memory.uoai.UoaiConstants
 import com.personalai.primary.ui.MemoryVaultFilter
 import com.personalai.primary.ui.screens.AskAiTab
 import com.personalai.primary.ui.screens.AudioRetentionBarCard
 import com.personalai.primary.ui.screens.GallerySectionLabel
 import com.personalai.primary.ui.screens.GalleryTopBar
+import com.personalai.primary.ui.screens.LocalAiRuntimeStatusCard
 import com.personalai.primary.ui.screens.MemoryHubTab
 import com.personalai.primary.ui.screens.MetricTile
 import com.personalai.primary.ui.screens.MindSurfaceCard
@@ -123,7 +127,6 @@ import com.personalai.primary.ui.screens.SelectableOptionCard
 import com.personalai.primary.ui.screens.SoftPillButton
 import com.personalai.primary.ui.screens.StarEyebrowBadge
 import com.personalai.primary.ui.screens.StatusPill
-import com.personalai.primary.ui.screens.UoaiConnectionStatusCard
 import com.personalai.primary.ui.screens.formatDurationFriendly
 import com.personalai.primary.ui.screens.formatHumanEnum
 import com.personalai.primary.ui.screens.formatStorageBytes
@@ -151,12 +154,11 @@ fun SovereignVaultShell(
     onResumeStandby: () -> Unit,
     onStopListening: () -> Unit,
     onClearCaptureError: () -> Unit,
-    onLaunchUoaiRegistration: (Intent) -> Unit,
-    onOpenUoaiProvider: (Intent?) -> Unit,
-    onRefreshUoai: () -> Unit,
-    onClearUoaiCredentials: () -> Unit,
-    onLoadUoaiAudioModel: (String) -> Unit,
-    onUnloadUoaiAudioModels: () -> Unit,
+    onRefreshLocalAiRuntime: () -> Unit,
+    onReleaseTransientAiModels: () -> Unit,
+    onRunNightDeepBriefNow: () -> Unit,
+    onOpenModelManager: () -> Unit,
+    onOpenBenchmarkLab: () -> Unit,
     onRunPendingAsrNow: () -> Unit,
     onRetrySegmentAsr: (String) -> Unit,
     onRetryAllFailedAsr: () -> Unit,
@@ -202,9 +204,14 @@ fun SovereignVaultShell(
     onSetAudioSource: (AudioSourcePreset) -> Unit,
     onSetUseStreamingAsr: (Boolean) -> Unit,
     onSetPrivacyKillSwitch: (Boolean) -> Unit,
+    onSetAsrBackendId: (AsrBackendId) -> Unit,
     onSetAsrLanguage: (AsrLanguageMode) -> Unit,
-    onSetUoaiAsrProviderId: (String) -> Unit,
-    onSetUoaiAsrScript: (UoaiAsrScript) -> Unit,
+    onSetAsrScriptMode: (AsrScriptMode) -> Unit,
+    onSetPreferredLlmModelId: (String) -> Unit,
+    onSetEmbeddingBackendId: (EmbeddingBackendId) -> Unit,
+    onSetDeviceTierOverride: (DeviceTierOverride) -> Unit,
+    onSetEnableMtp: (Boolean) -> Unit,
+    onSetEodThinkingBudget: (Int) -> Unit,
     onSetLlmProvider: (LlmProviderType) -> Unit,
     onSetAutoTranscribe: (Boolean) -> Unit,
     onSetAutoExtractMemory: (Boolean) -> Unit,
@@ -289,13 +296,14 @@ fun SovereignVaultShell(
                     title = "Sunbo",
                     centered = false,
                     trailing = {
-                        val conn = uiState.uoaiConnection
-                        val ready = conn is UoaiConnectionState.Connected
+                        val res = uiState.residencySnapshot
+                        val hasModels = uiState.localModels.any { it.isPresent }
+                        val ready = res.llmResident || res.asrResident || hasModels
                         StatusPill(
                             label = when {
-                                conn is UoaiConnectionState.Connected ->
-                                    conn.activeModel?.name?.takeIf { it.isNotBlank() }?.take(12) ?: "Gemma 4"
-                                else -> "Setup UOAI"
+                                res.activeLlmModelId != null -> res.activeLlmModelId.take(12)
+                                hasModels -> uiState.primarySettings.preferredLlmModelId.take(12)
+                                else -> "Models Needed"
                             },
                             dotColor = if (ready) SecondMindColors.EmeraldPrivacy else SecondMindColors.AmberHighlight,
                             containerColor = if (ready) SecondMindColors.EmeraldContainer else SecondMindColors.AmberContainer,
@@ -307,10 +315,11 @@ fun SovereignVaultShell(
                     title = "Ask Sunbo",
                     centered = false,
                     trailing = {
-                        val conn = uiState.uoaiConnection
-                        if (conn is UoaiConnectionState.Connected) {
+                        val res = uiState.residencySnapshot
+                        val hasLlm = res.llmResident || uiState.localModels.any { it.spec.category == AiModelCategory.LLM && it.isPresent }
+                        if (hasLlm) {
                             StatusPill(
-                                label = conn.activeModel?.name?.take(12) ?: "Gemma 4",
+                                label = (res.activeLlmModelId ?: uiState.primarySettings.preferredLlmModelId).take(12),
                                 dotColor = SecondMindColors.EmeraldPrivacy,
                                 containerColor = SecondMindColors.EmeraldContainer
                             )
@@ -483,9 +492,7 @@ fun SovereignVaultShell(
                     onResumeStandby = onResumeStandby,
                     onRequestStopListening = { confirmStopCapture = true },
                     onClearCaptureError = onClearCaptureError,
-                    onLaunchUoaiRegistration = onLaunchUoaiRegistration,
-                    onOpenUoaiProvider = onOpenUoaiProvider,
-                    onRefreshUoai = onRefreshUoai,
+                    onOpenModelManager = onOpenModelManager,
                     onToggleAudioPlayback = onToggleAudioPlayback,
                     onToggleTaskDone = { id, done ->
                         onUpdateTaskStatus(id, if (done) TaskReminderStatus.DONE else TaskReminderStatus.OPEN)
@@ -513,10 +520,8 @@ fun SovereignVaultShell(
                     listState = askListState,
                     onAskQuestion = onAskQuestion,
                     onStopAskAi = onStopAskAi,
-                    onLaunchUoaiRegistration = onLaunchUoaiRegistration,
-                    onOpenUoaiProvider = onOpenUoaiProvider,
-                    onRefreshUoaiConnection = onRefreshUoai,
-                    onClearUoaiCredentials = onClearUoaiCredentials,
+                    onRefreshRuntime = onRefreshLocalAiRuntime,
+                    onOpenModelManager = onOpenModelManager,
                     onInspectSourceTranscript = openTranscriptSource,
                     onInspectMemoryInVault = { memId ->
                         onMemoryVaultFilterChange(MemoryVaultFilter.ACTIVE)
@@ -587,8 +592,6 @@ fun SovereignVaultShell(
                     onRetrySegmentAsr = onRetrySegmentAsr,
                     onRetryAllFailedAsr = onRetryAllFailedAsr,
                     onRunPendingAsrNow = onRunPendingAsrNow,
-                    onLaunchUoaiRegistration = onLaunchUoaiRegistration,
-                    onOpenUoaiProvider = onOpenUoaiProvider,
                     onClearHighlight = { onHighlightTranscript(null) },
                     onOpenSettings = { selectedTab = 4 }
                 )
@@ -596,21 +599,25 @@ fun SovereignVaultShell(
                     uiState = uiState,
                     onOpenBatterySettings = onOpenBatterySettings,
                     onOpenAppSettings = onOpenAppSettings,
-                    onLaunchUoaiRegistration = onLaunchUoaiRegistration,
-                    onOpenUoaiProvider = onOpenUoaiProvider,
-                    onRefreshUoai = onRefreshUoai,
-                    onClearUoaiCredentials = onClearUoaiCredentials,
-                    onLoadUoaiAudioModel = onLoadUoaiAudioModel,
-                    onUnloadUoaiAudioModels = onUnloadUoaiAudioModels,
+                    onRefreshLocalAiRuntime = onRefreshLocalAiRuntime,
+                    onReleaseTransientAiModels = onReleaseTransientAiModels,
+                    onRunNightDeepBriefNow = onRunNightDeepBriefNow,
+                    onOpenModelManager = onOpenModelManager,
+                    onOpenBenchmarkLab = onOpenBenchmarkLab,
                     onSetVadThreshold = onSetVadThreshold,
                     onSetSilenceTimeoutMs = onSetSilenceTimeoutMs,
                     onSetMaxSegmentDurationMs = onSetMaxSegmentDurationMs,
                     onSetAudioSource = onSetAudioSource,
                     onSetUseStreamingAsr = onSetUseStreamingAsr,
                     onSetPrivacyKillSwitch = onSetPrivacyKillSwitch,
+                    onSetAsrBackendId = onSetAsrBackendId,
                     onSetAsrLanguage = onSetAsrLanguage,
-                    onSetUoaiAsrProviderId = onSetUoaiAsrProviderId,
-                    onSetUoaiAsrScript = onSetUoaiAsrScript,
+                    onSetAsrScriptMode = onSetAsrScriptMode,
+                    onSetPreferredLlmModelId = onSetPreferredLlmModelId,
+                    onSetEmbeddingBackendId = onSetEmbeddingBackendId,
+                    onSetDeviceTierOverride = onSetDeviceTierOverride,
+                    onSetEnableMtp = onSetEnableMtp,
+                    onSetEodThinkingBudget = onSetEodThinkingBudget,
                     onSetLlmProvider = onSetLlmProvider,
                     onSetAutoTranscribe = onSetAutoTranscribe,
                     onSetAutoExtractMemory = onSetAutoExtractMemory,
@@ -645,7 +652,7 @@ fun SovereignVaultShell(
             onDismissRequest = { confirmStopCapture = false },
             containerColor = SecondMindColors.CardSurface,
             title = { Text("Stop Sovereign Vault listening?") },
-            text = { Text("Microphone capture will stop cleanly and any in-progress speech will be encrypted and sent to UOAI Provider.") },
+            text = { Text("Microphone capture will stop cleanly and any in-progress speech will be encrypted and transcribed locally.") },
             confirmButton = {
                 TextButton(onClick = {
                     confirmStopCapture = false
@@ -669,9 +676,7 @@ private fun SovereignLiveTab(
     onResumeStandby: () -> Unit,
     onRequestStopListening: () -> Unit,
     onClearCaptureError: () -> Unit,
-    onLaunchUoaiRegistration: (Intent) -> Unit,
-    onOpenUoaiProvider: (Intent?) -> Unit,
-    onRefreshUoai: () -> Unit,
+    onOpenModelManager: () -> Unit,
     onToggleAudioPlayback: (SyncedSegmentEntity) -> Unit,
     onToggleTaskDone: (String, Boolean) -> Unit,
     onCaptureThoughtClick: () -> Unit,
@@ -689,8 +694,10 @@ private fun SovereignLiveTab(
     val isActive = cap.state.isActiveSession
     val isPaused = cap.state == SovereignCaptureState.PAUSED_STANDBY
     val hasMic = uiState.permissions.hasMicPermission
-    val uoaiReady = uiState.uoaiConnection is UoaiConnectionState.Connected
-    val showQuickSetup = !hasMic || !uoaiReady
+    val hasLocalModels = uiState.residencySnapshot.asrResident ||
+        uiState.residencySnapshot.llmResident ||
+        uiState.localModels.any { it.isPresent }
+    val showQuickSetup = !hasMic || !hasLocalModels
 
     val recentTranscribed = remember(uiState.segmentsWithTranscripts) {
         uiState.segmentsWithTranscripts.filter { it.transcript != null }.take(4)
@@ -717,7 +724,7 @@ private fun SovereignLiveTab(
                 color = SecondMindColors.PrimaryInk
             )
             Text(
-                "Sovereign Vault • Single-device listen & UOAI AI • ${formatDurationFriendly(ins.todaySpokenSeconds)} today",
+                "Sovereign Vault • Standalone Local AI (${uiState.residencySnapshot.activeProfile.label.substringBefore(" ")}) • ${formatDurationFriendly(ins.todaySpokenSeconds)} today",
                 style = MaterialTheme.typography.bodySmall,
                 color = SecondMindColors.SecondaryInk
             )
@@ -847,7 +854,7 @@ private fun SovereignLiveTab(
             }
         }
 
-        // Live Simultaneous UOAI Processing Strip
+        // Live Simultaneous In-Process Pipeline Strip
         if (pipe.isTranscribing || pipe.isExtracting || pipe.streamingTranscriptText.isNotBlank() || !pipe.backoffMessage.isNullOrBlank() || pipe.queuedCount > 0) {
             MindSurfaceCard(borderColor = SecondMindColors.CyanAccent.copy(alpha = 0.35f)) {
                 Row(
@@ -856,7 +863,7 @@ private fun SovereignLiveTab(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        "Simultaneous UOAI Pipeline",
+                        "Simultaneous In-Process AI Pipeline",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = SecondMindColors.PrimaryInk
@@ -871,7 +878,7 @@ private fun SovereignLiveTab(
                 }
                 if (pipe.isTranscribing) {
                     Text(
-                        "Transcribing clip #${pipe.activeSegmentSequence ?: "-"} via UOAI (${uiState.primarySettings.uoaiAsrProviderId})...",
+                        "Transcribing clip #${pipe.activeSegmentSequence ?: "-"} via ${uiState.primarySettings.asrBackendId.displayName}...",
                         style = MaterialTheme.typography.bodySmall,
                         color = SecondMindColors.CyanAccent
                     )
@@ -899,7 +906,7 @@ private fun SovereignLiveTab(
                 }
                 if (pipe.isExtracting) {
                     Text(
-                        "Distilling memories & tasks via UOAI Gemma 4...",
+                        "Distilling memories & tasks via LiteRT-LM...",
                         style = MaterialTheme.typography.bodySmall,
                         color = SecondMindColors.VioletAi
                     )
@@ -917,7 +924,7 @@ private fun SovereignLiveTab(
             }
         }
 
-        // Guided 2-Step Quick Setup (Mic + UOAI Provider — zero Bluetooth needed!)
+        // Guided 2-Step Quick Setup (Mic + Local Model Sideload)
         if (showQuickSetup) {
             MindSurfaceCard {
                 StarEyebrowBadge(label = "Single-device setup (no Bluetooth needed)")
@@ -933,24 +940,11 @@ private fun SovereignLiveTab(
                     actionLabel = "Grant",
                     onAction = onRequestPermissions
                 )
-                val conn = uiState.uoaiConnection
                 SovereignChecklistRow(
-                    done = uoaiReady,
-                    label = "Connect running UOAI Provider (Gemma 4 / Whisper / Cactus)",
-                    actionLabel = when (conn) {
-                        is UoaiConnectionState.NeedsRegistration -> "Approve"
-                        is UoaiConnectionState.ProviderNotRunning,
-                        is UoaiConnectionState.ModelNotReady -> "Open UOAI"
-                        else -> "Setup"
-                    },
-                    onAction = {
-                        when (conn) {
-                            is UoaiConnectionState.NeedsRegistration -> onLaunchUoaiRegistration(conn.registrationIntent)
-                            is UoaiConnectionState.ProviderNotRunning -> onOpenUoaiProvider(conn.launchProviderIntent)
-                            is UoaiConnectionState.ModelNotReady -> onOpenUoaiProvider(conn.launchProviderIntent)
-                            else -> onOpenSettings()
-                        }
-                    }
+                    done = hasLocalModels,
+                    label = "Sideload local models (Gemma 4 + Maya/Whisper ASR)",
+                    actionLabel = "Model Manager",
+                    onAction = onOpenModelManager
                 )
             }
         }
@@ -1084,7 +1078,7 @@ private fun SovereignLiveTab(
             }
             if (openTasks.isEmpty()) {
                 Text(
-                    "Speak naturally — commitments, tasks, and deadlines appear here automatically via UOAI Gemma 4.",
+                    "Speak naturally — commitments, tasks, and deadlines appear here automatically via LiteRT-LM Gemma 4.",
                     style = MaterialTheme.typography.bodySmall,
                     color = SecondMindColors.SecondaryInk
                 )
@@ -1187,8 +1181,6 @@ private fun SovereignAudioTab(
     onRetrySegmentAsr: (String) -> Unit,
     onRetryAllFailedAsr: () -> Unit,
     onRunPendingAsrNow: () -> Unit,
-    onLaunchUoaiRegistration: (Intent) -> Unit,
-    onOpenUoaiProvider: (Intent?) -> Unit,
     onClearHighlight: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
@@ -1320,30 +1312,6 @@ private fun SovereignAudioTab(
                         onClick = onRetryAllFailedAsr
                     )
                 }
-                when (val conn = uiState.uoaiConnection) {
-                    is UoaiConnectionState.NeedsRegistration -> SoftPillButton(
-                        text = "Approve UOAI",
-                        compact = true,
-                        containerColor = SecondMindColors.BlueSoftContainer,
-                        contentColor = SecondMindColors.CyanAccent,
-                        onClick = { onLaunchUoaiRegistration(conn.registrationIntent) }
-                    )
-                    is UoaiConnectionState.ProviderNotRunning -> SoftPillButton(
-                        text = "Open UOAI",
-                        compact = true,
-                        containerColor = SecondMindColors.BlueSoftContainer,
-                        contentColor = SecondMindColors.CyanAccent,
-                        onClick = { onOpenUoaiProvider(conn.launchProviderIntent) }
-                    )
-                    is UoaiConnectionState.ModelNotReady -> SoftPillButton(
-                        text = "Load UOAI Model",
-                        compact = true,
-                        containerColor = SecondMindColors.BlueSoftContainer,
-                        contentColor = SecondMindColors.CyanAccent,
-                        onClick = { onOpenUoaiProvider(conn.launchProviderIntent) }
-                    )
-                    else -> Unit
-                }
             }
             if (uiState.pipeline.isTranscribing) {
                 LinearProgressIndicator(
@@ -1374,7 +1342,7 @@ private fun SovereignAudioTab(
                     } else {
                         Text("No captured clips yet.", fontWeight = FontWeight.SemiBold, color = SecondMindColors.PrimaryInk)
                         Text(
-                            "Tap Start Listening on the Live tab and speak — Silero VAD captures speech locally and UOAI Provider transcribes it in real time.",
+                            "Tap Start Listening on the Live tab and speak — Silero VAD captures speech locally and in-process ASR transcribes it offline.",
                             style = MaterialTheme.typography.bodySmall,
                             color = SecondMindColors.SecondaryInk
                         )
@@ -1437,7 +1405,7 @@ private fun SovereignAudioTab(
 
                     if (seg.asrStatus == AsrProcessingStatus.PROCESSING) {
                         Text(
-                            "Transcribing via UOAI (${uiState.primarySettings.uoaiAsrProviderId})...",
+                            "Transcribing via ${uiState.primarySettings.asrBackendId.displayName}...",
                             color = SecondMindColors.CyanAccent,
                             style = MaterialTheme.typography.bodySmall
                         )
@@ -1461,8 +1429,8 @@ private fun SovereignAudioTab(
                     } else {
                         Text(
                             text = when (seg.asrStatus) {
-                                AsrProcessingStatus.PENDING -> "Queued for UOAI offline transcription..."
-                                AsrProcessingStatus.PROCESSING -> "Transcribing via UOAI..."
+                                AsrProcessingStatus.PENDING -> "Queued for local offline transcription..."
+                                AsrProcessingStatus.PROCESSING -> "Transcribing in-process..."
                                 AsrProcessingStatus.FAILED -> "ASR Failed (audio preserved): ${seg.asrError ?: "Unknown error"}"
                                 AsrProcessingStatus.COMPLETED -> "No transcript text"
                             },
@@ -1553,21 +1521,25 @@ private fun SovereignSettingsTab(
     uiState: SovereignVaultUiState,
     onOpenBatterySettings: () -> Unit,
     onOpenAppSettings: () -> Unit,
-    onLaunchUoaiRegistration: (Intent) -> Unit,
-    onOpenUoaiProvider: (Intent?) -> Unit,
-    onRefreshUoai: () -> Unit,
-    onClearUoaiCredentials: () -> Unit,
-    onLoadUoaiAudioModel: (String) -> Unit,
-    onUnloadUoaiAudioModels: () -> Unit,
+    onRefreshLocalAiRuntime: () -> Unit,
+    onReleaseTransientAiModels: () -> Unit,
+    onRunNightDeepBriefNow: () -> Unit,
+    onOpenModelManager: () -> Unit,
+    onOpenBenchmarkLab: () -> Unit,
     onSetVadThreshold: (Float) -> Unit,
     onSetSilenceTimeoutMs: (Int) -> Unit,
     onSetMaxSegmentDurationMs: (Int) -> Unit,
     onSetAudioSource: (AudioSourcePreset) -> Unit,
     onSetUseStreamingAsr: (Boolean) -> Unit,
     onSetPrivacyKillSwitch: (Boolean) -> Unit,
+    onSetAsrBackendId: (AsrBackendId) -> Unit,
     onSetAsrLanguage: (AsrLanguageMode) -> Unit,
-    onSetUoaiAsrProviderId: (String) -> Unit,
-    onSetUoaiAsrScript: (UoaiAsrScript) -> Unit,
+    onSetAsrScriptMode: (AsrScriptMode) -> Unit,
+    onSetPreferredLlmModelId: (String) -> Unit,
+    onSetEmbeddingBackendId: (EmbeddingBackendId) -> Unit,
+    onSetDeviceTierOverride: (DeviceTierOverride) -> Unit,
+    onSetEnableMtp: (Boolean) -> Unit,
+    onSetEodThinkingBudget: (Int) -> Unit,
     onSetLlmProvider: (LlmProviderType) -> Unit,
     onSetAutoTranscribe: (Boolean) -> Unit,
     onSetAutoExtractMemory: (Boolean) -> Unit,
@@ -1608,7 +1580,7 @@ private fun SovereignSettingsTab(
                 Text("100% On-Device Sovereign Vault", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = SecondMindColors.EmeraldPrivacy)
             }
             Text(
-                "Single-device zero-cloud architecture. Microphone capture, Silero VAD, AES-256-GCM encryption, UOAI Provider Gemma 4 ASR/LLM (127.0.0.1:8765), and semantic search all run strictly on this phone.",
+                "Single-device zero-network architecture. Microphone capture, Silero VAD, AES-256-GCM encryption, Hinglish ASR (CPU/QNN), LiteRT-LM Gemma 4, and local vector search all run in-process on this phone.",
                 style = MaterialTheme.typography.bodySmall,
                 color = SecondMindColors.PrimaryInk
             )
@@ -1624,7 +1596,7 @@ private fun SovereignSettingsTab(
                 StatusPill(label = "Sovereign Vault", dotColor = SecondMindColors.HeroCoral, containerColor = SecondMindColors.HeroCoralSoft)
             }
             Text(
-                "Listening and processing simultaneously on this single device via UOAI Provider. Switch to Primary or Secondary role anytime without losing local data.",
+                "Listening and processing simultaneously on this single device with zero external provider apps. Switch to Primary or Secondary role anytime without losing local data.",
                 style = MaterialTheme.typography.bodySmall,
                 color = SecondMindColors.SecondaryInk
             )
@@ -1786,78 +1758,32 @@ private fun SovereignSettingsTab(
             )
         }
 
-        GallerySectionLabel("UOAI Provider & Offline AI")
+        GallerySectionLabel("Standalone Local AI Runtime")
         MindSurfaceCard {
-            StarEyebrowBadge(label = "Direct Gemma 4 Multimodal + Local LLM")
-            UoaiConnectionStatusCard(
-                connection = uiState.uoaiConnection,
-                notice = uiState.uoaiNotice,
-                onLaunchRegistration = onLaunchUoaiRegistration,
-                onOpenProvider = onOpenUoaiProvider,
-                onRefresh = onRefreshUoai,
-                onClearCredentials = onClearUoaiCredentials,
-                compact = false
+            LocalAiRuntimeStatusCard(
+                snapshot = uiState.residencySnapshot,
+                localModels = uiState.localModels,
+                appSettings = pri,
+                notice = uiState.localAiNotice,
+                isRemoteProxy = false,
+                compact = false,
+                onRefresh = onRefreshLocalAiRuntime,
+                onOpenModelManager = onOpenModelManager,
+                onOpenBenchmark = onOpenBenchmarkLab,
+                onReleaseTransient = onReleaseTransientAiModels
             )
 
-            val discoveredProviders = uiState.uoaiAudioProviders
-            val audioStatus = uiState.uoaiAudioStatus
-            val providerById = remember(discoveredProviders) { discoveredProviders.associateBy { it.id.lowercase() } }
-            val engineOptions = remember(discoveredProviders) {
-                val builtins = listOf(
-                    UoaiConstants.AUDIO_PROVIDER_GEMMA4 to "Gemma 4 (Preferred)",
-                    UoaiConstants.AUDIO_PROVIDER_AUTO to "Auto",
-                    UoaiConstants.AUDIO_PROVIDER_WHISPER to "Whisper",
-                    UoaiConstants.AUDIO_PROVIDER_CACTUS to "Cactus Hinglish"
+            Text("On-Device ASR Backend (CPU 4-Thread / QNN)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = SecondMindColors.PrimaryInk)
+            AsrBackendId.entries.forEach { backend ->
+                val modelPresent = backend == AsrBackendId.ANDROID_ON_DEVICE_FALLBACK ||
+                    (backend == AsrBackendId.GEMMA4_NATIVE_AUDIO && uiState.localModels.any { it.spec.category == AiModelCategory.LLM && it.isPresent }) ||
+                    uiState.localModels.firstOrNull { it.spec.id == backend.wireId }?.isPresent == true
+                SelectableOptionCard(
+                    title = "${backend.displayName}${if (modelPresent) " • Ready" else " • Not Pushed"}",
+                    subtitle = backend.subtitle,
+                    selected = pri.asrBackendId == backend,
+                    onClick = { onSetAsrBackendId(backend) }
                 )
-                val extras = discoveredProviders
-                    .filter { !it.builtin && it.enabled && it.id.isNotBlank() }
-                    .map { it.id to it.name.ifBlank { it.id } }
-                builtins + extras
-            }
-
-            Text("UOAI Transcription Engine", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = SecondMindColors.PrimaryInk)
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                engineOptions.forEach { (id, label) ->
-                    val liveInfo = providerById[id.lowercase()]
-                    val readySuffix = if (liveInfo?.ready == true || (id == UoaiConstants.AUDIO_PROVIDER_GEMMA4 && audioStatus?.gemma4AudioReady == true)) " • Ready" else ""
-                    FilterChip(
-                        selected = pri.uoaiAsrProviderId.equals(id, ignoreCase = true),
-                        onClick = { onSetUoaiAsrProviderId(id) },
-                        colors = cardChipColors,
-                        border = null,
-                        shape = RoundedCornerShape(50),
-                        label = { Text("$label$readySuffix", style = MaterialTheme.typography.labelSmall) }
-                    )
-                }
-            }
-
-            if (pri.uoaiAsrProviderId.equals(UoaiConstants.AUDIO_PROVIDER_WHISPER, ignoreCase = true) ||
-                pri.uoaiAsrProviderId.equals(UoaiConstants.AUDIO_PROVIDER_CACTUS, ignoreCase = true)
-            ) {
-                val quickModels = if (pri.uoaiAsrProviderId.equals(UoaiConstants.AUDIO_PROVIDER_WHISPER, ignoreCase = true)) {
-                    listOf("fast" to "Load Tiny", "balanced" to "Load Base", "accurate" to "Load Small")
-                } else {
-                    listOf("akshar-v4" to "Load Akshar v4", "akshar-lite-v4" to "Load Lite", "shruti-hi" to "Load Shruti")
-                }
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    quickModels.forEach { (modelKey, btnLabel) ->
-                        SoftPillButton(
-                            text = btnLabel,
-                            compact = true,
-                            enabled = !uiState.isManagingUoaiAudioModel,
-                            onClick = { onLoadUoaiAudioModel(modelKey) }
-                        )
-                    }
-                    TextButton(onClick = onUnloadUoaiAudioModels, enabled = !uiState.isManagingUoaiAudioModel) {
-                        Text("Unload", style = MaterialTheme.typography.labelSmall)
-                    }
-                }
             }
 
             Text("Language Mode", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = SecondMindColors.PrimaryInk)
@@ -1875,11 +1801,11 @@ private fun SovereignSettingsTab(
             }
 
             Text("Hinglish Script Output", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = SecondMindColors.PrimaryInk)
-            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                UoaiAsrScript.entries.forEach { script ->
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                AsrScriptMode.entries.forEach { script ->
                     FilterChip(
-                        selected = pri.uoaiAsrScript == script,
-                        onClick = { onSetUoaiAsrScript(script) },
+                        selected = pri.asrScriptMode == script,
+                        onClick = { onSetAsrScriptMode(script) },
                         colors = cardChipColors,
                         border = null,
                         shape = RoundedCornerShape(50),
@@ -1892,8 +1818,8 @@ private fun SovereignSettingsTab(
             LlmProviderType.entries.forEach { llm ->
                 SelectableOptionCard(
                     title = llm.displayName,
-                    subtitle = if (llm == LlmProviderType.UOAI_OFFLINE) {
-                        "On-device Gemma 4 via local loopback (127.0.0.1:8765)"
+                    subtitle = if (llm == LlmProviderType.LOCAL_LITERT_LM) {
+                        "In-process Gemma 4 / Qwen3 / LFM3 via LiteRT-LM (GPU + MTP)"
                     } else {
                         "Zero-dependency built-in extractor & search fallback"
                     },
@@ -1902,12 +1828,101 @@ private fun SovereignSettingsTab(
                 )
             }
 
+            if (pri.llmProviderType == LlmProviderType.LOCAL_LITERT_LM) {
+                Text("Preferred .litertlm Model", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = SecondMindColors.PrimaryInk)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    val llmSlots = listOf("auto" to "Auto (Tier Aware)") +
+                        LocalModelScanner.CATALOG.filter { it.category == AiModelCategory.LLM }.map { it.id to it.displayName }
+                    llmSlots.forEach { (id, label) ->
+                        FilterChip(
+                            selected = pri.preferredLlmModelId == id,
+                            onClick = { onSetPreferredLlmModelId(id) },
+                            colors = cardChipColors,
+                            border = null,
+                            shape = RoundedCornerShape(50),
+                            label = { Text(label, style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Multi-Token Prediction (MTP on GPU)", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                    Switch(checked = pri.enableMtp, onCheckedChange = onSetEnableMtp)
+                }
+                Text("EOD Deep Brief Thinking Budget", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(0, 512, 1024, 2048).forEach { budget ->
+                        FilterChip(
+                            selected = pri.eodThinkingBudget == budget,
+                            onClick = { onSetEodThinkingBudget(budget) },
+                            colors = cardChipColors,
+                            border = null,
+                            shape = RoundedCornerShape(50),
+                            label = { Text(if (budget == 0) "Off (0)" else "$budget tok", style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
+                SoftPillButton(
+                    text = "Run Night EOD Deep Brief Now",
+                    compact = true,
+                    containerColor = SecondMindColors.BlueSoftContainer,
+                    contentColor = SecondMindColors.PrimaryInk,
+                    onClick = onRunNightDeepBriefNow
+                )
+            }
+
+            Text("Full-Day RAG Embedding Engine", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = SecondMindColors.PrimaryInk)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                EmbeddingBackendId.entries.forEach { emb ->
+                    FilterChip(
+                        selected = pri.embeddingBackendId == emb,
+                        onClick = { onSetEmbeddingBackendId(emb) },
+                        colors = cardChipColors,
+                        border = null,
+                        shape = RoundedCornerShape(50),
+                        label = { Text(emb.displayName, style = MaterialTheme.typography.labelSmall) }
+                    )
+                }
+            }
+
+            Text("Developer Device Tier Override", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = SecondMindColors.PrimaryInk)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                DeviceTierOverride.entries.forEach { tier ->
+                    FilterChip(
+                        selected = pri.deviceTierOverride == tier,
+                        onClick = { onSetDeviceTierOverride(tier) },
+                        colors = cardChipColors,
+                        border = null,
+                        shape = RoundedCornerShape(50),
+                        label = { Text(tier.displayName, style = MaterialTheme.typography.labelSmall) }
+                    )
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                SoftPillButton(
+                    text = "Local Model Manager",
+                    compact = true,
+                    containerColor = SecondMindColors.PrimaryInk,
+                    contentColor = Color.White,
+                    onClick = onOpenModelManager,
+                    modifier = Modifier.weight(1f)
+                )
+                SoftPillButton(
+                    text = "AI Benchmark Lab",
+                    compact = true,
+                    containerColor = SecondMindColors.BlueSoftContainer,
+                    contentColor = SecondMindColors.PrimaryInk,
+                    onClick = onOpenBenchmarkLab,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
             HorizontalDivider(thickness = 0.5.dp, color = SecondMindColors.HairlineBorder)
 
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Live SSE Streaming Transcription", style = MaterialTheme.typography.bodyMedium, color = SecondMindColors.PrimaryInk)
-                    Text("Shows progressive live text via /v1/audio/stream (auto-falls back to WAV fast path).", style = MaterialTheme.typography.labelSmall, color = SecondMindColors.MutedText)
+                    Text("Live Streaming Transcription", style = MaterialTheme.typography.bodyMedium, color = SecondMindColors.PrimaryInk)
+                    Text("Shows progressive live partial text from the in-process ASR engine.", style = MaterialTheme.typography.labelSmall, color = SecondMindColors.MutedText)
                 }
                 Switch(checked = sv.useStreamingAsr, onCheckedChange = onSetUseStreamingAsr)
             }

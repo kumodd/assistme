@@ -4,7 +4,7 @@
 -keepattributes *Annotation*, InnerClasses, Signature, EnclosingMethod
 -dontnote kotlinx.serialization.AnnotationsKt
 
-# kotlinx.serialization (BLE protocol, Keystore bundle, UOAI DTOs, Local Whisper DTOs)
+# kotlinx.serialization (BLE protocol, Keystore bundle, Local AI DTOs & Benchmarks)
 -keepclassmembers class kotlinx.serialization.json.** {
     *** Companion;
 }
@@ -32,9 +32,12 @@
     public static ** valueOf(java.lang.String);
 }
 
-# OkHttp / Okio optional platform classes
--dontwarn okhttp3.**
--dontwarn okio.**
+# Keep in-app local AI runtimes (LiteRT-LM, ONNX Runtime, sherpa-onnx, whisper)
+-keep class com.google.ai.edge.litertlm.** { *; }
+-keep class ai.onnxruntime.** { *; }
+-keep class com.k2fsa.sherpa.onnx.** { *; }
+-keep class dev.ffmpegkit.whisper.** { *; }
+-dontwarn com.google.ai.edge.litertlm.**
 -dontwarn javax.annotation.**
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**

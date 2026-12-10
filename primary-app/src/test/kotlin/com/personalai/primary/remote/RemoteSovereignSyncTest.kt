@@ -96,11 +96,11 @@ class RemoteSovereignSyncTest {
         val cfg = SovereignConfigUpdatePayload(
             vadThreshold = 0.55f,
             useStreamingAsr = true,
-            uoaiAsrProviderId = "gemma4"
+            asrBackendId = "maya_transcribe"
         )
         val decodedCfg = json.decodeFromString<SovereignConfigUpdatePayload>(json.encodeToString(cfg))
         assertEquals(0.55f, decodedCfg.vadThreshold!!, 0.0001f)
-        assertEquals("gemma4", decodedCfg.uoaiAsrProviderId)
+        assertEquals("maya_transcribe", decodedCfg.asrBackendId)
 
         val mut = SovereignVaultMutationPayload(
             mutationId = "mut-1",

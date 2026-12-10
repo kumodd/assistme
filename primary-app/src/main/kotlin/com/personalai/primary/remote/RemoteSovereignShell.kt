@@ -86,8 +86,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.personalai.primary.ai.contracts.AsrBackendId
+import com.personalai.primary.ai.contracts.AsrScriptMode
 import com.personalai.primary.asr.AsrLanguageMode
-import com.personalai.primary.asr.UoaiAsrScript
 import com.personalai.primary.audio.AudioRetentionPolicy
 import com.personalai.primary.data.db.AsrProcessingStatus
 import com.personalai.primary.data.db.MemoryCategory
@@ -96,7 +97,6 @@ import com.personalai.primary.data.db.SummaryType
 import com.personalai.primary.data.db.SyncedSegmentEntity
 import com.personalai.primary.data.db.TaskReminderEntity
 import com.personalai.primary.data.db.TaskReminderStatus
-import com.personalai.primary.memory.uoai.UoaiConstants
 import com.personalai.primary.ui.MemoryVaultFilter
 import com.personalai.primary.ui.screens.AskAiTab
 import com.personalai.primary.ui.screens.AudioRetentionBarCard
@@ -152,7 +152,7 @@ fun RemoteSovereignShell(
     onRetryFailedExtraction: () -> Unit,
     onPurgeExpiredAudio: () -> Unit,
     onDeleteRemoteSegmentAudio: (SyncedSegmentEntity) -> Unit,
-    onRefreshRemoteUoai: () -> Unit,
+    onRefreshRemoteLocalAi: () -> Unit,
     onToggleRemoteAudioPlayback: (SyncedSegmentEntity) -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onLanguageFilterChange: (String) -> Unit,
@@ -188,8 +188,8 @@ fun RemoteSovereignShell(
     onSetRemoteUseStreamingAsr: (Boolean) -> Unit,
     onSetRemotePrivacyKillSwitch: (Boolean) -> Unit,
     onSetRemoteAsrLanguage: (AsrLanguageMode) -> Unit,
-    onSetRemoteUoaiAsrProviderId: (String) -> Unit,
-    onSetRemoteUoaiAsrScript: (UoaiAsrScript) -> Unit,
+    onSetRemoteAsrBackendId: (String) -> Unit,
+    onSetRemoteAsrScript: (AsrScriptMode) -> Unit,
     onSetRemoteAutoTranscribe: (Boolean) -> Unit,
     onSetRemoteAutoExtractMemory: (Boolean) -> Unit,
     onSetRemoteRetentionPolicy: (AudioRetentionPolicy) -> Unit,
@@ -485,10 +485,7 @@ fun RemoteSovereignShell(
                     listState = askListState,
                     onAskQuestion = onAskQuestion,
                     onStopAskAi = onStopAskAi,
-                    onLaunchUoaiRegistration = {},
-                    onOpenUoaiProvider = {},
-                    onRefreshUoaiConnection = onConnectNow,
-                    onClearUoaiCredentials = {},
+                    onRefreshRuntime = onConnectNow,
                     onInspectSourceTranscript = openTranscriptSource,
                     onInspectMemoryInVault = { memId ->
                         onMemoryVaultFilterChange(MemoryVaultFilter.ACTIVE)
@@ -566,7 +563,7 @@ fun RemoteSovereignShell(
                     onDisconnect = onDisconnect,
                     onPingVault = onPingVault,
                     onSyncDeltaNow = onSyncDeltaNow,
-                    onRefreshRemoteUoai = onRefreshRemoteUoai,
+                    onRefreshRemoteLocalAi = onRefreshRemoteLocalAi,
                     onSetKeepBackgroundLinkAlive = onSetKeepBackgroundLinkAlive,
                     onSetRemoteVadThreshold = onSetRemoteVadThreshold,
                     onSetRemoteSilenceTimeoutMs = onSetRemoteSilenceTimeoutMs,
@@ -575,8 +572,8 @@ fun RemoteSovereignShell(
                     onSetRemoteUseStreamingAsr = onSetRemoteUseStreamingAsr,
                     onSetRemotePrivacyKillSwitch = onSetRemotePrivacyKillSwitch,
                     onSetRemoteAsrLanguage = onSetRemoteAsrLanguage,
-                    onSetRemoteUoaiAsrProviderId = onSetRemoteUoaiAsrProviderId,
-                    onSetRemoteUoaiAsrScript = onSetRemoteUoaiAsrScript,
+                    onSetRemoteAsrBackendId = onSetRemoteAsrBackendId,
+                    onSetRemoteAsrScript = onSetRemoteAsrScript,
                     onSetRemoteAutoTranscribe = onSetRemoteAutoTranscribe,
                     onSetRemoteAutoExtractMemory = onSetRemoteAutoExtractMemory,
                     onSetRemoteRetentionPolicy = onSetRemoteRetentionPolicy,
@@ -770,7 +767,7 @@ private fun RemoteSovereignLiveTab(
                         val battStr = live?.batteryPct?.takeIf { it >= 0 }?.let { "$it%${if (live.isCharging) " ⚡" else ""}" } ?: "--"
                         Text(
                             text = if (isReady) {
-                                "${live?.uoaiStatusLabel ?: "UOAI Ready"} • Battery $battStr • Session: ${live?.sessionClipsCount ?: 0} clips"
+                                "${live?.localAiStatusLabel ?: "Local AI Ready"} • Battery $battStr • Session: ${live?.sessionClipsCount ?: 0} clips"
                             } else {
                                 "Browsing cached 2nd Mind offline • Auto-reconnecting when nearby"
                             },
@@ -854,7 +851,7 @@ private fun RemoteSovereignLiveTab(
             }
         }
 
-        // Live Streaming Caption / Simultaneous UOAI Pipeline Card
+        // Live Streaming Caption / Simultaneous Local AI Pipeline Card
         val liveCaptionText = uiState.liveCaption?.text.orEmpty()
         if (isReady && (live?.isTranscribing == true || live?.isExtracting == true || liveCaptionText.isNotBlank() || (live?.queuedCount ?: 0) > 0)) {
             item {
@@ -1297,7 +1294,7 @@ private fun RemoteSovereignAudioTab(
                     } else {
                         Text(
                             text = when (seg.asrStatus) {
-                                AsrProcessingStatus.PENDING -> "Queued on Sovereign Vault for UOAI ASR..."
+                                AsrProcessingStatus.PENDING -> "Queued on Sovereign Vault for local ASR..."
                                 AsrProcessingStatus.PROCESSING -> "Transcribing on Sovereign Vault..."
                                 AsrProcessingStatus.FAILED -> "Vault ASR Failed: ${seg.asrError ?: "Unknown"}"
                                 AsrProcessingStatus.COMPLETED -> "No transcript text"
@@ -1393,7 +1390,7 @@ private fun RemoteSovereignSettingsTab(
     onDisconnect: () -> Unit,
     onPingVault: () -> Unit,
     onSyncDeltaNow: (Boolean) -> Unit,
-    onRefreshRemoteUoai: () -> Unit,
+    onRefreshRemoteLocalAi: () -> Unit,
     onSetKeepBackgroundLinkAlive: (Boolean) -> Unit,
     onSetRemoteVadThreshold: (Float) -> Unit,
     onSetRemoteSilenceTimeoutMs: (Int) -> Unit,
@@ -1402,8 +1399,8 @@ private fun RemoteSovereignSettingsTab(
     onSetRemoteUseStreamingAsr: (Boolean) -> Unit,
     onSetRemotePrivacyKillSwitch: (Boolean) -> Unit,
     onSetRemoteAsrLanguage: (AsrLanguageMode) -> Unit,
-    onSetRemoteUoaiAsrProviderId: (String) -> Unit,
-    onSetRemoteUoaiAsrScript: (UoaiAsrScript) -> Unit,
+    onSetRemoteAsrBackendId: (String) -> Unit,
+    onSetRemoteAsrScript: (AsrScriptMode) -> Unit,
     onSetRemoteAutoTranscribe: (Boolean) -> Unit,
     onSetRemoteAutoExtractMemory: (Boolean) -> Unit,
     onSetRemoteRetentionPolicy: (AudioRetentionPolicy) -> Unit,
@@ -1436,7 +1433,7 @@ private fun RemoteSovereignSettingsTab(
                 Text("Remote Sovereign Vault Control", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = SecondMindColors.EmeraldPrivacy)
             }
             Text(
-                "Connected over end-to-end ECDH P-256 + AES-256-GCM Bluetooth. All audio recording, Silero VAD, UOAI Gemma 4 ASR, and Ask Sunbo inference run exclusively on your paired Sovereign Vault device.",
+                "Connected over end-to-end ECDH P-256 + AES-256-GCM Bluetooth. All audio recording, Silero VAD, local Hinglish ASR, and LiteRT-LM Ask Sunbo inference run exclusively on your paired Sovereign Vault device.",
                 style = MaterialTheme.typography.bodySmall,
                 color = SecondMindColors.PrimaryInk
             )
@@ -1475,7 +1472,7 @@ private fun RemoteSovereignSettingsTab(
                 val freeMb = st.freeStorageBytes / (1024L * 1024L)
                 val totalMb = st.totalStorageBytes / (1024L * 1024L)
                 Text(
-                    "UOAI: ${st.uoaiStatusLabel} • Battery: ${if (st.batteryPct >= 0) "${st.batteryPct}%" else "--"} • Free Storage: ${if (totalMb > 0) "$freeMb / $totalMb MB" else "--"}",
+                    "Local AI: ${st.localAiStatusLabel} • Battery: ${if (st.batteryPct >= 0) "${st.batteryPct}%" else "--"} • Free Storage: ${if (totalMb > 0) "$freeMb / $totalMb MB" else "--"}",
                     style = MaterialTheme.typography.bodySmall,
                     color = SecondMindColors.SecondaryInk
                 )
@@ -1535,26 +1532,21 @@ private fun RemoteSovereignSettingsTab(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("UOAI Transcription Engine", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = SecondMindColors.PrimaryInk)
-                    TextButton(enabled = isReady, onClick = onRefreshRemoteUoai) {
-                        Text("Refresh UOAI", color = SecondMindColors.CyanAccent)
+                    Text("On-Device ASR Backend", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = SecondMindColors.PrimaryInk)
+                    TextButton(enabled = isReady, onClick = onRefreshRemoteLocalAi) {
+                        Text("Refresh AI", color = SecondMindColors.CyanAccent)
                     }
                 }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    listOf(
-                        UoaiConstants.AUDIO_PROVIDER_GEMMA4 to "Gemma 4",
-                        UoaiConstants.AUDIO_PROVIDER_AUTO to "Auto",
-                        UoaiConstants.AUDIO_PROVIDER_WHISPER to "Whisper",
-                        UoaiConstants.AUDIO_PROVIDER_CACTUS to "Cactus"
-                    ).forEach { (id, label) ->
+                    AsrBackendId.entries.forEach { backend ->
                         FilterChip(
-                            selected = live.uoaiAsrProviderId.equals(id, ignoreCase = true),
-                            onClick = { if (isReady) onSetRemoteUoaiAsrProviderId(id) },
+                            selected = live.asrBackendId.equals(backend.wireId, ignoreCase = true),
+                            onClick = { if (isReady) onSetRemoteAsrBackendId(backend.wireId) },
                             enabled = isReady,
                             colors = cardChipColors,
                             border = null,
                             shape = RoundedCornerShape(50),
-                            label = { Text(label) }
+                            label = { Text(backend.displayName) }
                         )
                     }
                 }
@@ -1576,10 +1568,10 @@ private fun RemoteSovereignSettingsTab(
 
                 Text("Hinglish Script Output", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = SecondMindColors.PrimaryInk)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    UoaiAsrScript.entries.forEach { sc ->
+                    AsrScriptMode.entries.forEach { sc ->
                         FilterChip(
-                            selected = live.uoaiAsrScriptName == sc.name,
-                            onClick = { if (isReady) onSetRemoteUoaiAsrScript(sc) },
+                            selected = live.asrScriptName == sc.name,
+                            onClick = { if (isReady) onSetRemoteAsrScript(sc) },
                             enabled = isReady,
                             colors = cardChipColors,
                             border = null,

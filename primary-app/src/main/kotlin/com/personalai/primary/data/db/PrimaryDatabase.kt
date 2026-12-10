@@ -82,7 +82,9 @@ enum class SummaryType {
 
 enum class EmbeddingOwnerType {
     TRANSCRIPT,
-    MEMORY
+    MEMORY,
+    TRANSCRIPT_CHUNK,
+    SUMMARY
 }
 
 @Entity(tableName = "paired_recorders")
@@ -381,6 +383,26 @@ data class VaultTombstoneEntity(
     val entityId: String,
     val revision: Long,
     val deletedAtMs: Long
+)
+
+@Entity(
+    tableName = "transcript_chunks",
+    indices = [
+        Index(value = ["sessionId", "startTimeMs"]),
+        Index(value = ["startTimeMs"]),
+        Index(value = ["endTimeMs"])
+    ]
+)
+data class TranscriptChunkEntity(
+    @PrimaryKey val chunkId: String,
+    val sessionId: String,
+    val startTimeMs: Long,
+    val endTimeMs: Long,
+    val transcriptIdsJson: String,
+    val mergedText: String,
+    val rollingSummary: String? = null,
+    val createdAtMs: Long,
+    val updatedAtMs: Long
 )
 
 @Entity(
@@ -871,6 +893,30 @@ interface SovereignSyncDao {
     suspend fun pruneCommandDedupe(nowMs: Long)
 }
 
+@Dao
+interface TranscriptChunkDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(chunk: TranscriptChunkEntity)
+
+    @Query("SELECT * FROM transcript_chunks WHERE sessionId = :sessionId ORDER BY endTimeMs DESC LIMIT 1")
+    suspend fun getLatestForSession(sessionId: String): TranscriptChunkEntity?
+
+    @Query("SELECT * FROM transcript_chunks WHERE startTimeMs BETWEEN :startMs AND :endMs ORDER BY startTimeMs ASC")
+    suspend fun getByDateRange(startMs: Long, endMs: Long): List<TranscriptChunkEntity>
+
+    @Query("SELECT * FROM transcript_chunks ORDER BY endTimeMs DESC LIMIT :limit")
+    suspend fun getRecent(limit: Int = 120): List<TranscriptChunkEntity>
+
+    @Query("SELECT * FROM transcript_chunks WHERE chunkId IN (:ids)")
+    suspend fun getByIds(ids: List<String>): List<TranscriptChunkEntity>
+
+    @Query("UPDATE transcript_chunks SET rollingSummary = :summary, updatedAtMs = :updatedAtMs WHERE chunkId = :chunkId")
+    suspend fun updateRollingSummary(chunkId: String, summary: String, updatedAtMs: Long)
+
+    @Query("DELETE FROM transcript_chunks")
+    suspend fun deleteAll()
+}
+
 @Database(
     entities = [
         PairedRecorderEntity::class,
@@ -887,9 +933,10 @@ interface SovereignSyncDao {
         EmbeddingVectorEntity::class,
         AskAiAuditEntity::class,
         VaultTombstoneEntity::class,
-        SovereignCommandDedupeEntity::class
+        SovereignCommandDedupeEntity::class,
+        TranscriptChunkEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = true
 )
 @TypeConverters(PrimaryTypeConverters::class)
@@ -900,6 +947,7 @@ abstract class PrimaryDatabase : RoomDatabase() {
     abstract fun transcriptDao(): TranscriptDao
     abstract fun memoryDao(): MemoryDao
     abstract fun sovereignSyncDao(): SovereignSyncDao
+    abstract fun transcriptChunkDao(): TranscriptChunkDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -1170,6 +1218,30 @@ abstract class PrimaryDatabase : RoomDatabase() {
                     """.trimIndent()
                 )
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_sovereign_command_dedupe_expiresAtMs` ON `sovereign_command_dedupe` (`expiresAtMs`)")
+            }
+        }
+
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `transcript_chunks` (
+                        `chunkId` TEXT NOT NULL,
+                        `sessionId` TEXT NOT NULL,
+                        `startTimeMs` INTEGER NOT NULL,
+                        `endTimeMs` INTEGER NOT NULL,
+                        `transcriptIdsJson` TEXT NOT NULL,
+                        `mergedText` TEXT NOT NULL,
+                        `rollingSummary` TEXT,
+                        `createdAtMs` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`chunkId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_transcript_chunks_sessionId_startTimeMs` ON `transcript_chunks` (`sessionId`, `startTimeMs`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_transcript_chunks_startTimeMs` ON `transcript_chunks` (`startTimeMs`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_transcript_chunks_endTimeMs` ON `transcript_chunks` (`endTimeMs`)")
             }
         }
     }

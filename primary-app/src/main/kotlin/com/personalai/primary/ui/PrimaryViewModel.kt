@@ -4,13 +4,19 @@ import android.content.Context
 import android.content.Intent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.personalai.primary.ai.contracts.AsrBackendId
+import com.personalai.primary.ai.contracts.AsrScriptMode
+import com.personalai.primary.ai.contracts.EmbeddingBackendId
+import com.personalai.primary.ai.models.LocalModelRegistry
+import com.personalai.primary.ai.models.LocalModelStatus
+import com.personalai.primary.ai.runtime.DeviceTierManager
+import com.personalai.primary.ai.runtime.RuntimeResidencySnapshot
 import com.personalai.primary.asr.AndroidOnDeviceAsrProvider
 import com.personalai.primary.asr.AsrLanguageMode
 import com.personalai.primary.asr.AsrProgressSnapshot
-import com.personalai.primary.asr.AsrProviderType
 import com.personalai.primary.asr.OfflineSpeechPackStatus
 import com.personalai.primary.asr.TranscriptionCoordinator
-import com.personalai.primary.asr.UoaiAsrScript
+import com.personalai.primary.data.prefs.DeviceTierOverride
 import com.personalai.primary.audio.AudioExportManager
 import com.personalai.primary.audio.AudioPlaybackHelper
 import com.personalai.primary.audio.AudioRetentionManager
@@ -48,12 +54,6 @@ import com.personalai.primary.memory.MemoryEngineStatusSnapshot
 import com.personalai.primary.memory.SearchFilter
 import com.personalai.primary.memory.SecondMindInsightsEngine
 import com.personalai.primary.memory.SecondMindInsightsSnapshot
-import com.personalai.primary.memory.uoai.UoaiAudioModelInfo
-import com.personalai.primary.memory.uoai.UoaiAudioProviderInfo
-import com.personalai.primary.memory.uoai.UoaiAudioStatusResponse
-import com.personalai.primary.memory.uoai.UoaiClient
-import com.personalai.primary.memory.uoai.UoaiConnectionState
-import com.personalai.primary.memory.uoai.UoaiRegistrationResult
 import com.personalai.primary.permissions.PrimaryPermissionManager
 import com.personalai.primary.permissions.PrimaryPermissionsSnapshot
 import com.personalai.primary.security.PrimaryEncryptedAudioStorage
@@ -142,13 +142,11 @@ data class PrimaryUiState(
     val askSessionTurns: List<AskAiAnswer> = emptyList(),
     val askAiHistory: List<AskAiAuditEntity> = emptyList(),
     val highlightedTranscriptId: String? = null,
-    // Universal Offline AI Provider (com.uoai.provider)
-    val uoaiConnection: UoaiConnectionState? = null,
-    val uoaiAudioStatus: UoaiAudioStatusResponse? = null,
-    val uoaiAudioProviders: List<UoaiAudioProviderInfo> = emptyList(),
-    val uoaiAudioModels: List<UoaiAudioModelInfo> = emptyList(),
-    val isManagingUoaiAudioModel: Boolean = false,
-    val uoaiNotice: String? = null,
+    // Standalone In-Process AI Runtime
+    val residencySnapshot: RuntimeResidencySnapshot = RuntimeResidencySnapshot(),
+    val localModels: List<LocalModelStatus> = emptyList(),
+    val localAiNotice: String? = null,
+    val isRemoteProxyMode: Boolean = false,
     val streamingAskText: String = ""
 )
 
@@ -163,7 +161,8 @@ class PrimaryViewModel @Inject constructor(
     private val transcriptionCoordinator: TranscriptionCoordinator,
     private val androidOnDeviceAsrProvider: AndroidOnDeviceAsrProvider,
     private val memoryCoordinator: MemoryCoordinator,
-    private val uoaiClient: UoaiClient,
+    private val deviceTierManager: DeviceTierManager,
+    private val localModelRegistry: LocalModelRegistry,
     private val settingsRepo: PrimarySettingsRepository,
     private val audioStorage: PrimaryEncryptedAudioStorage,
     private val audioPlayback: AudioPlaybackHelper,
@@ -193,14 +192,13 @@ class PrimaryViewModel @Inject constructor(
     private val _latestAskAnswer = MutableStateFlow<AskAiAnswer?>(null)
     private val _askSessionTurns = MutableStateFlow<List<AskAiAnswer>>(emptyList())
     private val _highlightedTranscriptId = MutableStateFlow<String?>(null)
-    private val _uoaiNotice = MutableStateFlow<String?>(null)
+    private val _localAiNotice = MutableStateFlow<String?>(null)
     private val _streamingAskText = MutableStateFlow("")
     private val _aiBrief = MutableStateFlow<String?>(null)
     private val _isGeneratingBrief = MutableStateFlow(false)
     private val _exportingSegmentId = MutableStateFlow<String?>(null)
     private val _lastExportedAudio = MutableStateFlow<ExportedAudioResult?>(null)
     private val _storageNotice = MutableStateFlow<String?>(null)
-    private val _isManagingUoaiAudioModel = MutableStateFlow(false)
 
     private var activeAskJob: Job? = null
     private var memorySearchJob: Job? = null
@@ -311,13 +309,12 @@ class PrimaryViewModel @Inject constructor(
         MemoryFilterBundle(q, cat, ent, vault, override)
     }
 
-    private val uoaiAudioBundleFlow = combine(
-        uoaiClient.audioStatus,
-        uoaiClient.audioProviders,
-        uoaiClient.audioModels,
-        _isManagingUoaiAudioModel
-    ) { audioStatus, audioProviders, audioModels, managingModel ->
-        UoaiAudioBundle(audioStatus, audioProviders, audioModels, managingModel)
+    private val runtimeBundleFlow = combine(
+        deviceTierManager.snapshot,
+        localModelRegistry.models,
+        _localAiNotice
+    ) { snap, models, notice ->
+        LocalRuntimeBundle(snap, models, notice)
     }
 
     private val memoryQueryGroup = combine(
@@ -327,11 +324,9 @@ class PrimaryViewModel @Inject constructor(
         combine(
             memoryDao.observeAskAiHistory(30),
             _highlightedTranscriptId,
-            uoaiClient.connectionState,
-            _uoaiNotice,
-            uoaiAudioBundleFlow
-        ) { h, hi, uoaiConn, uoaiNotice, uoaiAudio ->
-            UoaiHistoryBundle(h, hi, uoaiConn, uoaiNotice, uoaiAudio)
+            runtimeBundleFlow
+        ) { h, hi, runtime ->
+            RuntimeHistoryBundle(h, hi, runtime)
         }
     ) { filters, (latestAsk, sessionTurns, streamText), (brief, briefBusy), bundle ->
         MemoryQueryGroup(
@@ -340,12 +335,9 @@ class PrimaryViewModel @Inject constructor(
             sessionTurns = sessionTurns,
             askHistory = bundle.askHistory,
             highlightedTranscriptId = bundle.highlightedTranscriptId,
-            uoaiConnection = bundle.uoaiConnection,
-            uoaiAudioStatus = bundle.uoaiAudio.status,
-            uoaiAudioProviders = bundle.uoaiAudio.providers,
-            uoaiAudioModels = bundle.uoaiAudio.models,
-            isManagingUoaiAudioModel = bundle.uoaiAudio.isManagingModel,
-            uoaiNotice = bundle.uoaiNotice,
+            residencySnapshot = bundle.runtime.residencySnapshot,
+            localModels = bundle.runtime.localModels,
+            localAiNotice = bundle.runtime.notice,
             streamingAskText = streamText,
             aiBrief = brief,
             isGeneratingBrief = briefBusy
@@ -450,12 +442,9 @@ class PrimaryViewModel @Inject constructor(
             askSessionTurns = memQuery.sessionTurns,
             askAiHistory = memQuery.askHistory,
             highlightedTranscriptId = memQuery.highlightedTranscriptId,
-            uoaiConnection = memQuery.uoaiConnection,
-            uoaiAudioStatus = memQuery.uoaiAudioStatus,
-            uoaiAudioProviders = memQuery.uoaiAudioProviders,
-            uoaiAudioModels = memQuery.uoaiAudioModels,
-            isManagingUoaiAudioModel = memQuery.isManagingUoaiAudioModel,
-            uoaiNotice = memQuery.uoaiNotice,
+            residencySnapshot = memQuery.residencySnapshot,
+            localModels = memQuery.localModels,
+            localAiNotice = memQuery.localAiNotice,
             streamingAskText = memQuery.streamingAskText
         )
     }
@@ -478,7 +467,7 @@ class PrimaryViewModel @Inject constructor(
                 }
             }
         }
-        refreshUoaiConnection()
+        refreshLocalAiRuntime()
         refreshOfflineSpeechPacks()
         ensureBackgroundLinkIfNeeded()
     }
@@ -811,7 +800,7 @@ class PrimaryViewModel @Inject constructor(
                 val partial = _streamingAskText.value
                 _streamingAskText.value = ""
                 if (partial.isNotBlank()) {
-                    _uoaiNotice.value = "Generation stopped."
+                    _localAiNotice.value = "Generation stopped."
                 }
             }
         }
@@ -854,35 +843,38 @@ class PrimaryViewModel @Inject constructor(
         activeAskJob = null
     }
 
-    fun refreshUoaiConnection() {
+    fun refreshLocalAiRuntime() {
         viewModelScope.launch(Dispatchers.IO) {
-            uoaiClient.checkConnection()
+            localModelRegistry.refresh()
+            deviceTierManager.refreshTelemetry()
+            if (settingsRepo.getSettings().autoTranscribeSynced) {
+                transcriptionCoordinator.enqueuePendingProcessing()
+            }
         }
     }
 
-    fun onUoaiRegistrationResult(resultCode: Int, data: Intent?) {
-        when (val res = uoaiClient.handleRegistrationResult(resultCode, data)) {
-            is UoaiRegistrationResult.Approved -> {
-                _uoaiNotice.value = null
-                refreshUoaiConnection()
-                viewModelScope.launch(Dispatchers.IO) {
-                    if (settingsRepo.getSettings().asrProviderType == AsrProviderType.UOAI_PROVIDER) {
-                        transcriptionCoordinator.enqueuePendingProcessing()
-                    }
+    fun releaseTransientAiModels() {
+        viewModelScope.launch(Dispatchers.IO) {
+            deviceTierManager.releaseTransientModelsImmediately("Released manually by user")
+            _localAiNotice.value = "Released LLM & embedding RAM while keeping ASR ready."
+        }
+    }
+
+    fun runNightDeepBriefNow() {
+        if (_isGeneratingBrief.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _isGeneratingBrief.value = true
+            deviceTierManager.runNightDeepBriefMode {
+                memoryCoordinator.generateEndOfDayDeepBrief()
+            }
+                .onSuccess { summary ->
+                    _aiBrief.value = summary.markdownBody
+                    _localAiNotice.value = "End-of-Day Deep Brief generated."
                 }
-            }
-            is UoaiRegistrationResult.Denied -> {
-                _uoaiNotice.value = "UOAI access denied (${res.errorCode}): ${res.message}"
-                refreshUoaiConnection()
-            }
-        }
-    }
-
-    fun clearUoaiCredentials() {
-        viewModelScope.launch(Dispatchers.IO) {
-            uoaiClient.clearCredentials()
-            _uoaiNotice.value = "UOAI credentials cleared."
-            uoaiClient.checkConnection()
+                .onFailure { err ->
+                    _localAiNotice.value = "EOD Deep Brief failed: ${err.message}"
+                }
+            _isGeneratingBrief.value = false
         }
     }
 
@@ -917,57 +909,37 @@ class PrimaryViewModel @Inject constructor(
         _highlightedTranscriptId.value = transcriptId
     }
 
-    // Settings (100% On-Device / Loopback Privacy Only)
-    fun setAsrProvider(type: AsrProviderType) {
-        viewModelScope.launch {
-            settingsRepo.setAsrProvider(type)
-            if (type == AsrProviderType.UOAI_PROVIDER) {
-                refreshUoaiConnection()
-            }
+    // Settings (100% Standalone Air-Gapped In-Process AI)
+    fun setAsrBackendId(backendId: AsrBackendId) {
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsRepo.setAsrBackendId(backendId)
+            deviceTierManager.refreshTelemetry()
         }
     }
     fun setAsrLanguage(mode: AsrLanguageMode) { viewModelScope.launch { settingsRepo.setAsrLanguage(mode) } }
-    fun setUoaiAsrProviderId(providerId: String) {
-        viewModelScope.launch {
-            settingsRepo.setUoaiAsrProviderId(providerId)
-            refreshUoaiConnection()
-        }
-    }
-    fun setUoaiAsrModel(model: String) { viewModelScope.launch { settingsRepo.setUoaiAsrModel(model) } }
-    fun setUoaiAsrScript(script: UoaiAsrScript) { viewModelScope.launch { settingsRepo.setUoaiAsrScript(script) } }
-
-    fun loadUoaiAudioModel(model: String) {
-        if (_isManagingUoaiAudioModel.value) return
+    fun setAsrScriptMode(mode: AsrScriptMode) { viewModelScope.launch { settingsRepo.setAsrScriptMode(mode) } }
+    fun setPreferredLlmModelId(modelId: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            _isManagingUoaiAudioModel.value = true
-            uoaiClient.loadAudioModel(model)
-                .onSuccess { msg -> _storageNotice.value = msg }
-                .onFailure { err ->
-                    _storageNotice.value = if (err is com.personalai.primary.memory.uoai.UoaiException.PermissionDenied) {
-                        "Missing 'asr_model_control' permission in UOAI Provider → Clients. Load the model directly inside UOAI Provider or enable asr_model_control."
-                    } else {
-                        "Could not load UOAI audio model: ${err.message}"
-                    }
-                }
-            _isManagingUoaiAudioModel.value = false
+            settingsRepo.setPreferredLlmModelId(modelId)
+            deviceTierManager.refreshTelemetry()
         }
     }
-
-    fun unloadUoaiAudioModels() {
-        if (_isManagingUoaiAudioModel.value) return
+    fun setEmbeddingBackendId(backendId: EmbeddingBackendId) {
         viewModelScope.launch(Dispatchers.IO) {
-            _isManagingUoaiAudioModel.value = true
-            uoaiClient.unloadAudioModel(force = false)
-                .onSuccess { msg -> _storageNotice.value = msg }
-                .onFailure { err ->
-                    _storageNotice.value = "Could not unload UOAI audio models: ${err.message}"
-                }
-            _isManagingUoaiAudioModel.value = false
+            settingsRepo.setEmbeddingBackendId(backendId)
+            deviceTierManager.refreshTelemetry()
         }
     }
+    fun setDeviceTierOverride(override: DeviceTierOverride) {
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsRepo.setDeviceTierOverride(override)
+            deviceTierManager.refreshTelemetry()
+        }
+    }
+    fun setEnableMtp(enabled: Boolean) { viewModelScope.launch { settingsRepo.setEnableMtp(enabled) } }
+    fun setEodThinkingBudget(budget: Int) { viewModelScope.launch { settingsRepo.setEodThinkingBudget(budget) } }
     fun setLlmProvider(type: LlmProviderType) { viewModelScope.launch { settingsRepo.setLlmProvider(type) } }
     fun setAutoExtractMemory(enabled: Boolean) { viewModelScope.launch { settingsRepo.setAutoExtractMemory(enabled) } }
-    fun setLocalWhisperUrl(url: String) { viewModelScope.launch { settingsRepo.setLocalWhisperUrl(url) } }
     fun setKeepBackgroundLinkAlive(enabled: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
             settingsRepo.setKeepBackgroundLinkAlive(enabled)
@@ -1078,19 +1050,16 @@ class PrimaryViewModel @Inject constructor(
         val searchOverride: List<MemoryItemEntity>?
     )
 
-    private data class UoaiAudioBundle(
-        val status: UoaiAudioStatusResponse?,
-        val providers: List<UoaiAudioProviderInfo>,
-        val models: List<UoaiAudioModelInfo>,
-        val isManagingModel: Boolean
+    private data class LocalRuntimeBundle(
+        val residencySnapshot: RuntimeResidencySnapshot,
+        val localModels: List<LocalModelStatus>,
+        val notice: String?
     )
 
-    private data class UoaiHistoryBundle(
+    private data class RuntimeHistoryBundle(
         val askHistory: List<AskAiAuditEntity>,
         val highlightedTranscriptId: String?,
-        val uoaiConnection: UoaiConnectionState?,
-        val uoaiNotice: String?,
-        val uoaiAudio: UoaiAudioBundle
+        val runtime: LocalRuntimeBundle
     )
 
     private data class MemoryQueryGroup(
@@ -1099,12 +1068,9 @@ class PrimaryViewModel @Inject constructor(
         val sessionTurns: List<AskAiAnswer>,
         val askHistory: List<AskAiAuditEntity>,
         val highlightedTranscriptId: String?,
-        val uoaiConnection: UoaiConnectionState?,
-        val uoaiAudioStatus: UoaiAudioStatusResponse?,
-        val uoaiAudioProviders: List<UoaiAudioProviderInfo>,
-        val uoaiAudioModels: List<UoaiAudioModelInfo>,
-        val isManagingUoaiAudioModel: Boolean,
-        val uoaiNotice: String?,
+        val residencySnapshot: RuntimeResidencySnapshot,
+        val localModels: List<LocalModelStatus>,
+        val localAiNotice: String?,
         val streamingAskText: String,
         val aiBrief: String?,
         val isGeneratingBrief: Boolean

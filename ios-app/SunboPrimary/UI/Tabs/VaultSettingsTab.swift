@@ -12,10 +12,10 @@ public struct VaultSettingsTab: View {
     @State private var initializedSliders = false
 
     private let engineOptions: [(id: String, label: String)] = [
-        ("gemma4", "Gemma 4 Direct"),
-        ("auto", "Auto"),
-        ("whisper", "Whisper Local"),
-        ("cactus", "Cactus Hinglish")
+        ("maya_transcribe", "Maya Transcribe"),
+        ("whisper_turbo", "Whisper Turbo"),
+        ("indic_conformer", "IndicConformer"),
+        ("gemma4_native_audio", "Gemma 4 Audio")
     ]
 
     private let languageOptions: [(id: String, label: String)] = [
@@ -119,9 +119,9 @@ public struct VaultSettingsTab: View {
                 }
 
                 HStack(spacing: 8) {
-                    Image(systemName: st.uoaiReady ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                        .foregroundStyle(st.uoaiReady ? SunboPalette.emerald : SunboPalette.amber)
-                    Text("UOAI Provider: \(st.uoaiStatusLabel)\(st.uoaiActiveModelName.map { " (\($0))" } ?? "")")
+                    Image(systemName: st.localAiReady ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                        .foregroundStyle(st.localAiReady ? SunboPalette.emerald : SunboPalette.amber)
+                    Text("Local AI Runtime: \(st.localAiStatusLabel)\(st.activeLlmModelName.map { " (\($0))" } ?? "")")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(SunboPalette.inkSecondary)
                 }
@@ -168,8 +168,8 @@ public struct VaultSettingsTab: View {
             }
 
             HStack(spacing: 8) {
-                SoftPillButton("Refresh UOAI", systemImage: "sparkles", fullWidth: true, disabled: !controller.isReady) {
-                    controller.triggerPipeline(.refreshUoai)
+                SoftPillButton("Refresh Local AI", systemImage: "sparkles", fullWidth: true, disabled: !controller.isReady) {
+                    controller.triggerPipeline(.refreshLocalAi)
                 }
                 SoftPillButton("Unpair Vault", systemImage: "trash", fg: SunboPalette.heroCoral, bg: SunboPalette.heroCoralSoft, border: SunboPalette.heroCoral.opacity(0.25), fullWidth: true) {
                     showUnpairConfirmation = true
@@ -206,21 +206,21 @@ public struct VaultSettingsTab: View {
         MindSurfaceCard {
             GallerySectionLabel("Remote AI & Transcription", subtitle: "Applied live on Sovereign Vault")
 
-            settingChipGroup(title: "UOAI ASR Engine", options: engineOptions, selectedId: st.uoaiAsrProviderId) { chosen in
-                controller.updateRemoteConfig(SovereignConfigUpdatePayload(uoaiAsrProviderId: chosen))
+            settingChipGroup(title: "Local ASR Engine", options: engineOptions, selectedId: st.asrBackendId) { chosen in
+                controller.updateRemoteConfig(SovereignConfigUpdatePayload(asrBackendId: chosen))
             }
 
             settingChipGroup(title: "Language Mode", options: languageOptions, selectedId: st.asrLanguageName) { chosen in
                 controller.updateRemoteConfig(SovereignConfigUpdatePayload(asrLanguageName: chosen))
             }
 
-            settingChipGroup(title: "Hinglish Script", options: scriptOptions, selectedId: st.uoaiAsrScriptName) { chosen in
-                controller.updateRemoteConfig(SovereignConfigUpdatePayload(uoaiAsrScriptName: chosen))
+            settingChipGroup(title: "Hinglish Script", options: scriptOptions, selectedId: st.asrScriptName) { chosen in
+                controller.updateRemoteConfig(SovereignConfigUpdatePayload(asrScriptName: chosen))
             }
 
             Divider()
 
-            Toggle("Live SSE Streaming Captions", isOn: Binding(
+            Toggle("Live Streaming Captions", isOn: Binding(
                 get: { st.useStreamingAsr },
                 set: { controller.updateRemoteConfig(SovereignConfigUpdatePayload(useStreamingAsr: $0)) }
             ))

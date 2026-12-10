@@ -28,9 +28,7 @@ data class PrimaryKeyBundle(
     val clientDeviceId: String,
     val clientDeviceName: String,
     val pairedServerDeviceId: String? = null,
-    val masterKeyBase64: String? = null,
-    val uoaiToken: String? = null,
-    val uoaiClientId: String? = null
+    val masterKeyBase64: String? = null
 )
 
 @Singleton
@@ -84,31 +82,6 @@ class PrimaryCredentialsStore @Inject constructor(
     fun clearPairing() = synchronized(lock) {
         val current = getOrCreateIdentity()
         val updated = current.copy(pairedServerDeviceId = null, masterKeyBase64 = null)
-        saveToDisk(updated)
-        cached = updated
-    }
-
-    fun saveUoaiCredentials(token: String, clientId: String?) = synchronized(lock) {
-        val current = getOrCreateIdentity()
-        val updated = current.copy(
-            uoaiToken = token.trim(),
-            uoaiClientId = clientId?.trim()?.takeIf { it.isNotEmpty() }
-        )
-        saveToDisk(updated)
-        cached = updated
-    }
-
-    fun getUoaiToken(): String? = synchronized(lock) {
-        getOrCreateIdentity().uoaiToken
-    }
-
-    fun getUoaiClientId(): String? = synchronized(lock) {
-        getOrCreateIdentity().uoaiClientId
-    }
-
-    fun clearUoaiCredentials() = synchronized(lock) {
-        val current = getOrCreateIdentity()
-        val updated = current.copy(uoaiToken = null, uoaiClientId = null)
         saveToDisk(updated)
         cached = updated
     }

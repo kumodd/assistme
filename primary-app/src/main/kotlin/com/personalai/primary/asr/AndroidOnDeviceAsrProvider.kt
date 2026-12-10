@@ -45,8 +45,6 @@ class AndroidOnDeviceAsrProvider @Inject constructor(
     @ApplicationContext private val context: Context
 ) : AsrProvider {
 
-    override val providerType: AsrProviderType = AsrProviderType.ANDROID_ON_DEVICE
-
     private val _packStatus = MutableStateFlow(OfflineSpeechPackStatus())
     val packStatus: StateFlow<OfflineSpeechPackStatus> = _packStatus.asStateFlow()
 
@@ -202,14 +200,14 @@ class AndroidOnDeviceAsrProvider @Inject constructor(
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
             return Result.failure(
                 UnsupportedOperationException(
-                    "On-device WAV stream recognition requires Android 13+ (API 33). Switch to Local Loopback Whisper in Settings."
+                    "On-device WAV stream recognition requires Android 13+ (API 33). Push Maya Transcribe or Whisper Turbo models in Model Manager."
                 )
             )
         }
         if (!SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) {
             return Result.failure(
                 IllegalStateException(
-                    "Android on-device speech recognition is unavailable on this phone. Install offline English/Hindi speech packs or configure Local Loopback Whisper (127.0.0.1) in Settings."
+                    "Android on-device speech recognition is unavailable on this phone. Sideload Maya Transcribe, Whisper Turbo, or IndicConformer in Model Manager."
                 )
             )
         }

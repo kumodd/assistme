@@ -39,7 +39,7 @@ final class MirrorStoreSyncTests: XCTestCase {
                     startTimeMs: nowMs,
                     endTimeMs: nowMs + 4_500,
                     confidence: 0.95,
-                    asrProvider: "UOAI Gemma4",
+                    asrProvider: "Maya Transcribe • Qwen3-ASR-0.6B",
                     createdAtMs: nowMs,
                     memoryExtractionStatusName: "COMPLETED"
                 )

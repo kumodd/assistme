@@ -95,9 +95,12 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.personalai.primary.ai.contracts.AsrBackendId
+import com.personalai.primary.ai.contracts.AsrScriptMode
+import com.personalai.primary.ai.contracts.EmbeddingBackendId
+import com.personalai.primary.ai.models.LocalModelScanner
+import com.personalai.primary.ai.models.ModelCategory as AiModelCategory
 import com.personalai.primary.asr.AsrLanguageMode
-import com.personalai.primary.asr.AsrProviderType
-import com.personalai.primary.asr.UoaiAsrScript
 import com.personalai.primary.audio.AudioRetentionPolicy
 import com.personalai.primary.audio.ExportedAudioResult
 import com.personalai.primary.data.db.AsrProcessingStatus
@@ -107,9 +110,8 @@ import com.personalai.primary.data.db.SummaryType
 import com.personalai.primary.data.db.SyncedSegmentEntity
 import com.personalai.primary.data.db.TaskReminderEntity
 import com.personalai.primary.data.db.TaskReminderStatus
+import com.personalai.primary.data.prefs.DeviceTierOverride
 import com.personalai.primary.memory.LlmProviderType
-import com.personalai.primary.memory.uoai.UoaiConnectionState
-import com.personalai.primary.memory.uoai.UoaiConstants
 import com.personalai.primary.ui.MemoryVaultFilter
 import com.personalai.primary.ui.PrimaryUiState
 import com.personalai.primary.ui.theme.SecondMindColors
@@ -189,19 +191,21 @@ fun PrimaryAppShell(
     onCreateManualTask: (String, String, String?, Int) -> Unit,
     onEditTask: (TaskReminderEntity, String, String, String?, Int) -> Unit,
     onHighlightTranscript: (String?) -> Unit,
-    onSetAsrProvider: (AsrProviderType) -> Unit,
+    onSetAsrBackendId: (AsrBackendId) -> Unit,
     onSetAsrLanguage: (AsrLanguageMode) -> Unit,
-    onSetUoaiAsrProviderId: (String) -> Unit,
-    onSetUoaiAsrScript: (UoaiAsrScript) -> Unit,
-    onLoadUoaiAudioModel: (String) -> Unit,
-    onUnloadUoaiAudioModels: () -> Unit,
+    onSetAsrScriptMode: (AsrScriptMode) -> Unit,
+    onSetPreferredLlmModelId: (String) -> Unit,
+    onSetEmbeddingBackendId: (EmbeddingBackendId) -> Unit,
+    onSetDeviceTierOverride: (DeviceTierOverride) -> Unit,
+    onSetEnableMtp: (Boolean) -> Unit,
+    onSetEodThinkingBudget: (Int) -> Unit,
     onSetLlmProvider: (LlmProviderType) -> Unit,
-    onLaunchUoaiRegistration: (Intent) -> Unit,
-    onOpenUoaiProvider: (Intent?) -> Unit,
-    onRefreshUoaiConnection: () -> Unit,
-    onClearUoaiCredentials: () -> Unit,
+    onRefreshLocalAiRuntime: () -> Unit,
+    onReleaseTransientAiModels: () -> Unit,
+    onRunNightDeepBriefNow: () -> Unit,
+    onOpenModelManager: () -> Unit,
+    onOpenBenchmarkLab: () -> Unit,
     onSetAutoExtractMemory: (Boolean) -> Unit,
-    onSetLocalWhisperUrl: (String) -> Unit,
     onSetKeepBackgroundLinkAlive: (Boolean) -> Unit,
     onSetAutoSync: (Boolean) -> Unit,
     onSetAutoTranscribe: (Boolean) -> Unit,
@@ -280,15 +284,16 @@ fun PrimaryAppShell(
                     title = "Sunbo",
                     centered = false,
                     trailing = {
-                        val uoaiConn = uiState.uoaiConnection
+                        val res = uiState.residencySnapshot
                         val isRule = uiState.appSettings.llmProviderType == LlmProviderType.LOCAL_HEURISTIC_OFFLINE
-                        val ready = isRule || uoaiConn is UoaiConnectionState.Connected
+                        val hasLlm = uiState.localModels.any { it.spec.category == AiModelCategory.LLM && it.isPresent }
+                        val ready = isRule || res.llmResident || res.asrResident || hasLlm
                         StatusPill(
                             label = when {
-                                isRule -> "Offline AI"
-                                uoaiConn is UoaiConnectionState.Connected ->
-                                    uoaiConn.activeModel?.name?.takeIf { it.isNotBlank() }?.take(12) ?: "Gemma 4"
-                                else -> "Setup AI"
+                                isRule -> "Offline Rule"
+                                res.activeLlmModelId != null -> res.activeLlmModelId.take(12)
+                                hasLlm -> uiState.appSettings.preferredLlmModelId.take(12)
+                                else -> "Models Needed"
                             },
                             dotColor = if (ready) SecondMindColors.EmeraldPrivacy else SecondMindColors.AmberHighlight,
                             containerColor = if (ready) SecondMindColors.EmeraldContainer else SecondMindColors.AmberContainer,
@@ -300,16 +305,17 @@ fun PrimaryAppShell(
                     title = "Ask Sunbo",
                     centered = false,
                     trailing = {
-                        val conn = uiState.uoaiConnection
+                        val res = uiState.residencySnapshot
+                        val hasLlm = res.llmResident || uiState.localModels.any { it.spec.category == AiModelCategory.LLM && it.isPresent }
                         if (uiState.appSettings.llmProviderType == LlmProviderType.LOCAL_HEURISTIC_OFFLINE) {
                             StatusPill(
                                 label = "Rule Engine",
                                 dotColor = SecondMindColors.CyanAccent,
                                 containerColor = SecondMindColors.BlueSoftContainer
                             )
-                        } else if (conn is UoaiConnectionState.Connected) {
+                        } else if (hasLlm) {
                             StatusPill(
-                                label = conn.activeModel?.name?.take(12) ?: "Gemma 4",
+                                label = (res.activeLlmModelId ?: uiState.appSettings.preferredLlmModelId).take(12),
                                 dotColor = SecondMindColors.EmeraldPrivacy,
                                 containerColor = SecondMindColors.EmeraldContainer
                             )
@@ -480,10 +486,8 @@ fun PrimaryAppShell(
                     listState = askListState,
                     onAskQuestion = onAskQuestion,
                     onStopAskAi = onStopAskAi,
-                    onLaunchUoaiRegistration = onLaunchUoaiRegistration,
-                    onOpenUoaiProvider = onOpenUoaiProvider,
-                    onRefreshUoaiConnection = onRefreshUoaiConnection,
-                    onClearUoaiCredentials = onClearUoaiCredentials,
+                    onRefreshRuntime = onRefreshLocalAiRuntime,
+                    onOpenModelManager = onOpenModelManager,
                     onInspectSourceTranscript = openTranscriptSource,
                     onInspectMemoryInVault = { memId ->
                         onMemoryVaultFilterChange(MemoryVaultFilter.ACTIVE)
@@ -557,8 +561,6 @@ fun PrimaryAppShell(
                     onRetryAllFailedAsr = onRetryAllFailedAsr,
                     onRunPendingAsrNow = onRunPendingAsrNow,
                     onDownloadOfflineSpeechPacks = onDownloadOfflineSpeechPacks,
-                    onLaunchUoaiRegistration = onLaunchUoaiRegistration,
-                    onOpenUoaiProvider = onOpenUoaiProvider,
                     onClearHighlight = { onHighlightTranscript(null) },
                     onOpenSettings = { deviceSubTab = 2; selectedTab = 4 }
                 )
@@ -581,23 +583,25 @@ fun PrimaryAppShell(
                     onSyncNow = onSyncNow,
                     onSetConfig = onSetConfig,
                     onSetLocalOnlyPauseSync = onSetLocalOnlyPauseSync,
-                    onSetAsrProvider = onSetAsrProvider,
+                    onSetAsrBackendId = onSetAsrBackendId,
                     onSetAsrLanguage = onSetAsrLanguage,
-                    onSetUoaiAsrProviderId = onSetUoaiAsrProviderId,
-                    onSetUoaiAsrScript = onSetUoaiAsrScript,
-                    onLoadUoaiAudioModel = onLoadUoaiAudioModel,
-                    onUnloadUoaiAudioModels = onUnloadUoaiAudioModels,
+                    onSetAsrScriptMode = onSetAsrScriptMode,
+                    onSetPreferredLlmModelId = onSetPreferredLlmModelId,
+                    onSetEmbeddingBackendId = onSetEmbeddingBackendId,
+                    onSetDeviceTierOverride = onSetDeviceTierOverride,
+                    onSetEnableMtp = onSetEnableMtp,
+                    onSetEodThinkingBudget = onSetEodThinkingBudget,
                     onRefreshOfflineSpeechPacks = onRefreshOfflineSpeechPacks,
                     onDownloadOfflineSpeechPacks = onDownloadOfflineSpeechPacks,
                     onSetLlmProvider = onSetLlmProvider,
                     onSetAudioRetentionPolicy = onSetAudioRetentionPolicy,
                     onPurgeExpiredAudioNow = onPurgeExpiredAudioNow,
-                    onLaunchUoaiRegistration = onLaunchUoaiRegistration,
-                    onOpenUoaiProvider = onOpenUoaiProvider,
-                    onRefreshUoaiConnection = onRefreshUoaiConnection,
-                    onClearUoaiCredentials = onClearUoaiCredentials,
+                    onRefreshLocalAiRuntime = onRefreshLocalAiRuntime,
+                    onReleaseTransientAiModels = onReleaseTransientAiModels,
+                    onRunNightDeepBriefNow = onRunNightDeepBriefNow,
+                    onOpenModelManager = onOpenModelManager,
+                    onOpenBenchmarkLab = onOpenBenchmarkLab,
                     onSetAutoExtractMemory = onSetAutoExtractMemory,
-                    onSetLocalWhisperUrl = onSetLocalWhisperUrl,
                     onSetKeepBackgroundLinkAlive = onSetKeepBackgroundLinkAlive,
                     onSetAutoSync = onSetAutoSync,
                     onSetAutoTranscribe = onSetAutoTranscribe,
@@ -654,7 +658,8 @@ private fun TodayBriefingTab(
     val hasBlePerms = uiState.permissions.canUseBle
     val hasPaired = uiState.pairedDevice != null
     val hasAiReady = uiState.appSettings.llmProviderType == LlmProviderType.LOCAL_HEURISTIC_OFFLINE ||
-        uiState.uoaiConnection is UoaiConnectionState.Connected
+        uiState.residencySnapshot.llmResident ||
+        uiState.localModels.any { it.spec.category == AiModelCategory.LLM && it.isPresent }
     val showQuickSetup = !hasBlePerms || !hasPaired || !hasAiReady
 
     Column(
@@ -703,11 +708,7 @@ private fun TodayBriefingTab(
                 label = "Mic: ${formatHumanEnum(recState.name)}",
                 dotColor = if (recState.isArmedOrCapturing) SecondMindColors.EmeraldPrivacy else SecondMindColors.MutedText
             )
-            val asrShort = when (uiState.appSettings.asrProviderType) {
-                AsrProviderType.UOAI_PROVIDER -> "ASR: UOAI ${uiState.appSettings.uoaiAsrProviderId}"
-                AsrProviderType.ANDROID_ON_DEVICE -> "ASR: Android"
-                AsrProviderType.LOCAL_WHISPER_SERVER -> "ASR: Whisper"
-            }
+            val asrShort = "ASR: ${uiState.appSettings.asrBackendId.displayName.substringBefore(" ")}"
             StatusPill(
                 label = asrShort,
                 dotColor = SecondMindColors.HeroCoral,
@@ -739,7 +740,7 @@ private fun TodayBriefingTab(
                 )
                 SetupChecklistRow(
                     done = hasAiReady,
-                    label = "Connect UOAI Provider for offline Gemma 4 AI & ASR",
+                    label = "Sideload local models (Gemma 4 + Maya/Whisper ASR)",
                     actionLabel = "Setup",
                     onAction = onOpenAiSetup
                 )
@@ -841,11 +842,7 @@ private fun TodayBriefingTab(
                     )
                 }
                 if (asr.isTranscribing) {
-                    val asrEngineLabel = if (uiState.appSettings.asrProviderType == AsrProviderType.UOAI_PROVIDER) {
-                        "via UOAI (${uiState.appSettings.uoaiAsrProviderId})"
-                    } else {
-                        "offline"
-                    }
+                    val asrEngineLabel = "via ${uiState.appSettings.asrBackendId.displayName}"
                     Text(
                         "Transcribing #${asr.activeSegmentSequence ?: "-"} $asrEngineLabel...",
                         style = MaterialTheme.typography.bodySmall,
@@ -1169,8 +1166,6 @@ private fun AudioAndTranscriptsTab(
     onRetryAllFailedAsr: () -> Unit,
     onRunPendingAsrNow: () -> Unit,
     onDownloadOfflineSpeechPacks: () -> Unit,
-    onLaunchUoaiRegistration: (Intent) -> Unit,
-    onOpenUoaiProvider: (Intent?) -> Unit,
     onClearHighlight: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
@@ -1334,50 +1329,7 @@ private fun AudioAndTranscriptsTab(
                         onClick = onRetryAllFailedAsr
                     )
                 }
-                if (uiState.appSettings.asrProviderType == AsrProviderType.UOAI_PROVIDER) {
-                    when (val conn = uiState.uoaiConnection) {
-                        is UoaiConnectionState.NeedsRegistration -> {
-                            SoftPillButton(
-                                text = "Approve UOAI",
-                                compact = true,
-                                containerColor = SecondMindColors.BlueSoftContainer,
-                                contentColor = SecondMindColors.CyanAccent,
-                                onClick = { onLaunchUoaiRegistration(conn.registrationIntent) }
-                            )
-                        }
-                        is UoaiConnectionState.ProviderNotRunning -> {
-                            SoftPillButton(
-                                text = "Open UOAI",
-                                compact = true,
-                                containerColor = SecondMindColors.BlueSoftContainer,
-                                contentColor = SecondMindColors.CyanAccent,
-                                onClick = { onOpenUoaiProvider(conn.launchProviderIntent) }
-                            )
-                        }
-                        is UoaiConnectionState.ModelNotReady -> {
-                            SoftPillButton(
-                                text = "Load UOAI Model",
-                                compact = true,
-                                containerColor = SecondMindColors.BlueSoftContainer,
-                                contentColor = SecondMindColors.CyanAccent,
-                                onClick = { onOpenUoaiProvider(conn.launchProviderIntent) }
-                            )
-                        }
-                        is UoaiConnectionState.Error -> {
-                            if (conn.launchProviderIntent != null) {
-                                SoftPillButton(
-                                    text = "Open UOAI",
-                                    compact = true,
-                                    containerColor = SecondMindColors.BlueSoftContainer,
-                                    contentColor = SecondMindColors.CyanAccent,
-                                    onClick = { onOpenUoaiProvider(conn.launchProviderIntent) }
-                                )
-                            }
-                        }
-                        else -> Unit
-                    }
-                }
-                if (uiState.appSettings.asrProviderType == AsrProviderType.ANDROID_ON_DEVICE &&
+                if (uiState.appSettings.asrBackendId == AsrBackendId.ANDROID_ON_DEVICE_FALLBACK &&
                     (hasPackError || !speechPacks.hasAnyInstalledPack)
                 ) {
                     SoftPillButton(
@@ -1462,7 +1414,7 @@ private fun AudioAndTranscriptsTab(
                             color = SecondMindColors.PrimaryInk
                         )
                         Text(
-                            "1. Arm recording on your Secondary Recorder and speak.\n2. Keep Bluetooth connected on Primary for automatic sync.\n3. UOAI Provider (Gemma 4 / Whisper / Cactus) or Android Speech transcribes offline automatically.",
+                            "1. Arm recording on your Secondary Recorder and speak.\n2. Keep Bluetooth connected on Primary for automatic sync.\n3. In-process Hinglish ASR (Maya / Whisper / IndicConformer) or Android Speech transcribes offline automatically.",
                             style = MaterialTheme.typography.bodySmall,
                             color = SecondMindColors.SecondaryInk
                         )
@@ -1533,13 +1485,9 @@ private fun AudioAndTranscriptsTab(
                     }
 
                     if (seg.asrStatus == AsrProcessingStatus.PROCESSING) {
-                        val activeEngine = if (uiState.appSettings.asrProviderType == AsrProviderType.UOAI_PROVIDER) {
-                            "via UOAI (${uiState.appSettings.uoaiAsrProviderId})"
-                        } else {
-                            "offline"
-                        }
+                        val activeEngine = uiState.appSettings.asrBackendId.displayName
                         Text(
-                            text = "Transcribing $activeEngine...",
+                            text = "Transcribing via $activeEngine...",
                             color = SecondMindColors.CyanAccent,
                             style = MaterialTheme.typography.bodySmall
                         )
@@ -1695,23 +1643,25 @@ private fun DeviceAndSettingsHubTab(
     onSyncNow: () -> Unit,
     onSetConfig: (RecorderConfigPayload) -> Unit,
     onSetLocalOnlyPauseSync: (Boolean) -> Unit,
-    onSetAsrProvider: (AsrProviderType) -> Unit,
+    onSetAsrBackendId: (AsrBackendId) -> Unit,
     onSetAsrLanguage: (AsrLanguageMode) -> Unit,
-    onSetUoaiAsrProviderId: (String) -> Unit,
-    onSetUoaiAsrScript: (UoaiAsrScript) -> Unit,
-    onLoadUoaiAudioModel: (String) -> Unit,
-    onUnloadUoaiAudioModels: () -> Unit,
+    onSetAsrScriptMode: (AsrScriptMode) -> Unit,
+    onSetPreferredLlmModelId: (String) -> Unit,
+    onSetEmbeddingBackendId: (EmbeddingBackendId) -> Unit,
+    onSetDeviceTierOverride: (DeviceTierOverride) -> Unit,
+    onSetEnableMtp: (Boolean) -> Unit,
+    onSetEodThinkingBudget: (Int) -> Unit,
     onRefreshOfflineSpeechPacks: () -> Unit,
     onDownloadOfflineSpeechPacks: () -> Unit,
     onSetLlmProvider: (LlmProviderType) -> Unit,
     onSetAudioRetentionPolicy: (AudioRetentionPolicy) -> Unit,
     onPurgeExpiredAudioNow: () -> Unit,
-    onLaunchUoaiRegistration: (Intent) -> Unit,
-    onOpenUoaiProvider: (Intent?) -> Unit,
-    onRefreshUoaiConnection: () -> Unit,
-    onClearUoaiCredentials: () -> Unit,
+    onRefreshLocalAiRuntime: () -> Unit,
+    onReleaseTransientAiModels: () -> Unit,
+    onRunNightDeepBriefNow: () -> Unit,
+    onOpenModelManager: () -> Unit,
+    onOpenBenchmarkLab: () -> Unit,
     onSetAutoExtractMemory: (Boolean) -> Unit,
-    onSetLocalWhisperUrl: (String) -> Unit,
     onSetKeepBackgroundLinkAlive: (Boolean) -> Unit,
     onSetAutoSync: (Boolean) -> Unit,
     onSetAutoTranscribe: (Boolean) -> Unit,
@@ -1779,23 +1729,25 @@ private fun DeviceAndSettingsHubTab(
             else -> SettingsAndHealthTab(
                 uiState = uiState,
                 onRefreshAll = onRefreshAll,
-                onSetAsrProvider = onSetAsrProvider,
+                onSetAsrBackendId = onSetAsrBackendId,
                 onSetAsrLanguage = onSetAsrLanguage,
-                onSetUoaiAsrProviderId = onSetUoaiAsrProviderId,
-                onSetUoaiAsrScript = onSetUoaiAsrScript,
-                onLoadUoaiAudioModel = onLoadUoaiAudioModel,
-                onUnloadUoaiAudioModels = onUnloadUoaiAudioModels,
+                onSetAsrScriptMode = onSetAsrScriptMode,
+                onSetPreferredLlmModelId = onSetPreferredLlmModelId,
+                onSetEmbeddingBackendId = onSetEmbeddingBackendId,
+                onSetDeviceTierOverride = onSetDeviceTierOverride,
+                onSetEnableMtp = onSetEnableMtp,
+                onSetEodThinkingBudget = onSetEodThinkingBudget,
                 onRefreshOfflineSpeechPacks = onRefreshOfflineSpeechPacks,
                 onDownloadOfflineSpeechPacks = onDownloadOfflineSpeechPacks,
                 onSetLlmProvider = onSetLlmProvider,
                 onSetAudioRetentionPolicy = onSetAudioRetentionPolicy,
                 onPurgeExpiredAudioNow = onPurgeExpiredAudioNow,
-                onLaunchUoaiRegistration = onLaunchUoaiRegistration,
-                onOpenUoaiProvider = onOpenUoaiProvider,
-                onRefreshUoaiConnection = onRefreshUoaiConnection,
-                onClearUoaiCredentials = onClearUoaiCredentials,
+                onRefreshLocalAiRuntime = onRefreshLocalAiRuntime,
+                onReleaseTransientAiModels = onReleaseTransientAiModels,
+                onRunNightDeepBriefNow = onRunNightDeepBriefNow,
+                onOpenModelManager = onOpenModelManager,
+                onOpenBenchmarkLab = onOpenBenchmarkLab,
                 onSetAutoExtractMemory = onSetAutoExtractMemory,
-                onSetLocalWhisperUrl = onSetLocalWhisperUrl,
                 onSetKeepBackgroundLinkAlive = onSetKeepBackgroundLinkAlive,
                 onSetAutoSync = onSetAutoSync,
                 onSetAutoTranscribe = onSetAutoTranscribe,
@@ -2218,27 +2170,30 @@ private fun ControlsAndAuditTab(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SettingsAndHealthTab(
     uiState: PrimaryUiState,
     onRefreshAll: () -> Unit,
-    onSetAsrProvider: (AsrProviderType) -> Unit,
+    onSetAsrBackendId: (AsrBackendId) -> Unit,
     onSetAsrLanguage: (AsrLanguageMode) -> Unit,
-    onSetUoaiAsrProviderId: (String) -> Unit,
-    onSetUoaiAsrScript: (UoaiAsrScript) -> Unit,
-    onLoadUoaiAudioModel: (String) -> Unit,
-    onUnloadUoaiAudioModels: () -> Unit,
+    onSetAsrScriptMode: (AsrScriptMode) -> Unit,
+    onSetPreferredLlmModelId: (String) -> Unit,
+    onSetEmbeddingBackendId: (EmbeddingBackendId) -> Unit,
+    onSetDeviceTierOverride: (DeviceTierOverride) -> Unit,
+    onSetEnableMtp: (Boolean) -> Unit,
+    onSetEodThinkingBudget: (Int) -> Unit,
     onRefreshOfflineSpeechPacks: () -> Unit,
     onDownloadOfflineSpeechPacks: () -> Unit,
     onSetLlmProvider: (LlmProviderType) -> Unit,
     onSetAudioRetentionPolicy: (AudioRetentionPolicy) -> Unit,
     onPurgeExpiredAudioNow: () -> Unit,
-    onLaunchUoaiRegistration: (Intent) -> Unit,
-    onOpenUoaiProvider: (Intent?) -> Unit,
-    onRefreshUoaiConnection: () -> Unit,
-    onClearUoaiCredentials: () -> Unit,
+    onRefreshLocalAiRuntime: () -> Unit,
+    onReleaseTransientAiModels: () -> Unit,
+    onRunNightDeepBriefNow: () -> Unit,
+    onOpenModelManager: () -> Unit,
+    onOpenBenchmarkLab: () -> Unit,
     onSetAutoExtractMemory: (Boolean) -> Unit,
-    onSetLocalWhisperUrl: (String) -> Unit,
     onSetKeepBackgroundLinkAlive: (Boolean) -> Unit,
     onSetAutoSync: (Boolean) -> Unit,
     onSetAutoTranscribe: (Boolean) -> Unit,
@@ -2249,7 +2204,6 @@ private fun SettingsAndHealthTab(
     val settings = uiState.appSettings
     val cardChipColors = galleryFilterChipColors(onWhiteCard = true)
 
-    var localWhisperInput by rememberSaveable(settings.localWhisperBaseUrl) { mutableStateOf(settings.localWhisperBaseUrl) }
     var confirmWipe by remember { mutableStateOf(false) }
     var confirmSwitchRole by remember { mutableStateOf(false) }
 
@@ -2277,7 +2231,7 @@ private fun SettingsAndHealthTab(
                 )
             }
             Text(
-                "Zero cloud AI APIs and zero external API keys. Audio, transcripts, memories, and LLM prompts never leave this phone — inference runs locally via Universal Offline AI Provider (127.0.0.1:8765).",
+                "Zero cloud APIs, zero INTERNET permission, and zero external provider apps. Audio, transcripts, embeddings, and LiteRT-LM prompts run strictly in-process inside Sunbo.",
                 style = MaterialTheme.typography.bodySmall,
                 color = SecondMindColors.PrimaryInk
             )
@@ -2322,12 +2276,12 @@ private fun SettingsAndHealthTab(
             compact = false
         )
 
-        GallerySectionLabel("Offline AI & LLM Engine")
+        GallerySectionLabel("Standalone AI & LiteRT-LM Runtime")
         MindSurfaceCard {
             LlmProviderType.entries.forEach { llm ->
                 val subtitle = when (llm) {
-                    LlmProviderType.UOAI_OFFLINE -> "On-device Gemma 4 via local loopback (127.0.0.1:8765)"
-                    LlmProviderType.LOCAL_HEURISTIC_OFFLINE -> "Zero-dependency built-in extractor & search (no provider app needed)"
+                    LlmProviderType.LOCAL_LITERT_LM -> "In-process Gemma 4 / Qwen3 / LFM3 via LiteRT-LM (GPU + MTP)"
+                    LlmProviderType.LOCAL_HEURISTIC_OFFLINE -> "Zero-weight built-in rule extractor & lexical search"
                 }
                 SelectableOptionCard(
                     title = llm.displayName,
@@ -2337,15 +2291,59 @@ private fun SettingsAndHealthTab(
                 )
             }
 
-            if (settings.llmProviderType == LlmProviderType.UOAI_OFFLINE) {
-                UoaiConnectionStatusCard(
-                    connection = uiState.uoaiConnection,
-                    notice = uiState.uoaiNotice,
-                    onLaunchRegistration = onLaunchUoaiRegistration,
-                    onOpenProvider = onOpenUoaiProvider,
-                    onRefresh = onRefreshUoaiConnection,
-                    onClearCredentials = onClearUoaiCredentials,
-                    compact = false
+            LocalAiRuntimeStatusCard(
+                snapshot = uiState.residencySnapshot,
+                localModels = uiState.localModels,
+                appSettings = settings,
+                notice = uiState.localAiNotice,
+                isRemoteProxy = false,
+                compact = false,
+                onRefresh = onRefreshLocalAiRuntime,
+                onOpenModelManager = onOpenModelManager,
+                onOpenBenchmark = onOpenBenchmarkLab,
+                onReleaseTransient = onReleaseTransientAiModels
+            )
+
+            if (settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM) {
+                Text("Preferred .litertlm Model", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = SecondMindColors.PrimaryInk)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    val llmSlots = listOf("auto" to "Auto (Tier Aware)") +
+                        LocalModelScanner.CATALOG.filter { it.category == AiModelCategory.LLM }.map { it.id to it.displayName }
+                    llmSlots.forEach { (id, label) ->
+                        FilterChip(
+                            selected = settings.preferredLlmModelId == id,
+                            onClick = { onSetPreferredLlmModelId(id) },
+                            colors = cardChipColors,
+                            border = null,
+                            shape = RoundedCornerShape(50),
+                            label = { Text(label, style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Multi-Token Prediction (MTP on GPU)", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                    Switch(checked = settings.enableMtp, onCheckedChange = onSetEnableMtp)
+                }
+                Text("EOD Deep Brief Thinking Budget", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(0, 512, 1024, 2048).forEach { budget ->
+                        FilterChip(
+                            selected = settings.eodThinkingBudget == budget,
+                            onClick = { onSetEodThinkingBudget(budget) },
+                            colors = cardChipColors,
+                            border = null,
+                            shape = RoundedCornerShape(50),
+                            label = { Text(if (budget == 0) "Off (0)" else "$budget tok", style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
+                SoftPillButton(
+                    text = if (uiState.isGeneratingBrief) "Running Deep Brief..." else "Run Night EOD Deep Brief Now",
+                    compact = true,
+                    enabled = !uiState.isGeneratingBrief,
+                    containerColor = SecondMindColors.BlueSoftContainer,
+                    contentColor = SecondMindColors.PrimaryInk,
+                    onClick = onRunNightDeepBriefNow
                 )
             }
 
@@ -2407,20 +2405,18 @@ private fun SettingsAndHealthTab(
             }
         }
 
-        GallerySectionLabel("Offline Speech Recognition (ASR)")
+        GallerySectionLabel("In-Process Speech Recognition (ASR)")
         MindSurfaceCard {
-            StarEyebrowBadge(label = "Preferred: Direct Gemma 4 Multimodal")
-            AsrProviderType.entries.forEach { provider ->
-                val subtitle = when (provider) {
-                    AsrProviderType.UOAI_PROVIDER -> "Recommended • Direct Gemma 4 audio, Whisper, Cactus, or custom UOAI engines"
-                    AsrProviderType.ANDROID_ON_DEVICE -> "Uses Android 13+ built-in offline speech packs"
-                    AsrProviderType.LOCAL_WHISPER_SERVER -> "Connects to a local loopback Whisper HTTP server"
-                }
+            StarEyebrowBadge(label = "CPU 4-Thread / QNN (No GPU Contention)")
+            AsrBackendId.entries.forEach { backend ->
+                val modelPresent = backend == AsrBackendId.ANDROID_ON_DEVICE_FALLBACK ||
+                    (backend == AsrBackendId.GEMMA4_NATIVE_AUDIO && uiState.localModels.any { it.spec.category == AiModelCategory.LLM && it.isPresent }) ||
+                    uiState.localModels.firstOrNull { it.spec.id == backend.wireId }?.isPresent == true
                 SelectableOptionCard(
-                    title = provider.displayName,
-                    subtitle = subtitle,
-                    selected = settings.asrProviderType == provider,
-                    onClick = { onSetAsrProvider(provider) }
+                    title = "${backend.displayName}${if (modelPresent) " • Ready" else " • Not Pushed"}",
+                    subtitle = backend.subtitle,
+                    selected = settings.asrBackendId == backend,
+                    onClick = { onSetAsrBackendId(backend) }
                 )
             }
             Text("Language Mode", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = SecondMindColors.PrimaryInk)
@@ -2439,197 +2435,20 @@ private fun SettingsAndHealthTab(
                     )
                 }
             }
-            if (settings.asrProviderType == AsrProviderType.UOAI_PROVIDER) {
-                val audioStatus = uiState.uoaiAudioStatus
-                val discoveredProviders = uiState.uoaiAudioProviders
-                val providerById = remember(discoveredProviders) {
-                    discoveredProviders.associateBy { it.id.lowercase() }
-                }
-                val anyReady = audioStatus?.gemma4AudioReady == true || discoveredProviders.any { it.ready }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        "UOAI Transcription Engine",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = SecondMindColors.PrimaryInk
-                    )
-                    StatusPill(
-                        label = when {
-                            audioStatus?.gemma4AudioReady == true -> "Gemma 4 Ready"
-                            anyReady -> "UOAI ASR Ready"
-                            uiState.uoaiConnection is UoaiConnectionState.NeedsRegistration -> "Needs Approval"
-                            uiState.uoaiConnection is UoaiConnectionState.ProviderNotRunning -> "Provider Stopped"
-                            uiState.uoaiConnection is UoaiConnectionState.ProviderNotInstalled -> "Not Installed"
-                            else -> "Check UOAI"
-                        },
-                        dotColor = if (anyReady) SecondMindColors.EmeraldPrivacy else SecondMindColors.AmberHighlight,
-                        containerColor = if (anyReady) SecondMindColors.EmeraldContainer else SecondMindColors.AmberContainer
-                    )
-                }
-
-                val engineOptions = remember(discoveredProviders) {
-                    val builtins = listOf(
-                        UoaiConstants.AUDIO_PROVIDER_GEMMA4 to "Gemma 4 (Preferred)",
-                        UoaiConstants.AUDIO_PROVIDER_AUTO to "Auto",
-                        UoaiConstants.AUDIO_PROVIDER_WHISPER to "Whisper",
-                        UoaiConstants.AUDIO_PROVIDER_CACTUS to "Cactus Hinglish"
-                    )
-                    val extras = discoveredProviders
-                        .filter { !it.builtin && it.enabled && it.id.isNotBlank() }
-                        .map { it.id to it.name.ifBlank { it.id } }
-                    builtins + extras
-                }
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    engineOptions.forEach { (id, label) ->
-                        val liveInfo = providerById[id.lowercase()]
-                        val readySuffix = when {
-                            liveInfo?.ready == true -> " • Ready"
-                            id == UoaiConstants.AUDIO_PROVIDER_GEMMA4 && audioStatus?.gemma4AudioReady == true -> " • Ready"
-                            else -> ""
-                        }
-                        FilterChip(
-                            selected = settings.uoaiAsrProviderId.equals(id, ignoreCase = true),
-                            onClick = { onSetUoaiAsrProviderId(id) },
-                            colors = cardChipColors,
-                            border = null,
-                            shape = RoundedCornerShape(50),
-                            label = { Text("$label$readySuffix", style = MaterialTheme.typography.labelSmall) }
-                        )
-                    }
-                }
-
-                Text("Hinglish Script Output", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = SecondMindColors.PrimaryInk)
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    UoaiAsrScript.entries.forEach { script ->
-                        FilterChip(
-                            selected = settings.uoaiAsrScript == script,
-                            onClick = { onSetUoaiAsrScript(script) },
-                            colors = cardChipColors,
-                            border = null,
-                            shape = RoundedCornerShape(50),
-                            label = { Text(script.displayName, style = MaterialTheme.typography.labelSmall) }
-                        )
-                    }
-                }
-
-                val activeNote = providerById[settings.uoaiAsrProviderId.lowercase()]?.note
-                    ?: when (settings.uoaiAsrProviderId.lowercase()) {
-                        UoaiConstants.AUDIO_PROVIDER_GEMMA4 ->
-                            "Direct Gemma 4 E2B/E4B Conformer audio encoder via http://127.0.0.1:8765/v1/audio/transcriptions (best Hinglish & multilingual fidelity)."
-                        UoaiConstants.AUDIO_PROVIDER_WHISPER ->
-                            "Dedicated offline whisper.cpp (99 languages). Preload fast/balanced/accurate below or inside UOAI Provider."
-                        UoaiConstants.AUDIO_PROVIDER_CACTUS ->
-                            "Lightweight 4-bit Hindi/Hinglish Cactus Whistle (akshar-v4 / shruti-hi, ~64–80 MB RAM)."
-                        UoaiConstants.AUDIO_PROVIDER_AUTO ->
-                            "Lets UOAI Provider route automatically (active Whisper if loaded, otherwise direct Gemma 4)."
-                        else ->
-                            "Routes audio through your configured provider '${settings.uoaiAsrProviderId}' in UOAI Provider."
-                    }
-                Text(
-                    text = activeNote,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = SecondMindColors.SecondaryInk
-                )
-
-                if (audioStatus != null) {
-                    Text(
-                        text = "UOAI Audio Status • Preferred: ${audioStatus.preferredProvider} • Queue: ${audioStatus.queueDepth} • Max: ${audioStatus.maxUploadBytes / (1024L * 1024L)} MiB / ${audioStatus.maxAudioDurationSec / 60}m",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = SecondMindColors.MutedText
-                    )
-                }
-
-                if (settings.uoaiAsrProviderId.equals(UoaiConstants.AUDIO_PROVIDER_WHISPER, ignoreCase = true) ||
-                    settings.uoaiAsrProviderId.equals(UoaiConstants.AUDIO_PROVIDER_CACTUS, ignoreCase = true)
-                ) {
-                    val quickModels = if (settings.uoaiAsrProviderId.equals(UoaiConstants.AUDIO_PROVIDER_WHISPER, ignoreCase = true)) {
-                        listOf("fast" to "Load Tiny", "balanced" to "Load Base", "accurate" to "Load Small")
-                    } else {
-                        listOf("akshar-v4" to "Load Akshar v4", "akshar-lite-v4" to "Load Lite", "shruti-hi" to "Load Shruti")
-                    }
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        quickModels.forEach { (modelKey, btnLabel) ->
-                            SoftPillButton(
-                                text = btnLabel,
-                                compact = true,
-                                enabled = !uiState.isManagingUoaiAudioModel,
-                                onClick = { onLoadUoaiAudioModel(modelKey) }
-                            )
-                        }
-                        TextButton(
-                            onClick = onUnloadUoaiAudioModels,
-                            enabled = !uiState.isManagingUoaiAudioModel
-                        ) {
-                            Text("Unload", style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    when (val conn = uiState.uoaiConnection) {
-                        is UoaiConnectionState.NeedsRegistration -> {
-                            SoftPillButton(
-                                text = "Approve UOAI Access",
-                                compact = true,
-                                containerColor = SecondMindColors.PrimaryInk,
-                                contentColor = Color.White,
-                                onClick = { onLaunchUoaiRegistration(conn.registrationIntent) }
-                            )
-                        }
-                        is UoaiConnectionState.ProviderNotRunning -> {
-                            SoftPillButton(
-                                text = "Open UOAI Provider",
-                                compact = true,
-                                containerColor = SecondMindColors.PrimaryInk,
-                                contentColor = Color.White,
-                                onClick = { onOpenUoaiProvider(conn.launchProviderIntent) }
-                            )
-                        }
-                        is UoaiConnectionState.ModelNotReady -> {
-                            SoftPillButton(
-                                text = "Open UOAI & Load Model",
-                                compact = true,
-                                containerColor = SecondMindColors.PrimaryInk,
-                                contentColor = Color.White,
-                                onClick = { onOpenUoaiProvider(conn.launchProviderIntent) }
-                            )
-                        }
-                        is UoaiConnectionState.Error -> {
-                            if (conn.launchProviderIntent != null) {
-                                SoftPillButton(
-                                    text = "Open UOAI Provider",
-                                    compact = true,
-                                    onClick = { onOpenUoaiProvider(conn.launchProviderIntent) }
-                                )
-                            }
-                        }
-                        else -> Unit
-                    }
-                    SoftPillButton(
-                        text = "Refresh UOAI Audio",
-                        icon = Icons.Default.Refresh,
-                        compact = true,
-                        onClick = onRefreshUoaiConnection
+            Text("Hinglish Script Output", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = SecondMindColors.PrimaryInk)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                AsrScriptMode.entries.forEach { script ->
+                    FilterChip(
+                        selected = settings.asrScriptMode == script,
+                        onClick = { onSetAsrScriptMode(script) },
+                        colors = cardChipColors,
+                        border = null,
+                        shape = RoundedCornerShape(50),
+                        label = { Text(script.displayName, style = MaterialTheme.typography.labelSmall) }
                     )
                 }
             }
-            if (settings.asrProviderType == AsrProviderType.ANDROID_ON_DEVICE) {
+            if (settings.asrBackendId == AsrBackendId.ANDROID_ON_DEVICE_FALLBACK) {
                 val packs = uiState.offlineSpeechPacks
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -2703,29 +2522,52 @@ private fun SettingsAndHealthTab(
                     )
                 }
             }
-            if (settings.asrProviderType == AsrProviderType.LOCAL_WHISPER_SERVER) {
-                val whisperFocus = LocalFocusManager.current
-                OutlinedTextField(
-                    value = localWhisperInput,
-                    onValueChange = { localWhisperInput = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = galleryTextFieldColors(containerColor = SecondMindColors.CardElevated),
-                    label = { Text("Loopback Whisper URL (http://127.0.0.1:8080)") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = {
-                        onSetLocalWhisperUrl(localWhisperInput)
-                        whisperFocus.clearFocus()
-                    })
+        }
+
+        GallerySectionLabel("Embeddings & Hardware Tier (Developer)")
+        MindSurfaceCard {
+            Text("Full-Day RAG Embedding Engine", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = SecondMindColors.PrimaryInk)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                EmbeddingBackendId.entries.forEach { emb ->
+                    FilterChip(
+                        selected = settings.embeddingBackendId == emb,
+                        onClick = { onSetEmbeddingBackendId(emb) },
+                        colors = cardChipColors,
+                        border = null,
+                        shape = RoundedCornerShape(50),
+                        label = { Text(emb.displayName, style = MaterialTheme.typography.labelSmall) }
+                    )
+                }
+            }
+            Text("Device Memory Profile Override", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = SecondMindColors.PrimaryInk)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                DeviceTierOverride.entries.forEach { tier ->
+                    FilterChip(
+                        selected = settings.deviceTierOverride == tier,
+                        onClick = { onSetDeviceTierOverride(tier) },
+                        colors = cardChipColors,
+                        border = null,
+                        shape = RoundedCornerShape(50),
+                        label = { Text(tier.displayName, style = MaterialTheme.typography.labelSmall) }
+                    )
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                SoftPillButton(
+                    text = "Local Model Manager",
+                    compact = true,
+                    containerColor = SecondMindColors.PrimaryInk,
+                    contentColor = Color.White,
+                    onClick = onOpenModelManager,
+                    modifier = Modifier.weight(1f)
                 )
                 SoftPillButton(
-                    text = "Save Loopback URL",
+                    text = "AI Benchmark Lab",
                     compact = true,
-                    onClick = {
-                        onSetLocalWhisperUrl(localWhisperInput)
-                        whisperFocus.clearFocus()
-                    }
+                    containerColor = SecondMindColors.BlueSoftContainer,
+                    contentColor = SecondMindColors.PrimaryInk,
+                    onClick = onOpenBenchmarkLab,
+                    modifier = Modifier.weight(1f)
                 )
             }
         }

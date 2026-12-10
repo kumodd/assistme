@@ -6,7 +6,7 @@ import com.personalai.primary.data.db.MemoryCategory
 import com.personalai.primary.data.db.SummaryType
 
 enum class LlmProviderType(val displayName: String) {
-    UOAI_OFFLINE("Universal Offline AI (Gemma 3/4)"),
+    LOCAL_LITERT_LM("LiteRT-LM On-Device (Gemma 4 / Qwen3 / LFM3)"),
     LOCAL_HEURISTIC_OFFLINE("Offline Rule Engine (Fallback)")
 }
 

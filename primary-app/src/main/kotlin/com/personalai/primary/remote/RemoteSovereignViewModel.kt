@@ -6,8 +6,10 @@ import android.net.Uri
 import android.provider.Settings
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.personalai.primary.ai.contracts.AsrBackendId
+import com.personalai.primary.ai.contracts.AsrScriptMode
+import com.personalai.primary.ai.runtime.RuntimeResidencySnapshot
 import com.personalai.primary.asr.AsrLanguageMode
-import com.personalai.primary.asr.UoaiAsrScript
 import com.personalai.primary.audio.AudioRetentionPolicy
 import com.personalai.primary.ble.BleClientController
 import com.personalai.primary.data.db.AskAiAuditEntity
@@ -30,9 +32,6 @@ import com.personalai.primary.memory.LlmProviderType
 import com.personalai.primary.memory.MemoryEngineStatusSnapshot
 import com.personalai.primary.memory.SecondMindInsightsEngine
 import com.personalai.primary.memory.SecondMindInsightsSnapshot
-import com.personalai.primary.memory.uoai.UoaiCapabilities
-import com.personalai.primary.memory.uoai.UoaiConnectionState
-import com.personalai.primary.memory.uoai.UoaiModelInfo
 import com.personalai.primary.permissions.PrimaryPermissionManager
 import com.personalai.primary.permissions.PrimaryPermissionsSnapshot
 import com.personalai.primary.sync.PrimarySyncService
@@ -309,31 +308,28 @@ class RemoteSovereignViewModel @Inject constructor(
         audioBundleFlow,
         memoryBundleFlow
     ) { link, aud, mem ->
-        val remoteModelName = link.live?.uoaiActiveModelName?.takeIf { it.isNotBlank() }
-            ?: link.live?.uoaiStatusLabel
+        val remoteModelName = link.live?.activeLlmModelName?.takeIf { it.isNotBlank() }
+            ?: link.live?.localAiStatusLabel
             ?: "Sovereign Vault AI"
-        // Synthesize connected UOAI state when paired over BLE so reused AskAiTab & MemoryHubTab
-        // route cleanly to Sovereign Vault without ever prompting to install UOAI on Primary!
-        val remoteUoaiProxy: UoaiConnectionState = if (link.ble == BleConnectionState.READY) {
-            UoaiConnectionState.Connected(
-                activeModel = UoaiModelInfo(
-                    id = "sovereign-vault",
-                    name = "Vault • $remoteModelName",
-                    ready = link.live?.uoaiReady != false
-                ),
-                capabilities = UoaiCapabilities(features = listOf("streaming", "cancellation", "gemma4-audio"))
-            )
-        } else {
-            UoaiConnectionState.Error(
-                message = "Waiting for Bluetooth link to ${link.paired?.deviceName ?: "Sovereign Vault"}..."
-            )
-        }
+        val remoteBackend = AsrBackendId.fromWireId(link.live?.asrBackendId ?: "maya_transcribe")
+        val remoteReady = link.ble == BleConnectionState.READY && link.live?.localAiReady == true
+        val remoteSnapshot = RuntimeResidencySnapshot(
+            activeLlmModelId = remoteModelName,
+            llmResident = remoteReady,
+            activeAsrBackend = remoteBackend,
+            asrResident = remoteReady,
+            statusLabel = if (link.ble == BleConnectionState.READY) {
+                link.live?.localAiStatusLabel ?: "Sovereign Vault AI Ready"
+            } else {
+                "Waiting for Bluetooth link to ${link.paired?.deviceName ?: "Sovereign Vault"}..."
+            }
+        )
 
         val sharedPrimaryAdapter = PrimaryUiState(
             permissions = link.perms,
             pairedDevice = link.paired,
             bleState = link.ble,
-            appSettings = link.primarySettings.copy(llmProviderType = LlmProviderType.UOAI_OFFLINE),
+            appSettings = link.primarySettings.copy(llmProviderType = LlmProviderType.LOCAL_LITERT_LM),
             segmentsWithTranscripts = aud.filtered,
             spokenTranscriptIds = aud.spokenIds,
             totalSyncedCount = aud.totalClips,
@@ -364,7 +360,8 @@ class RemoteSovereignViewModel @Inject constructor(
             askSessionTurns = mem.sessionTurns,
             askAiHistory = mem.askHistory,
             highlightedTranscriptId = aud.highlightedTrId,
-            uoaiConnection = remoteUoaiProxy,
+            residencySnapshot = remoteSnapshot,
+            isRemoteProxyMode = true,
             streamingAskText = mem.streamingAsk
         )
 
@@ -472,7 +469,7 @@ class RemoteSovereignViewModel @Inject constructor(
     fun purgeExpiredAudio() = remoteController.triggerRemotePipeline(SovereignPipelineAction.PURGE_EXPIRED_AUDIO)
     fun deleteRemoteSegmentAudio(seg: SyncedSegmentEntity) =
         remoteController.triggerRemotePipeline(SovereignPipelineAction.DELETE_SEGMENT_AUDIO, seg.segmentId)
-    fun refreshRemoteUoai() = remoteController.triggerRemotePipeline(SovereignPipelineAction.REFRESH_UOAI)
+    fun refreshRemoteLocalAi() = remoteController.triggerRemotePipeline(SovereignPipelineAction.REFRESH_LOCAL_AI)
 
     fun toggleRemoteAudioPlayback(seg: SyncedSegmentEntity) = remoteController.toggleRemoteAudioPlayback(seg)
 
@@ -484,8 +481,8 @@ class RemoteSovereignViewModel @Inject constructor(
     fun setRemoteUseStreamingAsr(enabled: Boolean) = remoteController.updateRemoteConfig(SovereignConfigUpdatePayload(useStreamingAsr = enabled))
     fun setRemotePrivacyKillSwitch(enabled: Boolean) = remoteController.updateRemoteConfig(SovereignConfigUpdatePayload(privacyKillSwitch = enabled))
     fun setRemoteAsrLanguage(mode: AsrLanguageMode) = remoteController.updateRemoteConfig(SovereignConfigUpdatePayload(asrLanguageName = mode.name))
-    fun setRemoteUoaiAsrProviderId(id: String) = remoteController.updateRemoteConfig(SovereignConfigUpdatePayload(uoaiAsrProviderId = id))
-    fun setRemoteUoaiAsrScript(script: UoaiAsrScript) = remoteController.updateRemoteConfig(SovereignConfigUpdatePayload(uoaiAsrScriptName = script.name))
+    fun setRemoteAsrBackendId(id: String) = remoteController.updateRemoteConfig(SovereignConfigUpdatePayload(asrBackendId = id))
+    fun setRemoteAsrScriptMode(script: AsrScriptMode) = remoteController.updateRemoteConfig(SovereignConfigUpdatePayload(asrScriptName = script.name))
     fun setRemoteAutoTranscribe(enabled: Boolean) = remoteController.updateRemoteConfig(SovereignConfigUpdatePayload(autoTranscribe = enabled))
     fun setRemoteAutoExtractMemory(enabled: Boolean) = remoteController.updateRemoteConfig(SovereignConfigUpdatePayload(autoExtractMemory = enabled))
     fun setRemoteRetentionPolicy(policy: AudioRetentionPolicy) = remoteController.updateRemoteConfig(SovereignConfigUpdatePayload(audioRetentionPolicyName = policy.name))

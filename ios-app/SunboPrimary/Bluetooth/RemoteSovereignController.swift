@@ -347,7 +347,7 @@ public final class RemoteSovereignController {
             guard let self, self.activeAskQueryId == qid, self.isAskingRemote else { return }
             self.isAskingRemote = false
             self.activeAskQueryId = nil
-            self.showNotice("Ask Sunbo timed out — verify UOAI Provider on Sovereign Vault.")
+            self.showNotice("Ask Sunbo timed out — verify Local AI runtime on Sovereign Vault.")
         }
 
         let priorTurns = askSessionTurns.suffix(3).map {

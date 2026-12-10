@@ -2,12 +2,14 @@ package com.personalai.primary.sovereign
 
 import android.content.Context
 import android.util.Log
+import com.personalai.primary.ai.contracts.AsrBackendId
+import com.personalai.primary.ai.contracts.AsrEngine
+import com.personalai.primary.ai.contracts.AsrEngineRequest
+import com.personalai.primary.ai.contracts.AsrScriptMode
+import com.personalai.primary.ai.runtime.DeviceTierManager
+import com.personalai.primary.asr.AndroidOnDeviceAsrProvider
 import com.personalai.primary.asr.AsrLanguageMode
-import com.personalai.primary.asr.AsrRequest
-import com.personalai.primary.asr.LanguageDetector
 import com.personalai.primary.asr.TranscriptionCoordinator
-import com.personalai.primary.asr.UoaiAsrProvider
-import com.personalai.primary.asr.UoaiAsrScript
 import com.personalai.primary.audio.AudioRetentionManager
 import com.personalai.primary.data.db.AsrProcessingStatus
 import com.personalai.primary.data.db.SyncedContentDao
@@ -17,11 +19,9 @@ import com.personalai.primary.data.db.TranscriptDao
 import com.personalai.primary.data.db.TranscriptEntity
 import com.personalai.primary.data.prefs.PrimarySettingsRepository
 import com.personalai.primary.memory.AskAiAnswer
+import com.personalai.primary.memory.AskConversationTurn
 import com.personalai.primary.memory.MemoryCoordinator
-import com.personalai.primary.memory.uoai.UoaiAudioStreamEvent
-import com.personalai.primary.memory.uoai.UoaiClient
-import com.personalai.primary.memory.uoai.UoaiConnectionState
-import com.personalai.primary.memory.uoai.UoaiException
+import com.personalai.primary.memory.TranscriptChunkAggregator
 import com.personalai.primary.security.PrimaryEncryptedAudioStorage
 import com.personalai.recorder.audio.CompletedSpeechSegment
 import com.personalai.recorder.security.WavHeaderWriter
@@ -35,22 +35,19 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.io.File
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * Priority-aware UOAI inference arbiter ensuring single-device simultaneous capture + UOAI
- * processing never collides with `409 asr_busy` / `429 queue_full` on on-device LiteRT-LM:
+ * Priority-aware on-device inference arbiter:
  *   Priority 1: Interactive Ask Sunbo Q&A (preempts background waits)
- *   Priority 2: Live UOAI Speech-to-Text (SSE streaming or raw WAV fast path)
- *   Priority 3: Background Gemma 4 Memory & Task Extraction
+ *   Priority 2: Live in-app ASR (runs CPU/QNN in parallel in Mode A, or serialized in Mode B / Gemma 4 Audio)
+ *   Priority 3: Background Memory & Task Extraction
  */
 class SovereignInferenceArbiter {
     private val mutex = Mutex()
@@ -65,12 +62,18 @@ class SovereignInferenceArbiter {
         }
     }
 
-    suspend fun <T> withAsrPriority(block: suspend () -> T): T {
-        // Yield politely if user just submitted an interactive Ask Sunbo question.
+    suspend fun <T> withAsrPriority(
+        allowConcurrentWithLlm: Boolean = false,
+        block: suspend () -> T
+    ): T {
         while (highPriorityWaiters.get() > 0) {
             delay(50L)
         }
-        return mutex.withLock { block() }
+        return if (allowConcurrentWithLlm) {
+            block()
+        } else {
+            mutex.withLock { block() }
+        }
     }
 
     suspend fun <T> withBackgroundExtractionPriority(block: suspend () -> T): T {
@@ -84,9 +87,8 @@ class SovereignInferenceArbiter {
 }
 
 /**
- * Coordinates the simultaneous listen → AES-256-GCM encrypt → live UOAI ASR → memory extraction
- * pipeline exclusively for Sovereign Vault mode, sharing `PrimaryDatabase` cleanly without modifying
- * existing Primary or Secondary pipelines.
+ * Coordinates the simultaneous listen -> AES-256-GCM encrypt -> in-app ASR -> chunked RAG & memory
+ * extraction pipeline exclusively for Sovereign Vault mode, zero external providers or loopback HTTP.
  */
 @Singleton
 class SovereignPipelineCoordinator @Inject constructor(
@@ -96,8 +98,9 @@ class SovereignPipelineCoordinator @Inject constructor(
     private val audioStorage: PrimaryEncryptedAudioStorage,
     private val primarySettingsRepo: PrimarySettingsRepository,
     private val sovereignSettingsRepo: SovereignSettingsRepository,
-    private val uoaiClient: UoaiClient,
-    private val uoaiAsrProvider: UoaiAsrProvider,
+    private val asrEngine: AsrEngine,
+    private val deviceTierManager: DeviceTierManager,
+    private val chunkAggregator: TranscriptChunkAggregator,
     private val memoryCoordinator: MemoryCoordinator,
     private val audioRetentionManager: AudioRetentionManager,
     private val syncExporter: SovereignVaultSyncExporter
@@ -110,12 +113,7 @@ class SovereignPipelineCoordinator @Inject constructor(
     val pipelineSnapshot: StateFlow<SovereignPipelineSnapshot> = _pipelineSnapshot.asStateFlow()
 
     private var activeDrainJob: Job? = null
-    private var activeStreamJob: Job? = null
 
-    /**
-     * Encrypts and persists a newly sealed local speech segment into `PrimaryDatabase`, then
-     * immediately wakes the asynchronous UOAI processing loop so recording continues unblocked.
-     */
     suspend fun ingestCapturedSegment(
         segment: CompletedSpeechSegment,
         sampleRateHz: Int,
@@ -203,8 +201,6 @@ class SovereignPipelineCoordinator @Inject constructor(
     }
 
     fun cancelActiveProcessing() {
-        activeStreamJob?.cancel()
-        activeStreamJob = null
         activeDrainJob?.cancel()
         activeDrainJob = null
         _pipelineSnapshot.value = _pipelineSnapshot.value.copy(
@@ -218,7 +214,7 @@ class SovereignPipelineCoordinator @Inject constructor(
 
     suspend fun runInteractiveAsk(
         question: String,
-        priorTurns: List<com.personalai.primary.memory.AskConversationTurn> = emptyList(),
+        priorTurns: List<AskConversationTurn> = emptyList(),
         onPartial: (String) -> Unit
     ): AskAiAnswer {
         return arbiter.withInteractivePriority {
@@ -260,35 +256,19 @@ class SovereignPipelineCoordinator @Inject constructor(
             return@withLock
         }
 
-        // Verify UOAI Provider readiness before popping segments so we keep clips cleanly PENDING if stopped.
-        val conn = uoaiClient.checkConnection()
-        if (conn !is UoaiConnectionState.Connected) {
+        val ensureRes = deviceTierManager.ensureAsrResident()
+        if (ensureRes.isFailure) {
             val pending = syncedContentDao.getPendingAsrSegments()
             if (pending.isNotEmpty()) {
-                val hint = when (conn) {
-                    UoaiConnectionState.ProviderNotInstalled ->
-                        "Install Universal Offline AI Provider (com.uoai.provider) to process ${pending.size} queued clip(s)."
-                    is UoaiConnectionState.NeedsRegistration ->
-                        "Approve UOAI access to transcribe ${pending.size} queued clip(s)."
-                    is UoaiConnectionState.ProviderNotRunning ->
-                        "UOAI Provider stopped — ${pending.size} clip(s) safely encrypted & queued."
-                    is UoaiConnectionState.ModelNotReady ->
-                        "UOAI model loading (${conn.modelState}) — ${pending.size} clip(s) safely queued."
-                    is UoaiConnectionState.Error ->
-                        "UOAI unavailable (${conn.message}) — ${pending.size} clip(s) safely queued."
-                    is UoaiConnectionState.Connected -> null
-                }
                 _pipelineSnapshot.value = _pipelineSnapshot.value.copy(
                     queuedCount = pending.size,
-                    backoffMessage = hint,
+                    backoffMessage = ensureRes.exceptionOrNull()?.message
+                        ?: "Local ASR model not ready — ${pending.size} clip(s) safely encrypted & queued.",
                     isTranscribing = false
                 )
             }
             return@withLock
         }
-
-        val backoffStepsMs = listOf(5_000L, 15_000L, 45_000L)
-        var consecutiveBackoffs = 0
 
         while (true) {
             val pending = syncedContentDao.getPendingAsrSegments()
@@ -297,42 +277,32 @@ class SovereignPipelineCoordinator @Inject constructor(
 
             val segment = pending.first()
             val curPrimary = primarySettingsRepo.getSettings()
-            val curSovereign = sovereignSettingsRepo.getSettings()
+            val tierSnap = deviceTierManager.refreshTelemetry()
+            val allowConcurrent = tierSnap.activeProfile.allowsTrueSimultaneousGpuLlmAndCpuAsr &&
+                curPrimary.asrBackendId != AsrBackendId.GEMMA4_NATIVE_AUDIO
 
-            val outcome = processSingleSegmentViaUoai(
+            val outcome = processSingleSegmentLocally(
                 segment = segment,
+                backendId = curPrimary.asrBackendId,
                 languageMode = curPrimary.asrLanguageMode,
-                uoaiProviderId = curPrimary.uoaiAsrProviderId,
-                uoaiModel = curPrimary.uoaiAsrModel,
-                uoaiScript = curPrimary.uoaiAsrScript,
-                preferStreaming = curSovereign.useStreamingAsr,
-                autoExtract = curPrimary.autoExtractMemory
+                scriptMode = curPrimary.asrScriptMode,
+                autoExtract = curPrimary.autoExtractMemory,
+                allowConcurrentWithLlm = allowConcurrent,
+                keepLlmWarm = tierSnap.activeProfile.keepLlmResident
             )
 
-            when (outcome) {
-                SegmentProcessOutcome.SUCCESS -> {
-                    consecutiveBackoffs = 0
-                    _pipelineSnapshot.value = _pipelineSnapshot.value.copy(backoffMessage = null)
-                }
-                is SegmentProcessOutcome.TRANSIENT_BACKOFF -> {
-                    // Keep segment PENDING and wait patiently while recording continues unblocked.
-                    syncedContentDao.updateAsrStatus(segment.segmentId, AsrProcessingStatus.PENDING, null)
-                    val waitMs = backoffStepsMs[consecutiveBackoffs.coerceAtMost(backoffStepsMs.lastIndex)]
-                    consecutiveBackoffs++
-                    _pipelineSnapshot.value = _pipelineSnapshot.value.copy(
-                        isTranscribing = false,
-                        activeSegmentSequence = null,
-                        streamingTranscriptText = "",
-                        backoffMessage = "${outcome.reason} — retrying in ${waitMs / 1000}s (${pending.size} queued)"
-                    )
-                    delay(waitMs)
-                    // Break after 3 consecutive backoffs so we don't spin forever while provider is down;
-                    // next speech clip or ON_RESUME will wake the drain automatically.
-                    if (consecutiveBackoffs >= backoffStepsMs.size) break
-                }
-                is SegmentProcessOutcome.FAILED -> {
-                    consecutiveBackoffs = 0
-                }
+            if (outcome is SegmentProcessOutcome.TRANSIENT_BACKOFF) {
+                syncedContentDao.updateAsrStatus(segment.segmentId, AsrProcessingStatus.PENDING, null)
+                _pipelineSnapshot.value = _pipelineSnapshot.value.copy(
+                    isTranscribing = false,
+                    activeSegmentSequence = null,
+                    streamingTranscriptText = "",
+                    backoffMessage = outcome.reason
+                )
+                delay(2_000L)
+                break
+            } else {
+                _pipelineSnapshot.value = _pipelineSnapshot.value.copy(backoffMessage = null)
             }
         }
 
@@ -351,14 +321,14 @@ class SovereignPipelineCoordinator @Inject constructor(
         data class FAILED(val message: String) : SegmentProcessOutcome
     }
 
-    private suspend fun processSingleSegmentViaUoai(
+    private suspend fun processSingleSegmentLocally(
         segment: SyncedSegmentEntity,
+        backendId: AsrBackendId,
         languageMode: AsrLanguageMode,
-        uoaiProviderId: String,
-        uoaiModel: String,
-        uoaiScript: UoaiAsrScript,
-        preferStreaming: Boolean,
-        autoExtract: Boolean
+        scriptMode: AsrScriptMode,
+        autoExtract: Boolean,
+        allowConcurrentWithLlm: Boolean,
+        keepLlmWarm: Boolean
     ): SegmentProcessOutcome {
         if (segment.audioDeleted) {
             syncedContentDao.updateAsrStatus(segment.segmentId, AsrProcessingStatus.FAILED, "Audio chunk was already pruned.")
@@ -387,19 +357,19 @@ class SovereignPipelineCoordinator @Inject constructor(
             backoffMessage = null
         )
 
-        val request = AsrRequest(
+        val request = AsrEngineRequest(
             segmentId = segment.segmentId,
             wavBytes = wavBytes,
             languageMode = languageMode,
-            localBaseUrl = "",
-            uoaiProviderId = uoaiProviderId,
-            uoaiModel = uoaiModel,
-            uoaiScript = uoaiScript
+            scriptMode = scriptMode,
+            backendOverride = backendId
         )
 
-        val asrResult: Result<SovereignAsrOutput> = try {
-            arbiter.withAsrPriority {
-                transcribeViaUoaiPreferringStream(request, preferStreaming)
+        val asrResult = try {
+            arbiter.withAsrPriority(allowConcurrentWithLlm = allowConcurrentWithLlm) {
+                asrEngine.transcribe(request) { partial ->
+                    _pipelineSnapshot.value = _pipelineSnapshot.value.copy(streamingTranscriptText = partial)
+                }
             }
         } catch (ce: CancellationException) {
             syncedContentDao.updateAsrStatus(segment.segmentId, AsrProcessingStatus.PENDING, null)
@@ -414,7 +384,7 @@ class SovereignPipelineCoordinator @Inject constructor(
                 val now = System.currentTimeMillis()
 
                 val existing = transcriptDao.getBySegmentId(segment.segmentId)
-                if (existing != null) {
+                val saved = if (existing != null) {
                     transcriptDao.updateInPlace(
                         transcriptId = existing.transcriptId,
                         text = finalText,
@@ -423,22 +393,31 @@ class SovereignPipelineCoordinator @Inject constructor(
                         asrProvider = output.providerLabel,
                         createdAtMs = now
                     )
-                } else {
-                    transcriptDao.upsert(
-                        TranscriptEntity(
-                            transcriptId = UUID.randomUUID().toString(),
-                            segmentId = segment.segmentId,
-                            sessionId = segment.sessionId,
-                            text = finalText,
-                            language = output.detectedLanguage,
-                            startTimeMs = segment.startTimestampMs,
-                            endTimeMs = segment.endTimestampMs,
-                            confidence = output.confidence,
-                            speakerLabel = null,
-                            asrProvider = output.providerLabel,
-                            createdAtMs = now
-                        )
+                    existing.copy(
+                        text = finalText,
+                        language = output.detectedLanguage,
+                        confidence = output.confidence,
+                        asrProvider = output.providerLabel,
+                        createdAtMs = now
                     )
+                } else {
+                    TranscriptEntity(
+                        transcriptId = UUID.randomUUID().toString(),
+                        segmentId = segment.segmentId,
+                        sessionId = segment.sessionId,
+                        text = finalText,
+                        language = output.detectedLanguage,
+                        startTimeMs = segment.startTimestampMs,
+                        endTimeMs = segment.endTimestampMs,
+                        confidence = output.confidence,
+                        speakerLabel = null,
+                        asrProvider = output.providerLabel,
+                        createdAtMs = now
+                    ).also { transcriptDao.upsert(it) }
+                }
+
+                if (hasSpeechText) {
+                    runCatching { chunkAggregator.ingestTranscript(saved) }
                 }
 
                 syncedContentDao.updateAsrStatus(segment.segmentId, AsrProcessingStatus.COMPLETED, null)
@@ -454,8 +433,9 @@ class SovereignPipelineCoordinator @Inject constructor(
                     runCatching { audioRetentionManager.onTranscriptionConfirmed(segment.segmentId) }
                 }
 
-                // Trigger background Gemma 4 memory & task extraction through arbiter so it never clashes with ASR/Ask.
-                if (hasSpeechText && autoExtract) {
+                // In Mode A (16/24GB), extract memories immediately; in Mode B (12GB), RollingBatchExtractionWorker
+                // batches extraction every 15–30 min so < 3.8 GB PSS is maintained while recording.
+                if (hasSpeechText && autoExtract && keepLlmWarm) {
                     scope.launch {
                         arbiter.withBackgroundExtractionPriority {
                             _pipelineSnapshot.value = _pipelineSnapshot.value.copy(isExtracting = true)
@@ -469,14 +449,13 @@ class SovereignPipelineCoordinator @Inject constructor(
                     }
                 }
                 syncExporter.notifyVaultMutated("asr_completed")
-
                 SegmentProcessOutcome.SUCCESS
             },
             onFailure = { err ->
-                if (err is UoaiAsrProvider.TransientUoaiAsrException || err is UoaiException.TransientBusy) {
-                    SegmentProcessOutcome.TRANSIENT_BACKOFF(err.message ?: "UOAI busy or cooling down")
+                if (err is AndroidOnDeviceAsrProvider.TransientAsrException) {
+                    SegmentProcessOutcome.TRANSIENT_BACKOFF(err.message ?: "ASR busy")
                 } else {
-                    val msg = err.message ?: "UOAI transcription failed"
+                    val msg = err.message ?: "Local ASR transcription failed"
                     syncedContentDao.updateAsrStatus(segment.segmentId, AsrProcessingStatus.FAILED, msg)
                     syncExporter.notifyVaultMutated("asr_failed")
                     _pipelineSnapshot.value = _pipelineSnapshot.value.copy(
@@ -489,109 +468,6 @@ class SovereignPipelineCoordinator @Inject constructor(
                 }
             }
         )
-    }
-
-    private data class SovereignAsrOutput(
-        val text: String,
-        val detectedLanguage: String,
-        val confidence: Float,
-        val providerLabel: String
-    )
-
-    /**
-     * Attempts live SSE streaming (`/v1/audio/stream`) when enabled for progressive UI text,
-     * falling back seamlessly to raw-WAV `UoaiAsrProvider.transcribe()` when streaming permission
-     * is absent or unsupported by the selected provider.
-     */
-    private suspend fun transcribeViaUoaiPreferringStream(
-        request: AsrRequest,
-        preferStreaming: Boolean
-    ): Result<SovereignAsrOutput> {
-        if (preferStreaming) {
-            val params = UoaiAsrProvider.buildParams(request)
-            val streamOutcome = runCatching {
-                val segmentTexts = StringBuilder()
-                var completedText: String? = null
-                var detectedLang: String? = null
-                var resolvedModel = params.model.orEmpty()
-                var resolvedProvider = params.provider
-
-                uoaiClient.transcribeAudioStream(
-                    wavBytes = request.wavBytes,
-                    fileName = "${request.segmentId}.wav",
-                    params = params
-                ).collect { event ->
-                    when (event) {
-                        is UoaiAudioStreamEvent.Started -> {
-                            if (event.model.isNotBlank()) resolvedModel = event.model
-                            if (!event.provider.isNullOrBlank()) resolvedProvider = event.provider
-                            if (!event.language.isNullOrBlank()) detectedLang = event.language
-                        }
-                        is UoaiAudioStreamEvent.Segment -> {
-                            val chunk = event.text.trim()
-                            if (chunk.isNotEmpty()) {
-                                if (segmentTexts.isNotEmpty()) segmentTexts.append(' ')
-                                segmentTexts.append(chunk)
-                                _pipelineSnapshot.value = _pipelineSnapshot.value.copy(
-                                    streamingTranscriptText = segmentTexts.toString()
-                                )
-                            }
-                            if (!event.language.isNullOrBlank()) detectedLang = event.language
-                        }
-                        is UoaiAudioStreamEvent.Completed -> {
-                            completedText = event.text.trim()
-                            if (event.model.isNotBlank()) resolvedModel = event.model
-                            if (!event.provider.isNullOrBlank()) resolvedProvider = event.provider
-                            if (!event.language.isNullOrBlank()) detectedLang = event.language
-                            if (!completedText.isNullOrBlank()) {
-                                _pipelineSnapshot.value = _pipelineSnapshot.value.copy(
-                                    streamingTranscriptText = completedText!!
-                                )
-                            }
-                        }
-                        is UoaiAudioStreamEvent.StreamError -> {
-                            throw IllegalStateException("SSE stream error (${event.code ?: "unknown"}): ${event.message}")
-                        }
-                        UoaiAudioStreamEvent.Cancelled -> {
-                            throw CancellationException("UOAI audio stream cancelled")
-                        }
-                        UoaiAudioStreamEvent.Done, UoaiAudioStreamEvent.Ignore -> Unit
-                    }
-                }
-
-                val finalText = completedText?.takeIf { it.isNotBlank() } ?: segmentTexts.toString().trim()
-                val lang = LanguageDetector.normalizeAndRefine(detectedLang, finalText)
-                val label = if (resolvedModel.isNotBlank()) {
-                    "UOAI ${resolvedProvider.replaceFirstChar { it.uppercase() }} • $resolvedModel"
-                } else {
-                    "UOAI ${resolvedProvider.replaceFirstChar { it.uppercase() }}"
-                }
-                SovereignAsrOutput(
-                    text = finalText,
-                    detectedLanguage = lang,
-                    confidence = 0.90f,
-                    providerLabel = label
-                )
-            }
-
-            if (streamOutcome.isSuccess) {
-                return streamOutcome
-            }
-            val err = streamOutcome.exceptionOrNull()
-            if (err is CancellationException) throw err
-            if (err is UoaiException.TransientBusy) return Result.failure(err)
-            Log.w(TAG, "SSE /v1/audio/stream unavailable (${err?.message}); falling back to /v1/audio/transcriptions")
-        }
-
-        // Standard raw audio/wav fast-path fallback (always works with speech_to_text permission alone)
-        return uoaiAsrProvider.transcribe(request).map { asr ->
-            SovereignAsrOutput(
-                text = asr.text,
-                detectedLanguage = asr.detectedLanguage,
-                confidence = asr.confidence,
-                providerLabel = asr.providerName
-            )
-        }
     }
 
     companion object {

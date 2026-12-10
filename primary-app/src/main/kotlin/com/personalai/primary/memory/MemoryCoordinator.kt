@@ -1,5 +1,9 @@
 package com.personalai.primary.memory
 
+import com.personalai.primary.ai.contracts.LlmEngine
+import com.personalai.primary.ai.contracts.LlmThinkingConfig
+import com.personalai.primary.ai.llm.LlmJsonHelper
+import com.personalai.primary.ai.runtime.DeviceTierManager
 import com.personalai.primary.data.db.AsrProcessingStatus
 import com.personalai.primary.data.db.AskAiAuditEntity
 import com.personalai.primary.data.db.CertaintyLevel
@@ -15,12 +19,10 @@ import com.personalai.primary.data.db.SyncedContentDao
 import com.personalai.primary.data.db.SyncedSegmentEntity
 import com.personalai.primary.data.db.TaskReminderEntity
 import com.personalai.primary.data.db.TaskReminderStatus
+import com.personalai.primary.data.db.TranscriptChunkDao
 import com.personalai.primary.data.db.TranscriptDao
 import com.personalai.primary.data.db.TranscriptEntity
 import com.personalai.primary.data.prefs.PrimarySettingsRepository
-import com.personalai.primary.memory.uoai.UoaiClient
-import com.personalai.primary.memory.uoai.UoaiException
-import com.personalai.primary.memory.uoai.UoaiLlmProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -54,11 +56,12 @@ data class MemoryEngineStatusSnapshot(
 class MemoryCoordinator @Inject constructor(
     private val syncedContentDao: SyncedContentDao,
     private val transcriptDao: TranscriptDao,
+    private val transcriptChunkDao: TranscriptChunkDao,
     private val memoryDao: MemoryDao,
     private val searchEngine: MemorySearchEngine,
     private val settingsRepo: PrimarySettingsRepository,
-    private val uoaiClient: UoaiClient,
-    private val uoaiLlm: UoaiLlmProvider,
+    private val llmEngine: LlmEngine,
+    private val deviceTierManager: DeviceTierManager,
     private val offlineLlm: LocalHeuristicLlmProvider,
     private val reminderScheduler: ReminderScheduler
 ) {
@@ -95,35 +98,44 @@ class MemoryCoordinator @Inject constructor(
         if (pending.isEmpty()) return@withLock
 
         _status.value = _status.value.copy(isExtracting = true, lastError = null)
-        val provider = resolveActiveLlmProvider()
+        val settings = settingsRepo.getSettings()
+        val useLiteRt = settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM &&
+            deviceTierManager.ensureLlmReady(isNightDeepBrief = false).isSuccess
+        if (useLiteRt) {
+            deviceTierManager.ensureEmbeddingReady()
+        }
 
         for (transcript in pending) {
-            extractForSingleTranscript(transcript, provider)
+            extractForSingleTranscript(transcript, useLiteRt)
         }
         _status.value = _status.value.copy(isExtracting = false)
+        deviceTierManager.onUserInteractionFinished()
     }
 
     private suspend fun extractForSingleTranscript(
         transcript: TranscriptEntity,
-        provider: LlmProvider
+        useLiteRt: Boolean
     ) {
-        // Always index transcript vector first so Ask AI & search can ground on raw transcript even if extraction fails.
         runCatching { searchEngine.indexTranscript(transcript) }
 
-        var usedProviderName = provider.providerName
-        val res = provider.extractMemories(
-            transcriptText = transcript.text,
-            language = transcript.language,
-            timestampMs = transcript.startTimeMs
-        ).recoverCatching { err ->
-            // Fall back cleanly to offline extractor if cloud/local server fails so transcripts still become searchable memories.
-            if (provider !== offlineLlm) {
+        var usedProviderName = if (useLiteRt) {
+            "LiteRT-LM (${llmEngine.activeModelId() ?: "local"})"
+        } else {
+            offlineLlm.providerName
+        }
+
+        val res = if (useLiteRt) {
+            llmEngine.extractMemories(
+                transcriptText = transcript.text,
+                language = transcript.language,
+                timestampMs = transcript.startTimeMs
+            ).recoverCatching { err ->
                 usedProviderName = "${offlineLlm.providerName} (fallback)"
                 _status.value = _status.value.copy(lastError = "LLM fallback to offline extractor: ${err.message}")
                 offlineLlm.extractMemories(transcript.text, transcript.language, transcript.startTimeMs).getOrThrow()
-            } else {
-                throw err
             }
+        } else {
+            offlineLlm.extractMemories(transcript.text, transcript.language, transcript.startTimeMs)
         }
 
         res.onSuccess { drafts ->
@@ -176,19 +188,20 @@ class MemoryCoordinator @Inject constructor(
                     draft.category == MemoryCategory.DEADLINE ||
                     draft.category == MemoryCategory.FOLLOW_UP
                 ) {
-                    val task = TaskReminderEntity(
-                        taskId = UUID.randomUUID().toString(),
-                        memoryId = memId,
-                        sourceTranscriptId = transcript.transcriptId,
-                        title = draft.title,
-                        notes = draft.content,
-                        dueAtMs = draft.dueAtMs,
-                        dueLabel = draft.dueLabel,
-                        status = TaskReminderStatus.OPEN,
-                        notificationScheduled = false,
-                        createdAtMs = now
+                    taskEntities.add(
+                        TaskReminderEntity(
+                            taskId = UUID.randomUUID().toString(),
+                            memoryId = memId,
+                            sourceTranscriptId = transcript.transcriptId,
+                            title = draft.title,
+                            notes = draft.content,
+                            dueAtMs = draft.dueAtMs,
+                            dueLabel = draft.dueLabel,
+                            status = TaskReminderStatus.OPEN,
+                            notificationScheduled = false,
+                            createdAtMs = now
+                        )
                     )
-                    taskEntities.add(task)
                 }
             }
 
@@ -213,16 +226,51 @@ class MemoryCoordinator @Inject constructor(
             transcriptDao.updateMemoryExtractionStatus(transcript.transcriptId, MemoryExtractionStatus.COMPLETED)
             _status.value = _status.value.copy(lastProviderUsed = usedProviderName)
         }.onFailure { err ->
-            // PRD Section 17: AI extraction failure must preserve the original transcript.
             transcriptDao.updateMemoryExtractionStatus(transcript.transcriptId, MemoryExtractionStatus.FAILED)
             _status.value = _status.value.copy(lastError = "Memory extraction failed: ${err.message}")
         }
+    }
+
+    suspend fun generateEndOfDayDeepBrief(nowMs: Long = System.currentTimeMillis()): Result<SummaryEntity> {
+        val settings = settingsRepo.getSettings()
+        return generateSummaryInternal(
+            summaryType = SummaryType.DAILY,
+            sessionId = null,
+            nowMs = nowMs,
+            thinkingConfig = LlmThinkingConfig(
+                enableThinking = settings.eodThinkingBudget > 0,
+                thinkingTokenBudget = settings.eodThinkingBudget
+            ),
+            isNightDeepBrief = true
+        )
     }
 
     suspend fun generateSummary(
         summaryType: SummaryType,
         sessionId: String? = null,
         nowMs: Long = System.currentTimeMillis()
+    ): Result<SummaryEntity> {
+        val settings = settingsRepo.getSettings()
+        val useThinking = summaryType == SummaryType.DAILY && settings.eodThinkingBudget > 0
+        return generateSummaryInternal(
+            summaryType = summaryType,
+            sessionId = sessionId,
+            nowMs = nowMs,
+            thinkingConfig = if (useThinking) {
+                LlmThinkingConfig(enableThinking = true, thinkingTokenBudget = settings.eodThinkingBudget)
+            } else {
+                LlmThinkingConfig(enableThinking = false, thinkingTokenBudget = 0)
+            },
+            isNightDeepBrief = false
+        )
+    }
+
+    private suspend fun generateSummaryInternal(
+        summaryType: SummaryType,
+        sessionId: String?,
+        nowMs: Long,
+        thinkingConfig: LlmThinkingConfig,
+        isNightDeepBrief: Boolean
     ): Result<SummaryEntity> {
         _status.value = _status.value.copy(isSummarizing = true, lastError = null)
         return try {
@@ -273,9 +321,21 @@ class MemoryCoordinator @Inject constructor(
                 return Result.failure(err)
             }
 
+            val chunks = runCatching { transcriptChunkDao.getByDateRange(startMs, endMs) }.getOrDefault(emptyList())
             val sources = buildList {
                 var idx = 1
-                for (tr in spokenTranscripts.take(25)) {
+                for (ch in chunks.take(12)) {
+                    add(
+                        GroundedSourceSnippet(
+                            citationTag = "S${idx++}",
+                            transcriptId = ch.chunkId,
+                            timestampMs = ch.startTimeMs,
+                            formattedTime = searchEngine.formatTimestamp(ch.startTimeMs),
+                            text = ch.rollingSummary ?: ch.mergedText.take(650)
+                        )
+                    )
+                }
+                for (tr in spokenTranscripts.take(20)) {
                     add(
                         GroundedSourceSnippet(
                             citationTag = "S${idx++}",
@@ -286,7 +346,7 @@ class MemoryCoordinator @Inject constructor(
                         )
                     )
                 }
-                for (m in memories.take(25)) {
+                for (m in memories.take(20)) {
                     add(
                         GroundedSourceSnippet(
                             citationTag = "M${idx++}",
@@ -302,21 +362,28 @@ class MemoryCoordinator @Inject constructor(
                 }
             }
 
-            val provider = resolveActiveLlmProvider()
-            var usedProviderName = provider.providerName
-            val draftRes = provider.generateSummary(summaryType, periodLabel, sources)
-                .recoverCatching { err ->
-                    if (provider !== offlineLlm) {
+            val settings = settingsRepo.getSettings()
+            val canUseLiteRt = settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM &&
+                (isNightDeepBrief || deviceTierManager.ensureLlmReady(isNightDeepBrief = false).isSuccess)
+
+            var usedProviderName = if (canUseLiteRt) {
+                "LiteRT-LM (${llmEngine.activeModelId() ?: "local"})"
+            } else {
+                offlineLlm.providerName
+            }
+
+            val draftRes = if (canUseLiteRt) {
+                llmEngine.generateSummary(summaryType, periodLabel, sources, thinkingConfig)
+                    .recoverCatching { err ->
                         usedProviderName = "${offlineLlm.providerName} (fallback)"
                         _status.value = _status.value.copy(lastError = "Summary fallback to offline engine: ${err.message}")
                         offlineLlm.generateSummary(summaryType, periodLabel, sources).getOrThrow()
-                    } else {
-                        throw err
                     }
-                }
+            } else {
+                offlineLlm.generateSummary(summaryType, periodLabel, sources)
+            }
 
             val draft = draftRes.getOrThrow()
-            // Upsert today's Daily Digest cleanly instead of stacking duplicate same-day digest cards
             val existingSamePeriod = if (summaryType == SummaryType.DAILY) {
                 memoryDao.findRecentSummaryByType(SummaryType.DAILY, startMs)
             } else null
@@ -335,7 +402,11 @@ class MemoryCoordinator @Inject constructor(
                 createdAtMs = System.currentTimeMillis()
             )
             memoryDao.upsertSummary(entity)
+            runCatching { searchEngine.indexSummary(entity) }
             _status.value = _status.value.copy(isSummarizing = false, lastProviderUsed = usedProviderName)
+            if (!isNightDeepBrief) {
+                deviceTierManager.onUserInteractionFinished()
+            }
             Result.success(entity)
         } catch (t: Throwable) {
             _status.value = _status.value.copy(isSummarizing = false, lastError = t.message)
@@ -352,6 +423,10 @@ class MemoryCoordinator @Inject constructor(
         val cleaned = question.trim()
         _status.value = _status.value.copy(isAnswering = true, lastError = null)
         return try {
+            val settings = settingsRepo.getSettings()
+            if (settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM) {
+                deviceTierManager.ensureEmbeddingReady()
+            }
             val sources = searchEngine.retrieveGroundedContextForQuestion(
                 question = cleaned,
                 nowMs = nowMs,
@@ -389,47 +464,43 @@ class MemoryCoordinator @Inject constructor(
                 )
             }
 
-            val provider = resolveActiveLlmProvider()
-            var usedProviderName = provider.providerName
-            val answerText = if (provider === uoaiLlm && uoaiLlm.supportsStreaming()) {
+            val llmReady = settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM &&
+                deviceTierManager.ensureLlmReady(isNightDeepBrief = false).isSuccess
+            var usedProviderName = if (llmReady) {
+                "LiteRT-LM (${llmEngine.activeModelId() ?: "local"})"
+            } else {
+                offlineLlm.providerName
+            }
+
+            val answerText = if (llmReady) {
                 val streamed = StringBuilder()
                 try {
-                    uoaiLlm.streamGroundedQuestion(cleaned, sources, priorTurns).collect { token ->
-                        streamed.append(token)
-                        onStreamToken(streamed.toString())
+                    llmEngine.streamGroundedQuestion(
+                        question = cleaned,
+                        sources = sources,
+                        priorTurns = priorTurns,
+                        thinkingConfig = LlmThinkingConfig(enableThinking = false, thinkingTokenBudget = 0)
+                    ).collect { chunk ->
+                        if (chunk.deltaText.isNotEmpty()) {
+                            streamed.append(chunk.deltaText)
+                            onStreamToken(streamed.toString())
+                        }
                     }
                     streamed.toString().trim().ifBlank {
                         offlineLlm.answerGroundedQuestion(cleaned, sources, priorTurns).getOrThrow()
                     }
                 } catch (ce: CancellationException) {
+                    llmEngine.cancelActiveGeneration()
                     throw ce
                 } catch (err: Throwable) {
-                    if (err is UoaiException.NotRegistered ||
-                        err is UoaiException.ProviderNotRunning ||
-                        err is UoaiException.ModelNotReady
-                    ) {
-                        uoaiClient.checkConnection()
-                    }
                     usedProviderName = "${offlineLlm.providerName} (fallback)"
-                    _status.value = _status.value.copy(lastError = "UOAI fallback: ${err.message}")
+                    _status.value = _status.value.copy(lastError = "LiteRT-LM fallback: ${err.message}")
                     offlineLlm.answerGroundedQuestion(cleaned, sources, priorTurns).getOrElse {
                         "Unable to generate answer right now: ${it.message}"
                     }
                 }
             } else {
-                provider.answerGroundedQuestion(cleaned, sources, priorTurns)
-                    .recoverCatching { err ->
-                        if (provider === uoaiLlm) {
-                            uoaiClient.checkConnection()
-                        }
-                        if (provider !== offlineLlm) {
-                            usedProviderName = "${offlineLlm.providerName} (fallback)"
-                            _status.value = _status.value.copy(lastError = "LLM fallback: ${err.message}")
-                            offlineLlm.answerGroundedQuestion(cleaned, sources, priorTurns).getOrThrow()
-                        } else {
-                            throw err
-                        }
-                    }
+                offlineLlm.answerGroundedQuestion(cleaned, sources, priorTurns)
                     .getOrElse { "Unable to generate answer right now: ${it.message}" }
             }
 
@@ -449,6 +520,7 @@ class MemoryCoordinator @Inject constructor(
                 )
             )
             _status.value = _status.value.copy(isAnswering = false, lastProviderUsed = usedProviderName)
+            deviceTierManager.onUserInteractionFinished()
             AskAiAnswer(
                 queryId = queryId,
                 question = cleaned,
@@ -496,8 +568,6 @@ class MemoryCoordinator @Inject constructor(
     ): List<String> {
         val suggestions = mutableListOf<String>()
         val qLower = question.lowercase()
-
-        // Extract capitalized person/project mention from cited sources or answer
         val entityRegex = Regex("""\(Entities:\s*([^)]+)\)""")
         val firstEntity = cited.firstNotNullOfOrNull { src ->
             entityRegex.find(src.text)?.groupValues?.getOrNull(1)
@@ -505,7 +575,6 @@ class MemoryCoordinator @Inject constructor(
                 ?.map { it.trim() }
                 ?.firstOrNull { it.isNotEmpty() }
         }
-
         if (firstEntity != null && !qLower.contains("open task") && !qLower.contains("action item")) {
             suggestions.add("What open commitments involve $firstEntity?")
         }
@@ -679,7 +748,6 @@ class MemoryCoordinator @Inject constructor(
         val minSeq = syncedContentDao.getMinSequenceNumber()
         val syntheticSeq = minOf(0L, minSeq) - 1L
 
-        // Smart offline enrichment on manual notes: auto-detect entities & refine category if left default
         val heuristicDrafts = offlineLlm.extractMemories("$cleanTitle. $cleanContent", "en", now).getOrDefault(emptyList())
         val resolvedCategory = if (category == MemoryCategory.FACT || category == MemoryCategory.IDEA) {
             val inferred = heuristicDrafts.firstOrNull()?.category
@@ -689,7 +757,7 @@ class MemoryCoordinator @Inject constructor(
         }
         val detectedEntities = heuristicDrafts
             .flatMap { it.entities }
-            .map { ExtractedEntityDraft(it.name, UoaiLlmProvider.inferEntityType(it.name, "$cleanTitle $cleanContent")) }
+            .map { ExtractedEntityDraft(it.name, LlmJsonHelper.inferEntityType(it.name, "$cleanTitle $cleanContent")) }
             .filter { EntityHygiene.isValidEntityName(it.name) }
             .distinctBy { it.name.lowercase() }
             .take(6)
@@ -844,16 +912,25 @@ class MemoryCoordinator @Inject constructor(
             }
         }
 
-        val provider = resolveActiveLlmProvider()
-        if (provider === uoaiLlm) {
-            val aiRes = uoaiLlm.generateProductivityBrief(statsContext, sources)
+        val settings = settingsRepo.getSettings()
+        if (settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM &&
+            deviceTierManager.ensureLlmReady(isNightDeepBrief = false).isSuccess
+        ) {
+            val aiRes = llmEngine.generateProductivityBrief(
+                statsContext = statsContext,
+                sources = sources,
+                thinkingConfig = LlmThinkingConfig(
+                    enableThinking = settings.eodThinkingBudget > 0,
+                    thinkingTokenBudget = settings.eodThinkingBudget
+                )
+            )
+            deviceTierManager.onUserInteractionFinished()
             if (aiRes.isSuccess) {
                 aiRes.getOrNull()?.let { settingsRepo.setCachedProductivityBrief(it) }
                 return aiRes
             }
         }
 
-        // Deterministic offline fallback brief
         val fallback = buildString {
             appendLine("**Focus Themes**")
             val themes = insights.topCategories.take(3).joinToString(", ") { "${it.category.name} (${it.count})" }
@@ -879,14 +956,6 @@ class MemoryCoordinator @Inject constructor(
 
     suspend fun searchMemories(query: String, filter: SearchFilter): List<ScoredMemoryResult> {
         return searchEngine.searchMemoriesHybrid(query, filter)
-    }
-
-    private suspend fun resolveActiveLlmProvider(): LlmProvider {
-        val settings = settingsRepo.getSettings()
-        return when (settings.llmProviderType) {
-            LlmProviderType.UOAI_OFFLINE -> uoaiLlm
-            LlmProviderType.LOCAL_HEURISTIC_OFFLINE -> offlineLlm
-        }
     }
 
     private data class SummaryScope(

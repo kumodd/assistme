@@ -1,0 +1,397 @@
+package com.personalai.primary.ui.screens
+
+import android.net.Uri
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.personalai.primary.ai.benchmark.AiBenchmarkReport
+import com.personalai.primary.ai.benchmark.AiBenchmarkRunner
+import com.personalai.primary.ai.benchmark.BenchmarkRunConfig
+import com.personalai.primary.ai.contracts.AsrBackendId
+import com.personalai.primary.ai.contracts.AsrEngine
+import com.personalai.primary.ai.contracts.EmbeddingBackendId
+import com.personalai.primary.ai.contracts.EmbeddingEngine
+import com.personalai.primary.ai.contracts.LlmEngine
+import com.personalai.primary.ai.models.LocalModelRegistry
+import com.personalai.primary.ai.models.LocalModelStatus
+import com.personalai.primary.ai.models.ModelCategory
+import com.personalai.primary.ai.models.ModelSlotSpec
+import com.personalai.primary.ai.runtime.DeviceTierManager
+import com.personalai.primary.ai.runtime.RuntimeResidencySnapshot
+import com.personalai.primary.data.prefs.PrimarySettingsRepository
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import java.io.File
+import javax.inject.Inject
+
+data class SavedBenchmarkFile(
+    val file: File,
+    val name: String,
+    val sizeBytes: Long,
+    val modifiedAtMs: Long
+)
+
+data class AiBenchmarkUiState(
+    val models: List<LocalModelStatus> = emptyList(),
+    val residency: RuntimeResidencySnapshot = RuntimeResidencySnapshot(),
+    val sideloadDirectoryHint: String = "",
+    val verifyingModelIds: Set<String> = emptySet(),
+    val isImportingFile: Boolean = false,
+    val isTestingModelLoad: Boolean = false,
+    val notice: String? = null,
+    // Benchmark Harness state
+    val testAudioFiles: List<File> = emptyList(),
+    val selectedAudioPath: String? = null,
+    val selectedAsrBackend: AsrBackendId = AsrBackendId.MAYA_TRANSCRIBE,
+    val selectedLlmModelId: String = "gemma-4-e2b",
+    val selectedEmbeddingBackend: EmbeddingBackendId = EmbeddingBackendId.EMBEDDING_GEMMA_2,
+    val enableMtp: Boolean = true,
+    val thinkingBudget: Int = 0,
+    val isRunningBenchmark: Boolean = false,
+    val benchmarkStageText: String = "",
+    val latestReport: AiBenchmarkReport? = null,
+    val savedReports: List<SavedBenchmarkFile> = emptyList()
+)
+
+@HiltViewModel
+class AiBenchmarkViewModel @Inject constructor(
+    private val modelRegistry: LocalModelRegistry,
+    private val deviceTierManager: DeviceTierManager,
+    private val benchmarkRunner: AiBenchmarkRunner,
+    private val settingsRepo: PrimarySettingsRepository,
+    private val asrEngine: AsrEngine,
+    private val llmEngine: LlmEngine,
+    private val embeddingEngine: EmbeddingEngine
+) : ViewModel() {
+
+    private val _verifyingIds = MutableStateFlow<Set<String>>(emptySet())
+    private val _isImporting = MutableStateFlow(false)
+    private val _isTestingLoad = MutableStateFlow(false)
+    private val _notice = MutableStateFlow<String?>(null)
+    private val _testAudioFiles = MutableStateFlow<List<File>>(emptyList())
+    private val _selectedAudioPath = MutableStateFlow<String?>(null)
+    private val _selectedAsrBackend = MutableStateFlow(AsrBackendId.MAYA_TRANSCRIBE)
+    private val _selectedLlmModelId = MutableStateFlow("gemma-4-e2b")
+    private val _selectedEmbeddingBackend = MutableStateFlow(EmbeddingBackendId.EMBEDDING_GEMMA_2)
+    private val _enableMtp = MutableStateFlow(true)
+    private val _thinkingBudget = MutableStateFlow(0)
+    private val _isRunning = MutableStateFlow(false)
+    private val _stageText = MutableStateFlow("")
+    private val _latestReport = MutableStateFlow<AiBenchmarkReport?>(null)
+    private val _savedReports = MutableStateFlow<List<SavedBenchmarkFile>>(emptyList())
+
+    private var activeBenchmarkJob: Job? = null
+
+    private val managerGroupFlow = combine(
+        modelRegistry.models,
+        deviceTierManager.snapshot,
+        _verifyingIds,
+        _isImporting,
+        _isTestingLoad,
+        _notice
+    ) { vals ->
+        @Suppress("UNCHECKED_CAST")
+        ManagerGroup(
+            models = vals[0] as List<LocalModelStatus>,
+            residency = vals[1] as RuntimeResidencySnapshot,
+            verifyingIds = vals[2] as Set<String>,
+            isImporting = vals[3] as Boolean,
+            isTestingLoad = vals[4] as Boolean,
+            notice = vals[5] as String?
+        )
+    }
+
+    private val benchConfigFlow = combine(
+        _testAudioFiles,
+        _selectedAudioPath,
+        _selectedAsrBackend,
+        _selectedLlmModelId,
+        _selectedEmbeddingBackend,
+        _enableMtp,
+        _thinkingBudget
+    ) { vals ->
+        @Suppress("UNCHECKED_CAST")
+        BenchConfigGroup(
+            audioFiles = vals[0] as List<File>,
+            selectedAudioPath = vals[1] as String?,
+            asrBackend = vals[2] as AsrBackendId,
+            llmModelId = vals[3] as String,
+            embeddingBackend = vals[4] as EmbeddingBackendId,
+            enableMtp = vals[5] as Boolean,
+            thinkingBudget = vals[6] as Int
+        )
+    }
+
+    val uiState: StateFlow<AiBenchmarkUiState> = combine(
+        managerGroupFlow,
+        benchConfigFlow,
+        _isRunning,
+        _stageText,
+        _latestReport,
+        _savedReports
+    ) { vals ->
+        val mgr = vals[0] as ManagerGroup
+        val cfg = vals[1] as BenchConfigGroup
+        val running = vals[2] as Boolean
+        val stage = vals[3] as String
+        val report = vals[4] as AiBenchmarkReport?
+        @Suppress("UNCHECKED_CAST")
+        val saved = vals[5] as List<SavedBenchmarkFile>
+        AiBenchmarkUiState(
+            models = mgr.models,
+            residency = mgr.residency,
+            sideloadDirectoryHint = modelRegistry.sideloadDirectoryHint(),
+            verifyingModelIds = mgr.verifyingIds,
+            isImportingFile = mgr.isImporting,
+            isTestingModelLoad = mgr.isTestingLoad,
+            notice = mgr.notice,
+            testAudioFiles = cfg.audioFiles,
+            selectedAudioPath = cfg.selectedAudioPath,
+            selectedAsrBackend = cfg.asrBackend,
+            selectedLlmModelId = cfg.llmModelId,
+            selectedEmbeddingBackend = cfg.embeddingBackend,
+            enableMtp = cfg.enableMtp,
+            thinkingBudget = cfg.thinkingBudget,
+            isRunningBenchmark = running,
+            benchmarkStageText = stage,
+            latestReport = report,
+            savedReports = saved
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), AiBenchmarkUiState())
+
+    init {
+        refreshAll()
+        viewModelScope.launch(Dispatchers.IO) {
+            val s = settingsRepo.getSettings()
+            _selectedAsrBackend.value = s.asrBackendId
+            _selectedEmbeddingBackend.value = s.embeddingBackendId
+            _enableMtp.value = s.enableMtp
+            if (s.preferredLlmModelId != "auto") {
+                _selectedLlmModelId.value = s.preferredLlmModelId
+            }
+        }
+    }
+
+    fun refreshAll() {
+        viewModelScope.launch(Dispatchers.IO) {
+            modelRegistry.refresh()
+            deviceTierManager.refreshTelemetry()
+            val audioFiles = modelRegistry.listTestAudioFiles()
+            _testAudioFiles.value = audioFiles
+            if (_selectedAudioPath.value == null && audioFiles.isNotEmpty()) {
+                _selectedAudioPath.value = audioFiles.first().absolutePath
+            }
+            refreshSavedReports()
+        }
+    }
+
+    private fun refreshSavedReports() {
+        modelRegistry.ensureDirectories()
+        val files = modelRegistry.benchmarksDir.listFiles()
+            ?.filter { it.isFile }
+            ?.sortedByDescending { it.lastModified() }
+            ?.map {
+                SavedBenchmarkFile(
+                    file = it,
+                    name = it.name,
+                    sizeBytes = it.length(),
+                    modifiedAtMs = it.lastModified()
+                )
+            }.orEmpty()
+        _savedReports.value = files
+    }
+
+    fun clearNotice() { _notice.value = null }
+    fun selectAudioFile(path: String?) { _selectedAudioPath.value = path }
+    fun selectAsrBackend(backend: AsrBackendId) { _selectedAsrBackend.value = backend }
+    fun selectLlmModel(modelId: String) { _selectedLlmModelId.value = modelId }
+    fun selectEmbeddingBackend(backend: EmbeddingBackendId) { _selectedEmbeddingBackend.value = backend }
+    fun setEnableMtp(enabled: Boolean) { _enableMtp.value = enabled }
+    fun setThinkingBudget(budget: Int) { _thinkingBudget.value = budget }
+
+    fun verifySha256(modelId: String, expectedHex: String? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _verifyingIds.value = _verifyingIds.value + modelId
+            modelRegistry.computeAndStoreSha256(modelId, expectedHex)
+                .onSuccess { hash ->
+                    _notice.value = "SHA-256 [$modelId]: ${hash.take(16)}..."
+                }
+                .onFailure { err ->
+                    _notice.value = "SHA-256 failed [$modelId]: ${err.message}"
+                }
+            _verifyingIds.value = _verifyingIds.value - modelId
+        }
+    }
+
+    fun importModelFile(slot: ModelSlotSpec, uri: Uri) {
+        if (_isImporting.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _isImporting.value = true
+            _notice.value = "Importing ${slot.displayName}..."
+            modelRegistry.importModelFileFromUri(slot, uri)
+                .onSuccess { dest ->
+                    deviceTierManager.refreshTelemetry()
+                    _notice.value = "Imported ${dest.name} (${dest.length() / (1024 * 1024)} MB)"
+                }
+                .onFailure { err ->
+                    _notice.value = "Import failed: ${err.message}"
+                }
+            _isImporting.value = false
+        }
+    }
+
+    fun importTestAudio(uri: Uri) {
+        if (_isImporting.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _isImporting.value = true
+            modelRegistry.importTestAudioFromUri(uri)
+                .onSuccess { dest ->
+                    _testAudioFiles.value = modelRegistry.listTestAudioFiles()
+                    _selectedAudioPath.value = dest.absolutePath
+                    _notice.value = "Imported test audio: ${dest.name}"
+                }
+                .onFailure { err ->
+                    _notice.value = "Audio import failed: ${err.message}"
+                }
+            _isImporting.value = false
+        }
+    }
+
+    fun testLoadModel(status: LocalModelStatus) {
+        if (_isTestingLoad.value) return
+        val file = status.resolvedFile ?: run {
+            _notice.value = "Model ${status.spec.displayName} is not installed yet."
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _isTestingLoad.value = true
+            when (status.spec.category) {
+                ModelCategory.LLM -> {
+                    llmEngine.loadModel(
+                        modelId = status.spec.id,
+                        modelFile = file,
+                        preferGpu = true,
+                        enableMtp = _enableMtp.value,
+                        maxTokens = status.spec.defaultContextTokens,
+                        enableAudioEncoder = status.spec.supportsAudioEncoder
+                    ).onSuccess { ms ->
+                        _notice.value = "Loaded ${status.spec.displayName} in ${ms}ms"
+                    }.onFailure { err ->
+                        _notice.value = "Failed loading ${status.spec.displayName}: ${err.message}"
+                    }
+                }
+                ModelCategory.ASR -> {
+                    val backend = AsrBackendId.fromWireId(status.spec.id)
+                    asrEngine.preloadBackend(backend)
+                        .onSuccess { ms ->
+                            _notice.value = "Loaded ${status.spec.displayName} in ${ms}ms"
+                        }
+                        .onFailure { err ->
+                            _notice.value = "Failed loading ${status.spec.displayName}: ${err.message}"
+                        }
+                }
+                ModelCategory.EMBEDDINGS -> {
+                    val backend = EmbeddingBackendId.fromWireId(status.spec.id)
+                    embeddingEngine.load(backend, file)
+                        .onSuccess { ms ->
+                            _notice.value = "Loaded ${status.spec.displayName} in ${ms}ms"
+                        }
+                        .onFailure { err ->
+                            _notice.value = "Failed loading ${status.spec.displayName}: ${err.message}"
+                        }
+                }
+            }
+            deviceTierManager.refreshTelemetry()
+            _isTestingLoad.value = false
+        }
+    }
+
+    fun unloadTransientModels() {
+        viewModelScope.launch(Dispatchers.IO) {
+            deviceTierManager.releaseTransientModelsImmediately("Manual unload in Model Manager")
+            _notice.value = "Unloaded transient LLM & embedding models."
+        }
+    }
+
+    fun runBenchmark() {
+        if (_isRunning.value) return
+        val path = _selectedAudioPath.value
+        val displayName = path?.let { File(it).name } ?: "Synthetic 4s Fallback (No .wav selected)"
+        val cfg = BenchmarkRunConfig(
+            audioFilePath = path,
+            audioDisplayName = displayName,
+            asrBackendId = _selectedAsrBackend.value.wireId,
+            llmModelId = _selectedLlmModelId.value,
+            embeddingBackendId = _selectedEmbeddingBackend.value.wireId,
+            enableMtp = _enableMtp.value,
+            thinkingTokenBudget = _thinkingBudget.value
+        )
+        activeBenchmarkJob = viewModelScope.launch(Dispatchers.IO) {
+            _isRunning.value = true
+            _stageText.value = "Starting benchmark matrix..."
+            benchmarkRunner.runBenchmark(cfg) { stage ->
+                _stageText.value = stage
+            }.onSuccess { report ->
+                _latestReport.value = report
+                _stageText.value = "Saved JSON & CSV reports (Peak PSS: ${report.system.peakTotalPssMb} MB)"
+                refreshSavedReports()
+            }.onFailure { err ->
+                _stageText.value = "Benchmark failed: ${err.message}"
+                _notice.value = "Benchmark failed: ${err.message}"
+            }
+            _isRunning.value = false
+        }
+    }
+
+    fun stopBenchmark() {
+        activeBenchmarkJob?.cancel()
+        llmEngine.cancelActiveGeneration()
+        _isRunning.value = false
+        _stageText.value = "Cancelled benchmark run."
+    }
+
+    fun deleteReport(file: File) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { file.delete() }
+            refreshSavedReports()
+        }
+    }
+
+    fun buildAdbPushCommandBlock(): String {
+        val base = modelRegistry.sideloadDirectoryHint()
+        return buildString {
+            appendLine("adb shell mkdir -p $base/llm $base/asr $base/embeddings $base/test_audio")
+            appendLine("# Primary 12GB LLM + E4B Night Brief:")
+            appendLine("adb push gemma-4-E2B-it.litertlm $base/llm/gemma-4-E2B-it.litertlm")
+            appendLine("adb push gemma-4-E4B-it.litertlm $base/llm/gemma-4-E4B-it.litertlm")
+            appendLine("# Whisper / Maya / IndicConformer ASR + Embeddings:")
+            appendLine("adb push whisper-large-v3-turbo-q4_k_m.bin $base/asr/whisper-large-v3-turbo.bin")
+            appendLine("adb push embeddinggemma-2-740m.litertlm $base/embeddings/embeddinggemma-2-740m.litertlm")
+        }.trim()
+    }
+
+    private data class ManagerGroup(
+        val models: List<LocalModelStatus>,
+        val residency: RuntimeResidencySnapshot,
+        val verifyingIds: Set<String>,
+        val isImporting: Boolean,
+        val isTestingLoad: Boolean,
+        val notice: String?
+    )
+
+    private data class BenchConfigGroup(
+        val audioFiles: List<File>,
+        val selectedAudioPath: String?,
+        val asrBackend: AsrBackendId,
+        val llmModelId: String,
+        val embeddingBackend: EmbeddingBackendId,
+        val enableMtp: Boolean,
+        val thinkingBudget: Int
+    )
+}

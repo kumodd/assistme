@@ -88,6 +88,9 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.personalai.primary.ai.models.LocalModelStatus
+import com.personalai.primary.ai.models.ModelCategory as AiModelCategory
+import com.personalai.primary.ai.runtime.RuntimeResidencySnapshot
 import com.personalai.primary.data.db.CertaintyLevel
 import com.personalai.primary.data.db.EntityNodeType
 import com.personalai.primary.data.db.MemoryCategory
@@ -95,10 +98,10 @@ import com.personalai.primary.data.db.MemoryItemEntity
 import com.personalai.primary.data.db.SummaryType
 import com.personalai.primary.data.db.TaskReminderEntity
 import com.personalai.primary.data.db.TaskReminderStatus
+import com.personalai.primary.data.prefs.PrimaryAppSettings
 import com.personalai.primary.memory.AskAiAnswer
 import com.personalai.primary.memory.DueTimeParser
 import com.personalai.primary.memory.LlmProviderType
-import com.personalai.primary.memory.uoai.UoaiConnectionState
 import com.personalai.primary.ui.MemoryVaultFilter
 import com.personalai.primary.ui.PrimaryUiState
 import com.personalai.primary.ui.theme.SecondMindColors
@@ -148,172 +151,125 @@ private fun temporalBucketLabel(timestampMs: Long, nowMs: Long): String {
 }
 
 @Composable
-fun UoaiConnectionStatusCard(
-    connection: UoaiConnectionState?,
-    notice: String?,
-    onLaunchRegistration: (Intent) -> Unit,
-    onOpenProvider: (Intent?) -> Unit,
+fun LocalAiRuntimeStatusCard(
+    snapshot: RuntimeResidencySnapshot,
+    localModels: List<LocalModelStatus> = emptyList(),
+    appSettings: PrimaryAppSettings = PrimaryAppSettings(),
+    notice: String? = null,
+    isRemoteProxy: Boolean = false,
+    compact: Boolean = false,
     onRefresh: () -> Unit,
-    onClearCredentials: () -> Unit,
-    compact: Boolean = false
+    onOpenModelManager: (() -> Unit)? = null,
+    onOpenBenchmark: (() -> Unit)? = null,
+    onReleaseTransient: (() -> Unit)? = null
 ) {
-    val isConnected = connection is UoaiConnectionState.Connected
-    var confirmClearToken by remember { mutableStateOf(false) }
+    val hasAnyLlmInstalled = isRemoteProxy || localModels.any { it.spec.category == AiModelCategory.LLM && it.isPresent }
+    val hasAnyAsrInstalled = isRemoteProxy || localModels.any { it.spec.category == AiModelCategory.ASR && it.isPresent }
+    val isReady = snapshot.llmResident || snapshot.asrResident || (hasAnyLlmInstalled && hasAnyAsrInstalled)
+    val thermalColor = when {
+        snapshot.thermalStatus <= 1 -> SecondMindColors.EmeraldPrivacy
+        snapshot.thermalStatus == 2 -> SecondMindColors.AmberHighlight
+        else -> SecondMindColors.CoralAlert
+    }
+    val displayModelLabel = snapshot.activeLlmModelId ?: appSettings.preferredLlmModelId
+    val displayAsrLabel = snapshot.activeAsrBackend?.displayName ?: appSettings.asrBackendId.displayName
+    val displayEmbLabel = snapshot.activeEmbeddingModelId ?: appSettings.embeddingBackendId.displayName
 
     MindSurfaceCard(
-        containerColor = if (isConnected) SecondMindColors.EmeraldContainer else SecondMindColors.CardSurface,
-        borderColor = if (isConnected) SecondMindColors.EmeraldPrivacy.copy(alpha = 0.3f) else SecondMindColors.HairlineBorder
+        containerColor = if (isReady) SecondMindColors.EmeraldContainer else SecondMindColors.CardSurface,
+        borderColor = if (isReady) SecondMindColors.EmeraldPrivacy.copy(alpha = 0.3f) else SecondMindColors.HairlineBorder
     ) {
-        if (isConnected) {
-            StarEyebrowBadge(label = "Connected on-device (127.0.0.1:8765)")
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            StarEyebrowBadge(
+                label = if (isRemoteProxy) "Paired Sovereign Vault AI" else "100% Standalone In-Process AI"
+            )
+            StatusPill(
+                label = snapshot.activeProfile.label.substringBefore(" "),
+                dotColor = thermalColor,
+                containerColor = SecondMindColors.CardSurface
+            )
         }
         Text(
-            "Universal Offline AI Provider",
+            "Local AI Runtime ($displayModelLabel)",
             style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.Bold,
             color = SecondMindColors.PrimaryInk
         )
-        when (connection) {
-            null -> Text(
-                "Checking local UOAI loopback (127.0.0.1:8765)...",
+        Text(
+            buildString {
+                append("ASR: $displayAsrLabel")
+                append(if (snapshot.asrResident) " (Resident)" else if (hasAnyAsrInstalled) " (Ready)" else " (Missing)")
+                append(" · LLM: ")
+                append(if (snapshot.llmResident) "Resident" else if (hasAnyLlmInstalled) "On-Demand" else "Missing")
+                append(" · Emb: $displayEmbLabel")
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = if (isReady) SecondMindColors.EmeraldPrivacy else SecondMindColors.SecondaryInk,
+            fontWeight = FontWeight.Medium
+        )
+        if (!isRemoteProxy) {
+            val ramStr = "%.1f GB".format(snapshot.detectedRamGb)
+            val battStr = if (snapshot.batteryPct >= 0) "${snapshot.batteryPct}%${if (snapshot.isCharging) " ⚡" else ""}" else "--"
+            Text(
+                "PSS RAM: ${snapshot.totalPssMb} / ${snapshot.activeProfile.hardPssLimitMb} MB • RAM: $ramStr • Thermal: ${snapshot.thermalLabel} • Battery: $battStr",
+                style = MaterialTheme.typography.labelSmall,
+                color = SecondMindColors.SecondaryInk
+            )
+        }
+        Text(snapshot.statusLabel, style = MaterialTheme.typography.labelSmall, color = SecondMindColors.MutedText)
+        snapshot.lastTrimReason?.takeIf { it.isNotBlank() }?.let { reason ->
+            Text("Last trim: $reason", style = MaterialTheme.typography.labelSmall, color = SecondMindColors.MutedText)
+        }
+        if (!isRemoteProxy && (!hasAnyLlmInstalled || !hasAnyAsrInstalled)) {
+            Text(
+                "Sideload .litertlm, Whisper/Sherpa ASR, and embedding models into files/models/{asr,llm,embeddings}/ via adb push or Model Manager.",
                 style = MaterialTheme.typography.bodySmall,
                 color = SecondMindColors.SecondaryInk
             )
-            UoaiConnectionState.ProviderNotInstalled -> {
-                Text(
-                    "Universal Offline AI Provider (com.uoai.provider) is not installed. Install it for 100% offline Gemma 4 LLM & Speech-to-Text, or use the built-in offline rule engine.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = SecondMindColors.SecondaryInk
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            SoftPillButton(
+                text = "Refresh",
+                icon = Icons.Default.Refresh,
+                compact = true,
+                containerColor = SecondMindColors.CardSurface,
+                onClick = onRefresh
+            )
+            if (onOpenModelManager != null) {
+                SoftPillButton(
+                    text = "Model Manager",
+                    compact = true,
+                    containerColor = SecondMindColors.PrimaryInk,
+                    contentColor = Color.White,
+                    onClick = onOpenModelManager
                 )
-                SoftPillButton(text = "Re-check", icon = Icons.Default.Refresh, compact = true, onClick = onRefresh)
             }
-            is UoaiConnectionState.NeedsRegistration -> {
-                Text(
-                    "One-time OS-verified approval required to connect to your offline Gemma 4 LLM & Speech-to-Text provider (approve speech_to_text for UOAI ASR).",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = SecondMindColors.SecondaryInk
+            if (!compact && onOpenBenchmark != null) {
+                SoftPillButton(
+                    text = "Benchmark",
+                    compact = true,
+                    containerColor = SecondMindColors.BlueSoftContainer,
+                    contentColor = SecondMindColors.PrimaryInk,
+                    onClick = onOpenBenchmark
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SoftPillButton(
-                        text = "Approve UOAI Access",
-                        compact = true,
-                        containerColor = SecondMindColors.PrimaryInk,
-                        contentColor = Color.White,
-                        onClick = { onLaunchRegistration(connection.registrationIntent) }
-                    )
-                    SoftPillButton(text = "Refresh", compact = true, onClick = onRefresh)
-                }
             }
-            is UoaiConnectionState.ProviderNotRunning -> {
-                Text(
-                    "UOAI Provider service is stopped. Open the provider app and start the local API server.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = SecondMindColors.SecondaryInk
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SoftPillButton(
-                        text = "Open UOAI Provider",
-                        compact = true,
-                        containerColor = SecondMindColors.PrimaryInk,
-                        contentColor = Color.White,
-                        onClick = { onOpenProvider(connection.launchProviderIntent) }
-                    )
-                    SoftPillButton(text = "Refresh", compact = true, onClick = onRefresh)
-                }
-            }
-            is UoaiConnectionState.ModelNotReady -> {
-                Text(
-                    "UOAI model is not loaded yet (state: ${formatHumanEnum(connection.modelState)}).${connection.modelError?.let { " $it" } ?: ""}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = SecondMindColors.SecondaryInk
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SoftPillButton(
-                        text = "Open & Load Model",
-                        compact = true,
-                        containerColor = SecondMindColors.PrimaryInk,
-                        contentColor = Color.White,
-                        onClick = { onOpenProvider(connection.launchProviderIntent) }
-                    )
-                    SoftPillButton(text = "Refresh", compact = true, onClick = onRefresh)
-                }
-            }
-            is UoaiConnectionState.Connected -> {
-                val modelLabel = connection.activeModel?.name?.ifBlank { connection.activeModel.id } ?: "auto"
-                Text(
-                    "Model: $modelLabel • Context: ${connection.capabilities.contextWindowTokens} tokens",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = SecondMindColors.EmeraldPrivacy,
-                    fontWeight = FontWeight.Medium
-                )
-                if (!compact) {
-                    Text(
-                        "Capabilities: ${connection.capabilities.features.joinToString(", ").ifBlank { "chat" }} • Max Output: ${connection.capabilities.maxTokensLimit}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = SecondMindColors.SecondaryInk
-                    )
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        SoftPillButton(
-                            text = "Refresh",
-                            icon = Icons.Default.Refresh,
-                            compact = true,
-                            containerColor = SecondMindColors.CardSurface,
-                            onClick = onRefresh
-                        )
-                        TextButton(onClick = { confirmClearToken = true }) {
-                            Text("Clear Token", color = SecondMindColors.CoralAlert)
-                        }
-                    }
-                }
-            }
-            is UoaiConnectionState.Error -> {
-                Text(
-                    "UOAI Error${connection.errorCode?.let { " ($it)" } ?: ""}: ${connection.message}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = SecondMindColors.CoralAlert
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SoftPillButton(
-                        text = "Retry",
-                        compact = true,
-                        containerColor = SecondMindColors.PrimaryInk,
-                        contentColor = Color.White,
-                        onClick = onRefresh
-                    )
-                    if (connection.launchProviderIntent != null) {
-                        SoftPillButton(
-                            text = "Open Provider",
-                            compact = true,
-                            onClick = { onOpenProvider(connection.launchProviderIntent) }
-                        )
-                    }
-                }
+        }
+        if (!compact && onReleaseTransient != null && (snapshot.llmResident || snapshot.embeddingResident)) {
+            TextButton(onClick = onReleaseTransient) {
+                Text("Release LLM & Embedding RAM", color = SecondMindColors.CoralAlert)
             }
         }
         notice?.let {
             Text(it, style = MaterialTheme.typography.bodySmall, color = SecondMindColors.CoralAlert)
         }
-    }
-
-    if (confirmClearToken) {
-        AlertDialog(
-            onDismissRequest = { confirmClearToken = false },
-            containerColor = SecondMindColors.CardSurface,
-            title = { Text("Clear UOAI access token?") },
-            text = { Text("You will need to tap Approve UOAI Access again before using Gemma 4 LLM or UOAI Speech-to-Text.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmClearToken = false
-                    onClearCredentials()
-                }) { Text("Clear Token", color = SecondMindColors.CoralAlert) }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmClearToken = false }) { Text("Cancel") }
-            }
-        )
     }
 }
 
@@ -323,10 +279,8 @@ fun AskAiTab(
     listState: LazyListState = rememberLazyListState(),
     onAskQuestion: (String) -> Unit,
     onStopAskAi: () -> Unit,
-    onLaunchUoaiRegistration: (Intent) -> Unit,
-    onOpenUoaiProvider: (Intent?) -> Unit,
-    onRefreshUoaiConnection: () -> Unit,
-    onClearUoaiCredentials: () -> Unit,
+    onRefreshRuntime: () -> Unit = {},
+    onOpenModelManager: (() -> Unit)? = null,
     onInspectSourceTranscript: (String) -> Unit,
     onInspectMemoryInVault: (String) -> Unit = {},
     onStartNewAskSession: () -> Unit = {},
@@ -425,11 +379,15 @@ fun AskAiTab(
         ) {
             if (!hasActiveThread && uiState.streamingAskText.isBlank()) {
                 item {
+                    val hasLlmReady = uiState.isRemoteProxyMode ||
+                        uiState.residencySnapshot.llmResident ||
+                        uiState.localModels.any { it.spec.category == AiModelCategory.LLM && it.isPresent }
+                    val activeLlmLabel = uiState.residencySnapshot.activeLlmModelId ?: uiState.appSettings.preferredLlmModelId
                     val activeModelCaption = when {
                         uiState.appSettings.llmProviderType == LlmProviderType.LOCAL_HEURISTIC_OFFLINE ->
-                            "Offline Memory Engine • ${uiState.memories.size} memories • ${uiState.insights.openTasksCount} open tasks"
-                        uiState.uoaiConnection is UoaiConnectionState.Connected ->
-                            "Private on-device AI • ${uiState.memories.size} memories • ${uiState.insights.openTasksCount} open tasks"
+                            "Offline Rule Engine • ${uiState.memories.size} memories • ${uiState.insights.openTasksCount} open tasks"
+                        hasLlmReady ->
+                            "LiteRT-LM ($activeLlmLabel) • ${uiState.memories.size} memories • ${uiState.insights.openTasksCount} open tasks"
                         else -> "100% offline • ${uiState.memories.size} memories indexed"
                     }
                     GalleryHeroHeader(
@@ -486,18 +444,22 @@ fun AskAiTab(
                 }
             }
 
-            if (uiState.appSettings.llmProviderType == LlmProviderType.UOAI_OFFLINE &&
-                uiState.uoaiConnection !is UoaiConnectionState.Connected
+            val hasLlmInstalledOrLoaded = uiState.residencySnapshot.llmResident ||
+                uiState.localModels.any { it.spec.category == AiModelCategory.LLM && it.isPresent }
+            if (uiState.appSettings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM &&
+                !uiState.isRemoteProxyMode &&
+                !hasLlmInstalledOrLoaded
             ) {
                 item {
-                    UoaiConnectionStatusCard(
-                        connection = uiState.uoaiConnection,
-                        notice = uiState.uoaiNotice,
-                        onLaunchRegistration = onLaunchUoaiRegistration,
-                        onOpenProvider = onOpenUoaiProvider,
-                        onRefresh = onRefreshUoaiConnection,
-                        onClearCredentials = onClearUoaiCredentials,
-                        compact = true
+                    LocalAiRuntimeStatusCard(
+                        snapshot = uiState.residencySnapshot,
+                        localModels = uiState.localModels,
+                        appSettings = uiState.appSettings,
+                        notice = uiState.localAiNotice,
+                        isRemoteProxy = false,
+                        compact = true,
+                        onRefresh = onRefreshRuntime,
+                        onOpenModelManager = onOpenModelManager
                     )
                 }
             }

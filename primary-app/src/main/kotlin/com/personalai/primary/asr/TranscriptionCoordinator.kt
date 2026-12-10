@@ -1,6 +1,11 @@
 package com.personalai.primary.asr
 
 import android.util.Log
+import com.personalai.primary.ai.contracts.AsrBackendId
+import com.personalai.primary.ai.contracts.AsrEngine
+import com.personalai.primary.ai.contracts.AsrEngineRequest
+import com.personalai.primary.ai.contracts.AsrScriptMode
+import com.personalai.primary.ai.runtime.DeviceTierManager
 import com.personalai.primary.audio.AudioRetentionManager
 import com.personalai.primary.data.db.AsrProcessingStatus
 import com.personalai.primary.data.db.SyncedContentDao
@@ -10,6 +15,7 @@ import com.personalai.primary.data.db.TranscriptEntity
 import com.personalai.primary.data.prefs.AppDeviceRole
 import com.personalai.primary.data.prefs.PrimarySettingsRepository
 import com.personalai.primary.memory.MemoryCoordinator
+import com.personalai.primary.memory.TranscriptChunkAggregator
 import com.personalai.primary.security.PrimaryEncryptedAudioStorage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,9 +44,9 @@ class TranscriptionCoordinator @Inject constructor(
     private val transcriptDao: TranscriptDao,
     private val audioStorage: PrimaryEncryptedAudioStorage,
     private val settingsRepo: PrimarySettingsRepository,
-    private val uoaiAsrProvider: UoaiAsrProvider,
-    private val localWhisperProvider: LocalWhisperAsrProvider,
-    private val androidOnDeviceProvider: AndroidOnDeviceAsrProvider,
+    private val asrEngine: AsrEngine,
+    private val deviceTierManager: DeviceTierManager,
+    private val chunkAggregator: TranscriptChunkAggregator,
     private val memoryCoordinator: MemoryCoordinator,
     private val audioRetentionManager: AudioRetentionManager
 ) {
@@ -53,7 +59,6 @@ class TranscriptionCoordinator @Inject constructor(
     init {
         scope.launch {
             syncedContentDao.resetInterruptedProcessingToPending()
-            // Automatically resume interrupted/pending offline transcriptions after process restart in Primary mode.
             if (settingsRepo.getDeviceRole() == AppDeviceRole.PRIMARY &&
                 settingsRepo.getSettings().autoTranscribeSynced
             ) {
@@ -90,12 +95,9 @@ class TranscriptionCoordinator @Inject constructor(
         for (segment in pending) {
             transcribeSingleSegment(
                 segment = segment,
-                providerType = settings.asrProviderType,
+                backendId = settings.asrBackendId,
                 languageMode = settings.asrLanguageMode,
-                localBaseUrl = settings.localWhisperBaseUrl,
-                uoaiProviderId = settings.uoaiAsrProviderId,
-                uoaiModel = settings.uoaiAsrModel,
-                uoaiScript = settings.uoaiAsrScript
+                scriptMode = settings.asrScriptMode
             )
         }
         _progress.value = _progress.value.copy(
@@ -107,12 +109,9 @@ class TranscriptionCoordinator @Inject constructor(
 
     private suspend fun transcribeSingleSegment(
         segment: SyncedSegmentEntity,
-        providerType: AsrProviderType,
+        backendId: AsrBackendId,
         languageMode: AsrLanguageMode,
-        localBaseUrl: String,
-        uoaiProviderId: String,
-        uoaiModel: String,
-        uoaiScript: UoaiAsrScript
+        scriptMode: AsrScriptMode
     ) {
         _progress.value = _progress.value.copy(
             isTranscribing = true,
@@ -134,39 +133,25 @@ class TranscriptionCoordinator @Inject constructor(
                 segmentId = segment.segmentId
             )
         }.getOrElse { err ->
-            // Never delete original encrypted audio on read/ASR error.
             val msg = "Audio decrypt error: ${err.message}"
             syncedContentDao.updateAsrStatus(segment.segmentId, AsrProcessingStatus.FAILED, msg)
             _progress.value = _progress.value.copy(lastError = msg)
             return
         }
 
-        val request = AsrRequest(
+        val request = AsrEngineRequest(
             segmentId = segment.segmentId,
             wavBytes = wavBytes,
             languageMode = languageMode,
-            localBaseUrl = localBaseUrl,
-            uoaiProviderId = uoaiProviderId,
-            uoaiModel = uoaiModel,
-            uoaiScript = uoaiScript
+            scriptMode = scriptMode,
+            backendOverride = backendId
         )
 
-        // Bounded automatic retry on transient SODA / UOAI busy, thermal throttle, or timeout failures.
-        var result: Result<AsrResult> = Result.failure(IllegalStateException("ASR did not execute"))
-        val retryDelays = listOf(1_500L, 3_500L)
-        for (attempt in 0..retryDelays.size) {
-            result = when (providerType) {
-                AsrProviderType.UOAI_PROVIDER -> uoaiAsrProvider.transcribe(request)
-                AsrProviderType.ANDROID_ON_DEVICE -> androidOnDeviceProvider.transcribe(request)
-                AsrProviderType.LOCAL_WHISPER_SERVER -> localWhisperProvider.transcribe(request)
-            }
-            if (result.isSuccess) break
-            val err = result.exceptionOrNull()
-            val retryable = err is AndroidOnDeviceAsrProvider.TransientAsrException ||
-                err is UoaiAsrProvider.TransientUoaiAsrException
-            if (!retryable || attempt >= retryDelays.size) break
-            Log.w(TAG, "Transient ASR error on seg #${segment.sequenceNumber} (attempt ${attempt + 1}): ${err?.message}; retrying in ${retryDelays[attempt]}ms")
-            delay(retryDelays[attempt])
+        var result = asrEngine.transcribe(request)
+        if (result.isFailure && result.exceptionOrNull() is AndroidOnDeviceAsrProvider.TransientAsrException) {
+            Log.w(TAG, "Transient ASR error on seg #${segment.sequenceNumber}; retrying once")
+            delay(1_500L)
+            result = asrEngine.transcribe(request)
         }
 
         result.onSuccess { asr ->
@@ -175,20 +160,25 @@ class TranscriptionCoordinator @Inject constructor(
             val finalText = if (hasSpeechText) cleanedText else NO_SPEECH_PLACEHOLDER
             val now = System.currentTimeMillis()
 
-            // CRITICAL: Preserve existing transcriptId on Re-ASR so ON DELETE CASCADE never wipes
-            // user-edited or pinned memories linked to this segment!
             val existing = transcriptDao.getBySegmentId(segment.segmentId)
-            if (existing != null) {
+            val savedEntity = if (existing != null) {
                 transcriptDao.updateInPlace(
                     transcriptId = existing.transcriptId,
                     text = finalText,
                     language = asr.detectedLanguage,
                     confidence = asr.confidence,
-                    asrProvider = asr.providerName,
+                    asrProvider = asr.providerLabel,
+                    createdAtMs = now
+                )
+                existing.copy(
+                    text = finalText,
+                    language = asr.detectedLanguage,
+                    confidence = asr.confidence,
+                    asrProvider = asr.providerLabel,
                     createdAtMs = now
                 )
             } else {
-                val entity = TranscriptEntity(
+                TranscriptEntity(
                     transcriptId = UUID.randomUUID().toString(),
                     segmentId = segment.segmentId,
                     sessionId = segment.sessionId,
@@ -197,29 +187,32 @@ class TranscriptionCoordinator @Inject constructor(
                     startTimeMs = segment.startTimestampMs,
                     endTimeMs = segment.endTimestampMs,
                     confidence = asr.confidence,
-                    speakerLabel = asr.speakerLabel,
-                    asrProvider = asr.providerName,
+                    speakerLabel = null,
+                    asrProvider = asr.providerLabel,
                     createdAtMs = now
-                )
-                transcriptDao.upsert(entity)
+                ).also { transcriptDao.upsert(it) }
             }
+
+            if (hasSpeechText) {
+                runCatching { chunkAggregator.ingestTranscript(savedEntity) }
+            }
+
             syncedContentDao.updateAsrStatus(segment.segmentId, AsrProcessingStatus.COMPLETED, null)
             _progress.value = _progress.value.copy(
-                lastProviderUsed = asr.providerName,
+                lastProviderUsed = asr.providerLabel,
                 lastError = null
             )
 
-            // Only trigger immediate post-transcription audio deletion when confirmed non-empty text exists.
-            // Blank / [Inaudible] clips always keep their audio preserved so the user can inspect or retry.
             if (hasSpeechText) {
                 runCatching { audioRetentionManager.onTranscriptionConfirmed(segment.segmentId) }
             }
-
             if (hasSpeechText && settingsRepo.getSettings().autoExtractMemory) {
-                memoryCoordinator.enqueuePendingExtraction()
+                val tier = deviceTierManager.refreshTelemetry().activeProfile
+                if (tier.isModeA || tier.keepLlmResident) {
+                    memoryCoordinator.enqueuePendingExtraction()
+                }
             }
         }.onFailure { err ->
-            // ASR failure must NEVER delete the synced encrypted audio.
             val msg = err.message ?: "Transcription failed"
             syncedContentDao.updateAsrStatus(segment.segmentId, AsrProcessingStatus.FAILED, msg)
             _progress.value = _progress.value.copy(lastError = msg)

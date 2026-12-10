@@ -20,7 +20,7 @@ public enum SovereignPipelineAction: String, Codable, Sendable {
     case retryFailedExtraction = "RETRY_FAILED_EXTRACTION"
     case purgeExpiredAudio = "PURGE_EXPIRED_AUDIO"
     case deleteSegmentAudio = "DELETE_SEGMENT_AUDIO"
-    case refreshUoai = "REFRESH_UOAI"
+    case refreshLocalAi = "REFRESH_LOCAL_AI"
 }
 
 public struct SovereignPipelineTriggerPayload: Codable, Sendable, Equatable {
@@ -48,11 +48,11 @@ public struct SovereignLiveStatusPayload: Codable, Sendable, Equatable {
     public let lastProviderUsed: String?
     public let pipelineBackoffMessage: String?
     public let pipelineError: String?
-    public let uoaiStatusLabel: String
-    public let uoaiReady: Bool
-    public let uoaiActiveModelName: String?
-    public let uoaiAsrProviderId: String
-    public let uoaiAsrScriptName: String
+    public let localAiStatusLabel: String
+    public let localAiReady: Bool
+    public let activeLlmModelName: String?
+    public let asrBackendId: String
+    public let asrScriptName: String
     public let asrLanguageName: String
     public let llmProviderName: String
     public let autoTranscribe: Bool
@@ -102,8 +102,8 @@ public struct SovereignConfigUpdatePayload: Codable, Sendable, Equatable {
     public var useStreamingAsr: Bool?
     public var privacyKillSwitch: Bool?
     public var asrLanguageName: String?
-    public var uoaiAsrProviderId: String?
-    public var uoaiAsrScriptName: String?
+    public var asrBackendId: String?
+    public var asrScriptName: String?
     public var llmProviderName: String?
     public var autoTranscribe: Bool?
     public var autoExtractMemory: Bool?
@@ -117,8 +117,8 @@ public struct SovereignConfigUpdatePayload: Codable, Sendable, Equatable {
         useStreamingAsr: Bool? = nil,
         privacyKillSwitch: Bool? = nil,
         asrLanguageName: String? = nil,
-        uoaiAsrProviderId: String? = nil,
-        uoaiAsrScriptName: String? = nil,
+        asrBackendId: String? = nil,
+        asrScriptName: String? = nil,
         llmProviderName: String? = nil,
         autoTranscribe: Bool? = nil,
         autoExtractMemory: Bool? = nil,
@@ -131,8 +131,8 @@ public struct SovereignConfigUpdatePayload: Codable, Sendable, Equatable {
         self.useStreamingAsr = useStreamingAsr
         self.privacyKillSwitch = privacyKillSwitch
         self.asrLanguageName = asrLanguageName
-        self.uoaiAsrProviderId = uoaiAsrProviderId
-        self.uoaiAsrScriptName = uoaiAsrScriptName
+        self.asrBackendId = asrBackendId
+        self.asrScriptName = asrScriptName
         self.llmProviderName = llmProviderName
         self.autoTranscribe = autoTranscribe
         self.autoExtractMemory = autoExtractMemory

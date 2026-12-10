@@ -44,7 +44,7 @@ import javax.inject.Inject
 /**
  * Dedicated `microphone` Foreground Service exclusively for Role #3 (**Sovereign Vault**).
  * Runs Silero ONNX VAD speech capture on an isolated audio thread while feeding sealed segments
- * non-blockingly into [SovereignPipelineCoordinator] for simultaneous on-device UOAI processing.
+ * non-blockingly into [SovereignPipelineCoordinator] for standalone in-app AI processing.
  *
  * Strictly user-initiated from foreground UI; never starts silently in the background.
  */
@@ -473,7 +473,7 @@ class SovereignVaultService : LifecycleService() {
             "Sunbo Sovereign Vault",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Persistent status indicator while Sovereign Vault listens and transcribes offline via UOAI"
+            description = "Persistent status indicator while Sovereign Vault listens and transcribes offline in-app"
             setShowBadge(false)
         }
         nm.createNotificationChannel(ch)
@@ -517,9 +517,9 @@ class SovereignVaultService : LifecycleService() {
         }
 
         val detail = when {
-            pipe.isTranscribing -> "Transcribing #${pipe.activeSegmentSequence ?: "-"} via UOAI • Session clips: ${cap.sessionClipsCount}"
-            pipe.queuedCount > 0 -> "Queued for UOAI: ${pipe.queuedCount} • Session clips: ${cap.sessionClipsCount}"
-            else -> "On-device Silero VAD + UOAI ready • Session clips: ${cap.sessionClipsCount}"
+            pipe.isTranscribing -> "Transcribing #${pipe.activeSegmentSequence ?: "-"} locally • Session clips: ${cap.sessionClipsCount}"
+            pipe.queuedCount > 0 -> "Queued for local ASR: ${pipe.queuedCount} • Session clips: ${cap.sessionClipsCount}"
+            else -> "On-device Silero VAD + Local AI ready • Session clips: ${cap.sessionClipsCount}"
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)

@@ -307,9 +307,8 @@ public final class RemoteSovereignController {
             let transcriptIds = Set(remoteSegs.compactMap { $0.transcript?.transcriptId })
             let commitmentsCount = snapshot.commitments.filter { $0.sessionId == sid }.count
             let decisionsCount = snapshot.decisions.filter { $0.sessionId == sid }.count
-            let tasksCount = snapshot.tasks.filter { tid in
-                guard let stId = tid.sourceTranscriptId else { return false }
-                return transcriptIds.contains(stId)
+            let tasksCount = snapshot.tasks.filter { task in
+                !task.sourceTranscriptId.isEmpty && transcriptIds.contains(task.sourceTranscriptId)
             }.count
 
             let ts = max(remoteSess?.updatedAtMs ?? 0, localSess?.updatedAtMs ?? 0)

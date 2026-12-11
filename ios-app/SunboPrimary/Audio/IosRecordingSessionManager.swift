@@ -317,14 +317,29 @@ public final class IosRecordingSessionManager {
         try openNewSegmentFileSync(sessionId: sessionId)
 
         let wState = self.writerState
+        let db = self.database
+        let maxBytes = self.maxSegmentPcmBytes
         writerQueue.sync {
             wState.targetFormat = desiredFormat
             wState.converter = audioConverter
         }
 
-        inputNode.installTap(onBus: 0, bufferSize: 4096, format: hwFormat) { [weak self] buffer, _ in
-            guard let self else { return }
-            self.processAudioBuffer(buffer: buffer, sessionId: sessionId)
+        Self.installNonisolatedAudioTap(
+            on: inputNode,
+            hwFormat: hwFormat,
+            sessionId: sessionId,
+            writerQueue: writerQueue,
+            writerState: wState,
+            database: db,
+            maxBytes: maxBytes
+        ) { [weak self] dbLevel, didRotate in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.liveInputLevelDb = dbLevel
+                if didRotate {
+                    self.refreshSnapshot()
+                }
+            }
         }
 
         engine.prepare()
@@ -372,69 +387,93 @@ public final class IosRecordingSessionManager {
         }
     }
 
-    private nonisolated func processAudioBuffer(buffer: AVAudioPCMBuffer, sessionId: String) {
-        let wState = self.writerState
-        let db = self.database
-        let maxBytes = self.maxSegmentPcmBytes
-        writerQueue.async { [weak self] in
-            guard let converter = wState.converter,
-                  let targetFormat = wState.targetFormat else { return }
-            let ratio = targetFormat.sampleRate / buffer.format.sampleRate
-            let outCapacity = AVAudioFrameCount(max(512, Int(ceil(Double(buffer.frameLength) * ratio)) + 16))
-            guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else { return }
-
-            var consumed = false
-            var convErr: NSError?
-            let status = converter.convert(to: outBuffer, error: &convErr) { _, outStatus in
-                if consumed {
-                    outStatus.pointee = .noDataNow
-                    return nil
-                }
-                consumed = true
-                outStatus.pointee = .haveData
-                return buffer
-            }
-            guard status != .error, convErr == nil, outBuffer.frameLength > 0,
-                  let int16Ptr = outBuffer.int16ChannelData else { return }
-
-            let sampleCount = Int(outBuffer.frameLength) * Int(targetFormat.channelCount)
-            let pcmData = Data(bytes: int16Ptr[0], count: sampleCount * 2)
-
-            // Compute RMS input dB for live meter
-            var sumSq = 0.0
-            for idx in 0..<sampleCount {
-                let s = Double(int16Ptr[0][idx]) / 32768.0
-                sumSq += s * s
-            }
-            let rms = sampleCount > 0 ? sqrt(sumSq / Double(sampleCount)) : 0.0
-            let dbLevel = Float(max(-60.0, 20.0 * log10(max(rms, 1e-6))))
-
-            if let handle = wState.currentSegmentHandle {
-                try? handle.write(contentsOf: pcmData)
-                wState.currentSegmentPcmBytes += Int64(pcmData.count)
-                wState.checkpointCounter += 1
-                if wState.checkpointCounter >= 4 {
-                    wState.checkpointCounter = 0
-                    if let url = wState.currentSegmentURL {
-                        _ = try? WavFileHelper.patchHeaderOnly(at: url)
-                    }
-                }
-            }
-
-            let shouldRotate = wState.currentSegmentPcmBytes >= maxBytes
-            if shouldRotate {
-                Self.finalizeActiveSegmentOnWriterQueueLocked(state: wState, database: db)
-                try? Self.openNewSegmentFileOnWriterQueueLocked(sessionId: sessionId, state: wState, database: db)
-            }
-
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.liveInputLevelDb = dbLevel
-                if shouldRotate {
-                    self.refreshSnapshot()
-                }
+    /// Installs the `AVAudioEngine` input tap from a strictly `nonisolated static` context so Swift 6
+    /// never binds the Objective-C `AVAudioNodeTapBlock` closure to `@MainActor` (which would trap
+    /// with `_swift_task_checkIsolatedSwift` / `_dispatch_assert_queue_fail` on `RealtimeMessenger.mServiceQueue`).
+    private nonisolated static func installNonisolatedAudioTap(
+        on inputNode: AVAudioInputNode,
+        hwFormat: AVAudioFormat,
+        sessionId: String,
+        writerQueue: DispatchQueue,
+        writerState: WriterQueueState,
+        database: IosAudioSessionDatabase,
+        maxBytes: Int64,
+        onSampleProcessed: @Sendable @escaping (Float, Bool) -> Void
+    ) {
+        inputNode.installTap(onBus: 0, bufferSize: 4096, format: hwFormat) { buffer, _ in
+            // Safe to transfer `AVAudioPCMBuffer` serially onto `writerQueue` where conversion and file I/O run.
+            writerQueue.async {
+                Self.convertAndWriteAudioBuffer(
+                    buffer: buffer,
+                    sessionId: sessionId,
+                    state: writerState,
+                    database: database,
+                    maxBytes: maxBytes,
+                    onSampleProcessed: onSampleProcessed
+                )
             }
         }
+    }
+
+    private nonisolated static func convertAndWriteAudioBuffer(
+        buffer: AVAudioPCMBuffer,
+        sessionId: String,
+        state: WriterQueueState,
+        database: IosAudioSessionDatabase,
+        maxBytes: Int64,
+        onSampleProcessed: @Sendable @escaping (Float, Bool) -> Void
+    ) {
+        guard let handle = state.currentSegmentHandle,
+              let converter = state.converter,
+              let targetFormat = state.targetFormat else { return }
+
+        let ratio = targetFormat.sampleRate / buffer.format.sampleRate
+        let outCapacity = AVAudioFrameCount(max(512, Int(ceil(Double(buffer.frameLength) * ratio)) + 16))
+        guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else { return }
+
+        var consumed = false
+        var convErr: NSError?
+        let status = converter.convert(to: outBuffer, error: &convErr) { _, outStatus in
+            if consumed {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            consumed = true
+            outStatus.pointee = .haveData
+            return buffer
+        }
+        guard status != .error, convErr == nil, outBuffer.frameLength > 0,
+              let int16Ptr = outBuffer.int16ChannelData else { return }
+
+        let sampleCount = Int(outBuffer.frameLength) * Int(targetFormat.channelCount)
+        let pcmData = Data(bytes: int16Ptr[0], count: sampleCount * 2)
+
+        // Compute RMS input dB for live meter
+        var sumSq = 0.0
+        for idx in 0..<sampleCount {
+            let s = Double(int16Ptr[0][idx]) / 32768.0
+            sumSq += s * s
+        }
+        let rms = sampleCount > 0 ? sqrt(sumSq / Double(sampleCount)) : 0.0
+        let dbLevel = Float(max(-60.0, 20.0 * log10(max(rms, 1e-6))))
+
+        try? handle.write(contentsOf: pcmData)
+        state.currentSegmentPcmBytes += Int64(pcmData.count)
+        state.checkpointCounter += 1
+        if state.checkpointCounter >= 4 {
+            state.checkpointCounter = 0
+            if let url = state.currentSegmentURL {
+                _ = try? WavFileHelper.patchHeaderOnly(at: url)
+            }
+        }
+
+        let shouldRotate = state.currentSegmentPcmBytes >= maxBytes
+        if shouldRotate {
+            finalizeActiveSegmentOnWriterQueueLocked(state: state, database: database)
+            try? openNewSegmentFileOnWriterQueueLocked(sessionId: sessionId, state: state, database: database)
+        }
+
+        onSampleProcessed(dbLevel, shouldRotate)
     }
 
     private nonisolated func closeAndFinalizeCurrentSegment() {
@@ -586,11 +625,17 @@ public final class IosRecordingSessionManager {
 
     private func beginStopBackgroundTask() {
         endStopBackgroundTask()
-        backgroundTaskId = UIApplication.shared.beginBackgroundTask(withName: "FinalizeSunboIosRecording") { [weak self] in
+        backgroundTaskId = Self.beginBackgroundFinalizeTask { [weak self] in
             Task { @MainActor [weak self] in
                 self?.endStopBackgroundTask()
             }
         }
+    }
+
+    private nonisolated static func beginBackgroundFinalizeTask(
+        onExpire: @Sendable @escaping () -> Void
+    ) -> UIBackgroundTaskIdentifier {
+        UIApplication.shared.beginBackgroundTask(withName: "FinalizeSunboIosRecording", expirationHandler: onExpire)
     }
 
     private func endStopBackgroundTask() {

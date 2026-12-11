@@ -9,12 +9,12 @@ public struct LiveControlTab: View {
     public let onOpenAudio: (String?) -> Void
     public let onOpenSettings: () -> Void
     public let onOpenCaptureSheet: () -> Void
+    public var onOpenJournal: () -> Void = {}
 
     @State private var showStopConfirmation = false
     @State private var dismissedErrorText: String?
-    @State private var selectedMode: UnifiedRecordingMode = .ambient
+    @State private var selectedAndroidMode: UnifiedRecordingMode = .ambient
     @State private var meetingTitleInput: String = ""
-    @State private var iphoneContextInput: String = ""
     @State private var executiveSheetSegment: ExecutiveCompanionSegment? = nil
 
     public var body: some View {
@@ -26,11 +26,13 @@ public struct LiveControlTab: View {
                         controller: controller,
                         dismissedErrorText: $dismissedErrorText,
                         showStopConfirmation: $showStopConfirmation,
-                        selectedMode: $selectedMode,
+                        selectedAndroidMode: $selectedAndroidMode,
                         meetingTitleInput: $meetingTitleInput,
-                        iphoneContextInput: $iphoneContextInput,
-                        onOpenSettings: onOpenSettings,
-                        onOpenAudio: { onOpenAudio(nil) }
+                        onOpenSettings: onOpenSettings
+                    )
+                    LiveIphoneCaptureShortcutCardView(
+                        controller: controller,
+                        onOpenJournal: onOpenJournal
                     )
                     LiveSyncTelemetryBarView(controller: controller)
                     LiveExecutiveOverviewCardView(controller: controller) { seg in
@@ -132,10 +134,23 @@ private struct LiveHeaderSectionView: View {
                     .foregroundStyle(SunboPalette.inkSecondary)
             }
             Spacer()
-            Button(action: onOpenSettings) {
-                BleStateBadge(state: controller.bleState)
+            HStack(spacing: 8) {
+                Button(action: onOpenSettings) {
+                    BleStateBadge(state: controller.bleState)
+                }
+                .buttonStyle(.plain)
+                Button(action: onOpenSettings) {
+                    Image(systemName: "gearshape.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                        .frame(width: 34, height: 34)
+                        .background(SunboPalette.surface)
+                        .clipShape(Circle())
+                        .overlay(Circle().stroke(SunboPalette.border, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Settings")
             }
-            .buttonStyle(.plain)
         }
         .transaction { $0.animation = nil }
     }
@@ -145,16 +160,11 @@ private struct LiveCaptureHeroCardView: View {
     let controller: RemoteSovereignController
     @Binding var dismissedErrorText: String?
     @Binding var showStopConfirmation: Bool
-    @Binding var selectedMode: UnifiedRecordingMode
+    @Binding var selectedAndroidMode: UnifiedRecordingMode
     @Binding var meetingTitleInput: String
-    @Binding var iphoneContextInput: String
     let onOpenSettings: () -> Void
-    let onOpenAudio: () -> Void
 
     @State private var pendingAction: SovereignCaptureAction?
-
-    private var iosRecorder: IosRecordingSessionManager { controller.iosRecorder }
-    private var iosTransfer: IphoneAudioTransferManager { controller.iosTransferManager }
 
     var body: some View {
         let status = controller.liveStatus
@@ -162,23 +172,15 @@ private struct LiveCaptureHeroCardView: View {
         let isStandby = status?.isStandby == true
         let isWaitingArm = controller.isAndroidWaitingForArm
         let isKillSwitch = status?.privacyKillSwitch == true
-        let iosActive = iosRecorder.recordingState == .recording || iosRecorder.recordingState == .paused || iosRecorder.recordingState == .starting
-        let iosPaused = iosRecorder.recordingState == .paused
         let androidModeName = (status?.activeCaptureModeName ?? "AMBIENT").uppercased()
         let androidModeLabel = androidModeName == "MEETING" ? "Meeting" : "Ambient"
 
         let (stateLabel, stateFg, stateBg, iconName): (String, Color, Color, String) = {
-            if iosActive {
-                let iosLabel = iosRecorder.activeMode?.displayName ?? "iPhone Capture"
-                return iosPaused
-                    ? ("iPhone \(iosLabel) Paused", SunboPalette.amber, SunboPalette.amberSoft, "pause.circle.fill")
-                    : ("iPhone \(iosLabel) Recording", SunboPalette.heroCoral, SunboPalette.heroCoralSoft, "iphone.radiowaves.left.and.right")
-            }
             if isWaitingArm {
                 return ("Waiting on Android Tap", SunboPalette.amber, SunboPalette.amberSoft, "hand.tap.fill")
             }
             if !controller.isReady {
-                return ("Android Offline (iPhone Ready)", SunboPalette.linkBlue, SunboPalette.linkBlueSoft, "iphone")
+                return ("Android Mic Offline", SunboPalette.inkMuted, SunboPalette.tonalPill, "antenna.radiowaves.left.and.right.slash")
             }
             if isKillSwitch {
                 return ("Privacy Kill-Switch", SunboPalette.heroCoral, SunboPalette.heroCoralSoft, "mic.slash.fill")
@@ -192,7 +194,7 @@ private struct LiveCaptureHeroCardView: View {
                 case "PAUSED_STANDBY":
                     return ("Android \(androidModeLabel) Paused", SunboPalette.amber, SunboPalette.amberSoft, "pause.circle.fill")
                 default:
-                    return ("Ready • \(selectedMode.displayName)", SunboPalette.linkBlue, SunboPalette.linkBlueSoft, "mic.circle")
+                    return ("Android Mic Ready • \(selectedAndroidMode.displayName)", SunboPalette.linkBlue, SunboPalette.linkBlueSoft, "mic.circle")
                 }
             }
             return ("Connected", SunboPalette.emerald, SunboPalette.emeraldSoft, "cpu")
@@ -200,9 +202,7 @@ private struct LiveCaptureHeroCardView: View {
 
         MindSurfaceCard(
             background: SunboPalette.surface,
-            borderColor: iosActive
-                ? SunboPalette.heroCoral.opacity(0.45)
-                : (isListening ? SunboPalette.emerald.opacity(0.4) : SunboPalette.border)
+            borderColor: isListening ? SunboPalette.emerald.opacity(0.4) : SunboPalette.border
         ) {
             HStack(alignment: .center, spacing: 12) {
                 Image(systemName: iconName)
@@ -218,20 +218,14 @@ private struct LiveCaptureHeroCardView: View {
                         .foregroundStyle(SunboPalette.inkPrimary)
                         .lineLimit(1)
 
-                    if iosActive {
-                        let durStr = SunboFormatters.formatDurationMs(Int64(iosRecorder.recordingDurationSeconds * 1000))
-                        Text("iPhone Mic • Local Encrypted WAV • \(durStr)")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(SunboPalette.inkSecondary)
-                            .lineLimit(1)
-                    } else if let st = status, controller.isReady {
+                    if let st = status, controller.isReady {
                         let titleNote = st.activeCaptureTitle.map { " • \($0)" } ?? ""
                         Text("Android Mic\(titleNote) • \(st.vadBackendLabel) • \(st.sessionClipsCount) clips")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(SunboPalette.inkSecondary)
                             .lineLimit(1)
                     } else {
-                        Text("Voice Journal & Quick Capture record offline on iPhone mic anytime.")
+                        Text("Ambient & Meeting capture exclusively via your Android phone mic.")
                             .font(.caption)
                             .foregroundStyle(SunboPalette.inkMuted)
                             .lineLimit(2)
@@ -240,7 +234,6 @@ private struct LiveCaptureHeroCardView: View {
                 Spacer(minLength: 0)
             }
 
-            // Runtime & iPhone Upload Pipeline Pills
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     if let st = status, controller.isReady {
@@ -255,26 +248,15 @@ private struct LiveCaptureHeroCardView: View {
                         } else if st.isExtracting {
                             StatusPill("Extracting", fg: SunboPalette.amber, bg: SunboPalette.amberSoft)
                         } else if st.queuedCount > 0 {
-                            StatusPill("\(st.queuedCount) Android queued", fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft)
+                            StatusPill("\(st.queuedCount) queued", fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft)
                         }
                     } else {
                         StatusPill(
                             controller.isReady ? "Syncing Runtime" : "Android BT Disconnected",
                             fg: SunboPalette.inkMuted,
                             bg: SunboPalette.tonalPill,
-                            systemImage: controller.isReady ? "sparkles" : "iphone"
+                            systemImage: "sparkles"
                         )
-                    }
-
-                    if iosTransfer.isTransferring {
-                        let segId = iosTransfer.activeTransferSegmentId ?? ""
-                        let pct = Int(((iosTransfer.activeProgressBySegment[segId] ?? 0) * 100).rounded())
-                        StatusPill("BLE Upload \(pct)%", fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft, systemImage: "arrow.up.circle.fill")
-                    } else if iosRecorder.queuedUploadCount > 0 {
-                        Button(action: onOpenAudio) {
-                            StatusPill("\(iosRecorder.queuedUploadCount) iPhone clip(s) queued", fg: SunboPalette.amber, bg: SunboPalette.amberSoft, systemImage: "tray.and.arrow.up.fill")
-                        }
-                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -296,7 +278,7 @@ private struct LiveCaptureHeroCardView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
-            if let err = iosRecorder.lastError ?? iosTransfer.lastTransferError ?? (status?.captureError ?? status?.pipelineError ?? status?.pipelineBackoffMessage),
+            if let err = status?.captureError ?? status?.pipelineError ?? status?.pipelineBackoffMessage,
                !err.isEmpty,
                dismissedErrorText != err {
                 HStack(alignment: .top, spacing: 8) {
@@ -311,7 +293,6 @@ private struct LiveCaptureHeroCardView: View {
                     Spacer(minLength: 4)
                     Button {
                         dismissedErrorText = err
-                        iosRecorder.clearError()
                     } label: {
                         Image(systemName: "xmark")
                             .font(.caption2.weight(.bold))
@@ -325,171 +306,13 @@ private struct LiveCaptureHeroCardView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
-            // 1. Strict 4-Mode Selector with Explicit Device Assignment Badges
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                ForEach([
-                    (UnifiedRecordingMode.ambient, "Android Mic"),
-                    (UnifiedRecordingMode.meeting, "Android Mic"),
-                    (UnifiedRecordingMode.voiceJournal, "iPhone Mic"),
-                    (UnifiedRecordingMode.quickCapture, "iPhone Mic")
-                ], id: \.0.rawValue) { mode, devBadge in
-                    let isSelected = selectedMode == mode
-                    Button {
-                        selectedMode = mode
-                    } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(mode.displayName)
-                                .font(.caption.weight(.bold))
-                                .lineLimit(1)
-                            Text(devBadge)
-                                .font(.caption2)
-                                .opacity(0.85)
-                                .lineLimit(1)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .foregroundStyle(isSelected ? .white : SunboPalette.inkPrimary)
-                        .background(isSelected ? (mode.requiredDevice == .iphone ? SunboPalette.heroCoral : SunboPalette.linkBlue) : SunboPalette.surfaceMuted)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            // 2. Active Session Controls (iPhone Native OR Android Remote) + Start Action
+            // Exclusive Android Mode Controls (Ambient <-> Meeting)
             Group {
-                if iosActive {
-                    VStack(spacing: 8) {
-                        HStack(spacing: 10) {
-                            SoftPillButton(
-                                iosPaused ? "Resume iPhone" : "Pause iPhone",
-                                systemImage: iosPaused ? "mic.fill" : "pause.fill",
-                                fg: iosPaused ? .white : SunboPalette.inkPrimary,
-                                bg: iosPaused ? SunboPalette.emerald : SunboPalette.amberSoft,
-                                border: iosPaused ? nil : SunboPalette.amber.opacity(0.3),
-                                fullWidth: true
-                            ) {
-                                Task {
-                                    if iosPaused {
-                                        await controller.resumeIphoneRecording()
-                                    } else {
-                                        await controller.pauseIphoneRecording()
-                                    }
-                                }
-                            }
-                            SoftPillButton(
-                                "Stop & Save",
-                                systemImage: "stop.fill",
-                                fg: SunboPalette.heroCoral,
-                                bg: SunboPalette.heroCoralSoft,
-                                border: SunboPalette.heroCoral.opacity(0.25)
-                            ) {
-                                Task { await controller.stopIphoneRecording() }
-                            }
-                        }
-
-                        if selectedMode != iosRecorder.activeMode {
-                            SoftPillButton(
-                                "Switch to \(selectedMode.displayName) (\(selectedMode.requiredDevice == .iphone ? "iPhone" : "Android"))",
-                                systemImage: "arrow.triangle.swap",
-                                fg: SunboPalette.linkBlue,
-                                bg: SunboPalette.linkBlueSoft,
-                                border: nil,
-                                fullWidth: true
-                            ) {
-                                Task {
-                                    await controller.startOrSwitchMode(
-                                        selectedMode,
-                                        title: meetingTitleInput,
-                                        userContext: iphoneContextInput
-                                    )
-                                }
-                            }
-                        }
-                    }
-                } else if isListening || isStandby {
-                    VStack(spacing: 8) {
-                        HStack(spacing: 10) {
-                            SoftPillButton(
-                                isListening
-                                    ? (pendingAction == .pauseStandby ? "Pausing…" : "Pause Android")
-                                    : (pendingAction == .resumeStandby ? "Resuming…" : "Resume Android"),
-                                systemImage: isListening ? "pause.fill" : "mic.fill",
-                                fg: isListening ? SunboPalette.inkPrimary : .white,
-                                bg: isListening ? SunboPalette.amberSoft : SunboPalette.emerald,
-                                border: isListening ? SunboPalette.amber.opacity(0.3) : nil,
-                                fullWidth: true,
-                                disabled: pendingAction != nil || !controller.isReady
-                            ) {
-                                dispatchCapture(isListening ? .pauseStandby : .resumeStandby)
-                            }
-                            SoftPillButton(
-                                "Stop",
-                                systemImage: "stop.fill",
-                                fg: SunboPalette.heroCoral,
-                                bg: SunboPalette.heroCoralSoft,
-                                border: SunboPalette.heroCoral.opacity(0.25),
-                                disabled: pendingAction != nil || !controller.isReady
-                            ) {
-                                showStopConfirmation = true
-                            }
-                        }
-
-                        let activeAndroidMode = UnifiedRecordingMode.fromWire(androidModeName) ?? .ambient
-                        if selectedMode != activeAndroidMode {
-                            SoftPillButton(
-                                "Switch to \(selectedMode.displayName) (\(selectedMode.requiredDevice == .iphone ? "iPhone Mic" : "Android Mic"))",
-                                systemImage: "arrow.triangle.swap",
-                                fg: SunboPalette.linkBlue,
-                                bg: SunboPalette.linkBlueSoft,
-                                border: nil,
-                                fullWidth: true,
-                                disabled: selectedMode.requiredDevice == .android && !controller.isReady
-                            ) {
-                                Task {
-                                    await controller.startOrSwitchMode(
-                                        selectedMode,
-                                        title: meetingTitleInput,
-                                        userContext: iphoneContextInput
-                                    )
-                                }
-                            }
-                        }
-                    }
-                } else if selectedMode.requiredDevice == .iphone {
-                    VStack(spacing: 8) {
-                        TextField(
-                            selectedMode == .voiceJournal ? "Voice Journal note context (optional)…" : "Quick Capture context (optional)…",
-                            text: $iphoneContextInput
-                        )
-                        .font(.caption)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(SunboPalette.surfaceMuted)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                        SoftPillButton(
-                            "Record \(selectedMode.displayName) (iPhone Mic)",
-                            systemImage: "mic.fill",
-                            fg: .white,
-                            bg: SunboPalette.heroCoral,
-                            border: nil,
-                            fullWidth: true
-                        ) {
-                            dismissedErrorText = nil
-                            let ctx = iphoneContextInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                            Task {
-                                await controller.startOrSwitchMode(selectedMode, title: ctx, userContext: ctx)
-                                iphoneContextInput = ""
-                            }
-                        }
-                    }
-                } else if !controller.isReady {
+                if !controller.isReady {
                     SoftPillButton(
                         controller.bleState == .connecting || controller.bleState == .authenticating
                             ? "Connecting to Android…"
-                            : "Connect Android for \(selectedMode.displayName)",
+                            : "Connect Android for Ambient / Meeting",
                         systemImage: "arrow.triangle.2.circlepath",
                         fg: .white,
                         bg: SunboPalette.linkBlue,
@@ -508,9 +331,84 @@ private struct LiveCaptureHeroCardView: View {
                         fullWidth: true,
                         action: onOpenSettings
                     )
+                } else if isListening || isStandby {
+                    VStack(spacing: 8) {
+                        HStack(spacing: 10) {
+                            SoftPillButton(
+                                isListening
+                                    ? (pendingAction == .pauseStandby ? "Pausing…" : "Pause Android")
+                                    : (pendingAction == .resumeStandby ? "Resuming…" : "Resume Android"),
+                                systemImage: isListening ? "pause.fill" : "mic.fill",
+                                fg: isListening ? SunboPalette.inkPrimary : .white,
+                                bg: isListening ? SunboPalette.amberSoft : SunboPalette.emerald,
+                                border: isListening ? SunboPalette.amber.opacity(0.3) : nil,
+                                fullWidth: true,
+                                disabled: pendingAction != nil
+                            ) {
+                                dispatchCapture(isListening ? .pauseStandby : .resumeStandby)
+                            }
+                            SoftPillButton(
+                                "Stop",
+                                systemImage: "stop.fill",
+                                fg: SunboPalette.heroCoral,
+                                bg: SunboPalette.heroCoralSoft,
+                                border: SunboPalette.heroCoral.opacity(0.25),
+                                disabled: pendingAction != nil
+                            ) {
+                                showStopConfirmation = true
+                            }
+                        }
+
+                        let activeAndroidMode = UnifiedRecordingMode.fromWire(androidModeName) ?? .ambient
+                        let oppositeMode: UnifiedRecordingMode = (activeAndroidMode == .meeting) ? .ambient : .meeting
+                        SoftPillButton(
+                            "Switch Android to \(oppositeMode.displayName) (New Session)",
+                            systemImage: "arrow.triangle.swap",
+                            fg: SunboPalette.linkBlue,
+                            bg: SunboPalette.linkBlueSoft,
+                            border: nil,
+                            fullWidth: true
+                        ) {
+                            Task {
+                                await controller.switchAndroidCaptureMode(
+                                    targetMode: oppositeMode,
+                                    title: oppositeMode == .meeting ? meetingTitleInput : ""
+                                )
+                                meetingTitleInput = ""
+                            }
+                        }
+                    }
                 } else {
                     VStack(spacing: 8) {
-                        if selectedMode == .meeting {
+                        HStack(spacing: 8) {
+                            ForEach([
+                                (UnifiedRecordingMode.ambient, "Ambient", "Continuous listening"),
+                                (UnifiedRecordingMode.meeting, "Meeting", "Structured speakers & summary")
+                            ], id: \.0.rawValue) { mode, label, sub in
+                                let active = selectedAndroidMode == mode
+                                Button {
+                                    selectedAndroidMode = mode
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(label)
+                                            .font(.caption.weight(.bold))
+                                        Text(sub)
+                                            .font(.caption2)
+                                            .opacity(0.85)
+                                            .lineLimit(1)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 8)
+                                    .foregroundStyle(active ? .white : SunboPalette.inkPrimary)
+                                    .background(active ? SunboPalette.linkBlue : SunboPalette.surfaceMuted)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        if selectedAndroidMode == .meeting {
                             TextField("Optional meeting title…", text: $meetingTitleInput)
                                 .font(.caption)
                                 .padding(.horizontal, 10)
@@ -522,7 +420,7 @@ private struct LiveCaptureHeroCardView: View {
                         SoftPillButton(
                             pendingAction == .start
                                 ? "Starting Android Mic…"
-                                : (isWaitingArm ? "Retry Start on Android" : "Start \(selectedMode.displayName) (Android Mic)"),
+                                : (isWaitingArm ? "Retry Start on Android" : "Start \(selectedAndroidMode.displayName) (Android Mic)"),
                             systemImage: "mic.fill",
                             fg: .white,
                             bg: SunboPalette.linkBlue,
@@ -534,7 +432,7 @@ private struct LiveCaptureHeroCardView: View {
                             let cleanTitle = meetingTitleInput.trimmingCharacters(in: .whitespacesAndNewlines)
                             pendingAction = .start
                             Task {
-                                await controller.startOrSwitchMode(selectedMode, title: cleanTitle)
+                                await controller.startAndroidRecording(selectedAndroidMode, title: cleanTitle)
                                 meetingTitleInput = ""
                             }
                         }
@@ -542,19 +440,6 @@ private struct LiveCaptureHeroCardView: View {
                 }
             }
             .frame(minHeight: 44)
-
-            if iosRecorder.queuedUploadCount > 0 && controller.isReady && !iosTransfer.isTransferring {
-                SoftPillButton(
-                    "Transfer \(iosRecorder.queuedUploadCount) Pending iPhone Clip(s) Now",
-                    systemImage: "arrow.up.circle.fill",
-                    fg: SunboPalette.linkBlue,
-                    bg: SunboPalette.linkBlueSoft,
-                    border: nil,
-                    fullWidth: true
-                ) {
-                    controller.triggerIphoneAudioUploadNow()
-                }
-            }
 
             LiveCaptureFooterTrayView(
                 controller: controller,
@@ -580,6 +465,90 @@ private struct LiveCaptureHeroCardView: View {
     private func dispatchCapture(_ action: SovereignCaptureAction) {
         pendingAction = action
         controller.controlCapture(action)
+    }
+}
+
+/// Independent iPhone Mic card on Live tab: allows concurrent Voice Journal & Quick Capture
+/// on iPhone without ever interrupting or stopping Android's Ambient/Meeting session.
+private struct LiveIphoneCaptureShortcutCardView: View {
+    let controller: RemoteSovereignController
+    let onOpenJournal: () -> Void
+
+    private var iosRecorder: IosRecordingSessionManager { controller.iosRecorder }
+    private var iosTransfer: IphoneAudioTransferManager { controller.iosTransferManager }
+
+    var body: some View {
+        let isActive = iosRecorder.recordingState == .recording || iosRecorder.recordingState == .paused || iosRecorder.recordingState == .starting
+        let isPaused = iosRecorder.recordingState == .paused
+
+        MindSurfaceCard(
+            background: SunboPalette.surface,
+            borderColor: isActive ? SunboPalette.heroCoral.opacity(0.45) : SunboPalette.border,
+            padding: 14
+        ) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(isActive
+                         ? "iPhone \(iosRecorder.activeMode?.displayName ?? "Audio") • \(isPaused ? "Paused" : "Recording")"
+                         : "iPhone Mic • Journal & Quick Capture")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                    Text(isActive
+                         ? "Runs independently without stopping Android • \(SunboFormatters.formatDurationMs(Int64(iosRecorder.recordingDurationSeconds * 1000)))"
+                         : "Records offline on iPhone mic anytime — even while Android captures Ambient/Meeting.")
+                        .font(.caption)
+                        .foregroundStyle(SunboPalette.inkSecondary)
+                }
+                Spacer()
+                Button("Open Journal", action: onOpenJournal)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(SunboPalette.linkBlue)
+            }
+
+            if isActive {
+                HStack(spacing: 8) {
+                    SoftPillButton(
+                        isPaused ? "Resume iPhone" : "Pause iPhone",
+                        systemImage: isPaused ? "mic.fill" : "pause.fill",
+                        fg: isPaused ? .white : SunboPalette.inkPrimary,
+                        bg: isPaused ? SunboPalette.emerald : SunboPalette.amberSoft,
+                        fullWidth: true
+                    ) {
+                        Task {
+                            if isPaused { await controller.resumeIphoneRecording() } else { await controller.pauseIphoneRecording() }
+                        }
+                    }
+                    SoftPillButton("Stop & Save", systemImage: "stop.fill", fg: .white, bg: SunboPalette.heroCoral, fullWidth: true) {
+                        Task { await controller.stopIphoneRecording() }
+                    }
+                }
+            } else {
+                HStack(spacing: 8) {
+                    SoftPillButton("Voice Journal", systemImage: "book.closed.fill", fg: SunboPalette.inkPrimary, bg: SunboPalette.surfaceMuted, border: SunboPalette.border, fullWidth: true) {
+                        Task { await controller.startIphoneRecording(.voiceJournal) }
+                    }
+                    SoftPillButton("1-Tap Quick", systemImage: "bolt.fill", fg: .white, bg: SunboPalette.heroCoral, fullWidth: true) {
+                        Task { await controller.startQuickCaptureOneTap() }
+                    }
+                }
+            }
+
+            if iosRecorder.queuedUploadCount > 0 {
+                HStack {
+                    Text(iosTransfer.isTransferring
+                         ? "Transferring over encrypted Bluetooth…"
+                         : "\(iosRecorder.queuedUploadCount) clip(s) queued for encrypted BLE transfer")
+                        .font(.caption2)
+                        .foregroundStyle(SunboPalette.inkMuted)
+                    Spacer()
+                    if controller.isReady && !iosTransfer.isTransferring {
+                        Button("Send Now") { controller.triggerIphoneAudioUploadNow() }
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(SunboPalette.linkBlue)
+                    }
+                }
+            }
+        }
     }
 }
 

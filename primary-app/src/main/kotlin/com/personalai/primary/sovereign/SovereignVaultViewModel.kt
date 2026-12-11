@@ -122,6 +122,7 @@ data class SovereignVaultUiState(
     val selectedCaptureMode: CaptureMode = CaptureMode.AMBIENT,
     val completedMeetingSessionId: String? = null,
     val recentMeetings: List<ConversationSessionEntity> = emptyList(),
+    val recentJournalAndQuickSessions: List<ConversationSessionEntity> = emptyList(),
     val voiceProfiles: List<VoiceProfileEntity> = emptyList(),
     val peopleCount: Int = 0,
     val companiesCount: Int = 0,
@@ -439,10 +440,18 @@ class SovereignVaultViewModel @Inject constructor(
         Triple(p.size, c.size, execCounts)
     }
 
+    private val journalAndQuickSessionsFlow: StateFlow<List<ConversationSessionEntity>> = combine(
+        executiveDao.observeSessionsByMode(CaptureMode.VOICE_JOURNAL, 30),
+        executiveDao.observeSessionsByMode(CaptureMode.QUICK_CAPTURE, 30)
+    ) { vj, qc ->
+        (vj + qc).distinctBy { it.sessionId }.sortedByDescending { it.updatedAtMs }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+
     private val captureModeBundleFlow = combine(
         _selectedCaptureMode,
         sessionManager.completedMeetingSessionId,
         executiveDao.observeSessionsByMode(CaptureMode.MEETING, 25),
+        journalAndQuickSessionsFlow,
         speakerMeetingDao.observeVoiceProfiles(),
         graphCountsFlow
     ) { vals ->
@@ -451,13 +460,16 @@ class SovereignVaultViewModel @Inject constructor(
         @Suppress("UNCHECKED_CAST")
         val meetings = vals[2] as List<ConversationSessionEntity>
         @Suppress("UNCHECKED_CAST")
-        val profiles = vals[3] as List<VoiceProfileEntity>
+        val journals = vals[3] as List<ConversationSessionEntity>
         @Suppress("UNCHECKED_CAST")
-        val triple = vals[4] as Triple<Int, Int, ExecutiveCountsSnapshot>
+        val profiles = vals[4] as List<VoiceProfileEntity>
+        @Suppress("UNCHECKED_CAST")
+        val triple = vals[5] as Triple<Int, Int, ExecutiveCountsSnapshot>
         MeetingAndModeBundle(
             selectedMode = mode,
             completedMeetingSessionId = completedMeetingId,
             meetings = meetings,
+            journals = journals,
             profiles = profiles,
             peopleCount = triple.first,
             companiesCount = triple.second,
@@ -539,6 +551,7 @@ class SovereignVaultViewModel @Inject constructor(
             selectedCaptureMode = modeBundle.selectedMode,
             completedMeetingSessionId = modeBundle.completedMeetingSessionId,
             recentMeetings = modeBundle.meetings,
+            recentJournalAndQuickSessions = modeBundle.journals,
             voiceProfiles = modeBundle.profiles,
             peopleCount = modeBundle.peopleCount,
             companiesCount = modeBundle.companiesCount,
@@ -1203,6 +1216,7 @@ class SovereignVaultViewModel @Inject constructor(
         val selectedMode: CaptureMode,
         val completedMeetingSessionId: String?,
         val meetings: List<ConversationSessionEntity>,
+        val journals: List<ConversationSessionEntity> = emptyList(),
         val profiles: List<VoiceProfileEntity>,
         val peopleCount: Int,
         val companiesCount: Int,

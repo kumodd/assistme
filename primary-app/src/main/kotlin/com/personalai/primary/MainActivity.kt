@@ -58,6 +58,8 @@ import com.personalai.primary.ui.screens.AiBenchmarkScreen
 import com.personalai.primary.ui.screens.DailyBriefingScreen
 import com.personalai.primary.ui.screens.ExecutiveDirectoryScreen
 import com.personalai.primary.ui.screens.ExecutiveIntelligenceHubScreen
+import com.personalai.primary.ui.screens.JournalDetailScreen
+import com.personalai.primary.ui.screens.JournalHubScreen
 import com.personalai.primary.ui.screens.LocalModelManagerScreen
 import com.personalai.primary.ui.screens.MeetingDetailScreen
 import com.personalai.primary.ui.screens.PrimaryAppShell
@@ -645,6 +647,29 @@ private fun SovereignVaultHost(
         return
     }
     var pendingExecutiveAsk by rememberSaveable { mutableStateOf<String?>(null) }
+    if (activeToolOverlay == "JOURNAL_HUB") {
+        JournalHubScreen(
+            onBack = { activeToolOverlay = null },
+            onOpenDetail = { sid -> activeToolOverlay = "JOURNAL_DETAIL:$sid" },
+            onAskAboutContext = { prompt ->
+                pendingExecutiveAsk = prompt
+                activeToolOverlay = null
+            }
+        )
+        return
+    }
+    if (activeToolOverlay?.startsWith("JOURNAL_DETAIL:") == true) {
+        val sid = activeToolOverlay!!.removePrefix("JOURNAL_DETAIL:")
+        JournalDetailScreen(
+            sessionId = sid,
+            onBack = { activeToolOverlay = null },
+            onAskAboutContext = { prompt ->
+                pendingExecutiveAsk = prompt
+                activeToolOverlay = null
+            }
+        )
+        return
+    }
     if (activeToolOverlay?.startsWith("EXECUTIVE_HUB:") == true) {
         val tabIdx = activeToolOverlay!!.removePrefix("EXECUTIVE_HUB:").toIntOrNull() ?: 0
         ExecutiveIntelligenceHubScreen(
@@ -705,6 +730,8 @@ private fun SovereignVaultHost(
         onArmPendingCapture = viewModel::armPendingOrStart,
         onDismissCompletedMeeting = viewModel::dismissCompletedMeetingBanner,
         onOpenMeetingDetail = { sid -> activeToolOverlay = "MEETING_DETAIL:$sid" },
+        onOpenJournalHub = { activeToolOverlay = "JOURNAL_HUB" },
+        onOpenJournalDetail = { sid -> activeToolOverlay = "JOURNAL_DETAIL:$sid" },
         onOpenVoiceProfiles = { activeToolOverlay = "VOICE_PROFILES" },
         onOpenExecutiveDirectory = { activeToolOverlay = "EXECUTIVE_DIRECTORY" },
         onOpenExecutiveHub = { tabIdx -> activeToolOverlay = "EXECUTIVE_HUB:$tabIdx" },

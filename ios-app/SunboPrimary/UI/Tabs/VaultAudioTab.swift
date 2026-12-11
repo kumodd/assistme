@@ -5,6 +5,7 @@ import SwiftUI
 /// on-demand encrypted L2CAP WAV streaming into 25 MB temp LRU cache, and remote audio deletion.
 public struct VaultAudioTab: View {
     @Bindable public var controller: RemoteSovereignController
+    public var onOpenSettings: () -> Void = {}
 
     @State private var segmentPendingDelete: RemoteSegmentDto?
 
@@ -112,11 +113,24 @@ public struct VaultAudioTab: View {
                         .foregroundStyle(SunboPalette.inkPrimary)
                 }
                 Spacer()
-                StatusPill(
-                    "\(controller.snapshot.activeAudioChunkCount) WAV • \(SunboFormatters.formatStorageBytes(controller.snapshot.activeAudioBytes))",
-                    fg: SunboPalette.linkBlue,
-                    bg: SunboPalette.linkBlueSoft
-                )
+                HStack(spacing: 8) {
+                    StatusPill(
+                        "\(controller.snapshot.activeAudioChunkCount) WAV • \(SunboFormatters.formatStorageBytes(controller.snapshot.activeAudioBytes))",
+                        fg: SunboPalette.linkBlue,
+                        bg: SunboPalette.linkBlueSoft
+                    )
+                    Button(action: onOpenSettings) {
+                        Image(systemName: "gearshape.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(SunboPalette.inkPrimary)
+                            .frame(width: 34, height: 34)
+                            .background(SunboPalette.surface)
+                            .clipShape(Circle())
+                            .overlay(Circle().stroke(SunboPalette.border, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Settings")
+                }
             }
 
             HStack(spacing: 8) {

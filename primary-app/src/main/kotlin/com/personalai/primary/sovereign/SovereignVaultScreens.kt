@@ -32,6 +32,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BatteryChargingFull
@@ -122,6 +124,7 @@ import com.personalai.primary.ui.screens.AskAiTab
 import com.personalai.primary.ui.screens.AudioRetentionBarCard
 import com.personalai.primary.ui.screens.GallerySectionLabel
 import com.personalai.primary.ui.screens.GalleryTopBar
+import com.personalai.primary.ui.screens.JournalHubScreen
 import com.personalai.primary.ui.screens.LocalAiRuntimeStatusCard
 import com.personalai.primary.ui.screens.MemoryHubTab
 import com.personalai.primary.ui.screens.MetricTile
@@ -160,6 +163,8 @@ fun SovereignVaultShell(
     onArmPendingCapture: () -> Unit = onStartListening,
     onDismissCompletedMeeting: () -> Unit = {},
     onOpenMeetingDetail: (String) -> Unit = {},
+    onOpenJournalHub: () -> Unit = {},
+    onOpenJournalDetail: (String) -> Unit = {},
     onOpenVoiceProfiles: () -> Unit = {},
     onOpenExecutiveDirectory: () -> Unit = {},
     onOpenExecutiveHub: (Int) -> Unit = {},
@@ -244,11 +249,19 @@ fun SovereignVaultShell(
     onUnpairRemotePrimary: () -> Unit = {}
 ) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var previousTabBeforeSettings by rememberSaveable { mutableIntStateOf(0) }
     var memoryHubSubTab by rememberSaveable { mutableIntStateOf(0) }
     var showQuickCapture by remember { mutableStateOf(false) }
     var confirmStopCapture by remember { mutableStateOf(false) }
     var highlightedVaultMemoryId by remember { mutableStateOf<String?>(null) }
     var prefillAskQuestion by remember { mutableStateOf<String?>(null) }
+
+    val openSettingsTab: () -> Unit = {
+        if (selectedTab != 4) {
+            previousTabBeforeSettings = selectedTab
+        }
+        selectedTab = 4
+    }
 
     val askListState = rememberLazyListState()
     val vaultListState = rememberLazyListState()
@@ -258,7 +271,7 @@ fun SovereignVaultShell(
     val uiScope = rememberCoroutineScope()
 
     BackHandler(enabled = selectedTab != 0) {
-        selectedTab = 0
+        selectedTab = if (selectedTab == 4) previousTabBeforeSettings else 0
     }
 
     LaunchedEffect(externalAskPrefill) {
@@ -326,16 +339,30 @@ fun SovereignVaultShell(
                         val res = uiState.residencySnapshot
                         val hasModels = uiState.localModels.any { it.isPresent }
                         val ready = res.llmResident || res.asrResident || hasModels
-                        StatusPill(
-                            label = when {
-                                res.activeLlmModelId != null -> res.activeLlmModelId.take(12)
-                                hasModels -> uiState.primarySettings.preferredLlmModelId.take(12)
-                                else -> "Models Needed"
-                            },
-                            dotColor = if (ready) SecondMindColors.EmeraldPrivacy else SecondMindColors.AmberHighlight,
-                            containerColor = if (ready) SecondMindColors.EmeraldContainer else SecondMindColors.AmberContainer,
-                            onClick = { selectedTab = 4 }
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            StatusPill(
+                                label = when {
+                                    res.activeLlmModelId != null -> res.activeLlmModelId.take(12)
+                                    hasModels -> uiState.primarySettings.preferredLlmModelId.take(12)
+                                    else -> "Models Needed"
+                                },
+                                dotColor = if (ready) SecondMindColors.EmeraldPrivacy else SecondMindColors.AmberHighlight,
+                                containerColor = if (ready) SecondMindColors.EmeraldContainer else SecondMindColors.AmberContainer,
+                                onClick = openSettingsTab
+                            )
+                            IconButton(onClick = openSettingsTab) {
+                                Icon(Icons.Default.Settings, contentDescription = "Settings", tint = SecondMindColors.PrimaryInk)
+                            }
+                        }
+                    }
+                )
+                5 -> GalleryTopBar(
+                    title = "Journals & Captures",
+                    centered = false,
+                    trailing = {
+                        IconButton(onClick = openSettingsTab) {
+                            Icon(Icons.Default.Settings, contentDescription = "Settings", tint = SecondMindColors.PrimaryInk)
+                        }
                     }
                 )
                 1 -> GalleryTopBar(
@@ -344,12 +371,17 @@ fun SovereignVaultShell(
                     trailing = {
                         val res = uiState.residencySnapshot
                         val hasLlm = res.llmResident || uiState.localModels.any { it.spec.category == AiModelCategory.LLM && it.isPresent }
-                        if (hasLlm) {
-                            StatusPill(
-                                label = (res.activeLlmModelId ?: uiState.primarySettings.preferredLlmModelId).take(12),
-                                dotColor = SecondMindColors.EmeraldPrivacy,
-                                containerColor = SecondMindColors.EmeraldContainer
-                            )
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (hasLlm) {
+                                StatusPill(
+                                    label = (res.activeLlmModelId ?: uiState.primarySettings.preferredLlmModelId).take(12),
+                                    dotColor = SecondMindColors.EmeraldPrivacy,
+                                    containerColor = SecondMindColors.EmeraldContainer
+                                )
+                            }
+                            IconButton(onClick = openSettingsTab) {
+                                Icon(Icons.Default.Settings, contentDescription = "Settings", tint = SecondMindColors.PrimaryInk)
+                            }
                         }
                     }
                 )
@@ -357,18 +389,39 @@ fun SovereignVaultShell(
                     title = "Your 2nd Mind",
                     centered = false,
                     trailing = {
-                        SoftPillButton(
-                            text = "Capture",
-                            icon = Icons.Default.Add,
-                            compact = true,
-                            containerColor = SecondMindColors.PrimaryInk,
-                            contentColor = Color.White,
-                            onClick = { showQuickCapture = true }
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            SoftPillButton(
+                                text = "Capture",
+                                icon = Icons.Default.Add,
+                                compact = true,
+                                containerColor = SecondMindColors.PrimaryInk,
+                                contentColor = Color.White,
+                                onClick = { showQuickCapture = true }
+                            )
+                            IconButton(onClick = openSettingsTab) {
+                                Icon(Icons.Default.Settings, contentDescription = "Settings", tint = SecondMindColors.PrimaryInk)
+                            }
+                        }
                     }
                 )
-                3 -> GalleryTopBar(title = "Audio & Transcripts")
-                else -> GalleryTopBar(title = "Sovereign Vault")
+                3 -> GalleryTopBar(
+                    title = "Audio & Transcripts",
+                    centered = false,
+                    trailing = {
+                        IconButton(onClick = openSettingsTab) {
+                            Icon(Icons.Default.Settings, contentDescription = "Settings", tint = SecondMindColors.PrimaryInk)
+                        }
+                    }
+                )
+                else -> GalleryTopBar(
+                    title = "Vault Settings",
+                    centered = false,
+                    leading = {
+                        IconButton(onClick = { selectedTab = previousTabBeforeSettings }) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = SecondMindColors.PrimaryInk)
+                        }
+                    }
+                )
             }
         },
         bottomBar = {
@@ -384,6 +437,13 @@ fun SovereignVaultShell(
                         colors = navItemColors,
                         icon = { Icon(Icons.Default.Mic, contentDescription = null) },
                         label = { Text("Live") }
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 5,
+                        onClick = { selectedTab = 5 },
+                        colors = navItemColors,
+                        icon = { Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null) },
+                        label = { Text("Journals") }
                     )
                     NavigationBarItem(
                         selected = selectedTab == 1,
@@ -405,13 +465,6 @@ fun SovereignVaultShell(
                         colors = navItemColors,
                         icon = { Icon(Icons.Default.GraphicEq, contentDescription = null) },
                         label = { Text("Audio") }
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 4,
-                        onClick = { selectedTab = 4 },
-                        colors = navItemColors,
-                        icon = { Icon(Icons.Default.Settings, contentDescription = null) },
-                        label = { Text("Settings") }
                     )
                 }
             }
@@ -520,6 +573,8 @@ fun SovereignVaultShell(
                     onArmPendingCapture = onArmPendingCapture,
                     onDismissCompletedMeeting = onDismissCompletedMeeting,
                     onOpenMeetingDetail = onOpenMeetingDetail,
+                    onOpenJournalHub = { selectedTab = 5 },
+                    onOpenJournalDetail = onOpenJournalDetail,
                     onOpenVoiceProfiles = onOpenVoiceProfiles,
                     onOpenExecutiveDirectory = onOpenExecutiveDirectory,
                     onOpenExecutiveHub = onOpenExecutiveHub,
@@ -549,7 +604,16 @@ fun SovereignVaultShell(
                     onOpenInsights = { memoryHubSubTab = 1; selectedTab = 2 },
                     onOpenTasks = { memoryHubSubTab = 3; selectedTab = 2 },
                     onOpenAudio = { selectedTab = 3 },
-                    onOpenSettings = { selectedTab = 4 }
+                    onOpenSettings = openSettingsTab
+                )
+                5 -> JournalHubScreen(
+                    showTopBar = false,
+                    onBack = { selectedTab = 0 },
+                    onOpenDetail = onOpenJournalDetail,
+                    onAskAboutContext = { prompt ->
+                        prefillAskQuestion = prompt
+                        selectedTab = 1
+                    }
                 )
                 1 -> AskAiTab(
                     uiState = uiState.sharedMemoryUiState,
@@ -719,6 +783,8 @@ private fun SovereignLiveTab(
     onArmPendingCapture: () -> Unit,
     onDismissCompletedMeeting: () -> Unit,
     onOpenMeetingDetail: (String) -> Unit,
+    onOpenJournalHub: () -> Unit = {},
+    onOpenJournalDetail: (String) -> Unit = {},
     onOpenVoiceProfiles: () -> Unit,
     onOpenExecutiveDirectory: () -> Unit,
     onOpenExecutiveHub: (Int) -> Unit = {},
@@ -1243,6 +1309,73 @@ private fun SovereignLiveTab(
                                 color = SecondMindColors.MutedText,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text("Open", style = MaterialTheme.typography.labelMedium, color = SecondMindColors.CyanAccent, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+
+        // Dedicated iPhone Voice Journals & Quick Captures Spotlight Card
+        MindSurfaceCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        "Journals & Quick Captures",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = SecondMindColors.PrimaryInk
+                    )
+                    Text(
+                        "Recorded natively on iPhone mic & synced via encrypted Bluetooth.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SecondMindColors.MutedText
+                    )
+                }
+                SoftPillButton(
+                    text = "Open All (${uiState.recentJournalAndQuickSessions.size})",
+                    compact = true,
+                    containerColor = SecondMindColors.HeroCoralSoft,
+                    contentColor = SecondMindColors.HeroCoral,
+                    onClick = onOpenJournalHub
+                )
+            }
+            if (uiState.recentJournalAndQuickSessions.isNotEmpty()) {
+                uiState.recentJournalAndQuickSessions.take(3).forEachIndexed { idx, sess ->
+                    if (idx > 0) {
+                        HorizontalDivider(thickness = 0.5.dp, color = SecondMindColors.HairlineBorder)
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onOpenJournalDetail(sess.sessionId) }
+                            .padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = sess.title.ifBlank { sess.userContext.ifBlank { sess.captureMode.displayName } },
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SecondMindColors.PrimaryInk,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = listOf(
+                                    sess.captureMode.displayName,
+                                    if (sess.captureDevice.equals("IPHONE", ignoreCase = true) || sess.sessionId.startsWith("ip_")) "iPhone" else "Historical",
+                                    formatter.format(Date(sess.updatedAtMs))
+                                ).joinToString(" • "),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SecondMindColors.MutedText,
+                                maxLines = 1
                             )
                         }
                         Text("Open", style = MaterialTheme.typography.labelMedium, color = SecondMindColors.CyanAccent, fontWeight = FontWeight.SemiBold)

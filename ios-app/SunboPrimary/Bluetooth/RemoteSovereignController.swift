@@ -61,6 +61,28 @@ public struct UndoBannerState: Equatable {
     public let undoActionLabel: String?
 }
 
+public struct JournalAndCaptureEntry: Identifiable, Sendable, Equatable {
+    public var id: String { sessionId }
+    public let sessionId: String
+    public let mode: UnifiedRecordingMode
+    public let captureDeviceName: String
+    public let title: String
+    public let userContext: String
+    public let timestampMs: Int64
+    public let totalDurationMs: Int64
+    public let recordingStateLabel: String
+    public let transferStateLabel: String
+    public let processingStateLabel: String
+    public let isPendingTransfer: Bool
+    public let uploadProgressFraction: Float?
+    public let stitchedTranscript: String
+    public let segments: [MirroredSegmentWithTranscript]
+    public let localSegmentCount: Int
+    public let commitmentsCount: Int
+    public let decisionsCount: Int
+    public let relatedTasksCount: Int
+}
+
 /// Primary `@Observable` orchestrator for the iOS Sunbo Primary Companion app.
 /// Coordinates CoreBluetooth Sovereign Vault link, incremental L2CAP/GATT delta sync into
 /// SQLite3+FTS5, real-time BLE Ask Sunbo streaming, offline outbox replay, and on-demand WAV play.
@@ -199,6 +221,120 @@ public final class RemoteSovereignController {
 
     public var sessionLookupById: [String: RemoteConversationSessionDto] {
         Dictionary(snapshot.conversationSessions.map { ($0.sessionId, $0) }, uniquingKeysWith: { _, latest in latest })
+    }
+
+    /// Unified, session-grouped Voice Journal & Quick Capture timeline combining:
+    ///  1. Offline / uploading local iPhone sessions (`IosAudioSessionDatabase`)
+    ///  2. Android-synced `VOICE_JOURNAL` and `QUICK_CAPTURE` sessions with transcripts & executive records
+    public var journalAndCaptureEntries: [JournalAndCaptureEntry] {
+        let localById = Dictionary(iosRecorder.localSessions.map { ($0.sessionId, $0) }, uniquingKeysWith: { first, _ in first })
+        let localSegsBySession = Dictionary(grouping: iosRecorder.localSegments, by: \.sessionId)
+        let remoteJournalSessions = snapshot.conversationSessions.filter {
+            let m = $0.captureModeName.uppercased()
+            return m == "VOICE_JOURNAL" || m == "QUICK_CAPTURE"
+        }
+        let remoteById = Dictionary(remoteJournalSessions.map { ($0.sessionId, $0) }, uniquingKeysWith: { first, _ in first })
+
+        let allIds = Set(localById.keys).union(remoteById.keys)
+        var entries: [JournalAndCaptureEntry] = []
+        for sid in allIds {
+            let localSess = localById[sid]
+            let remoteSess = remoteById[sid]
+            let localSegs = (localSegsBySession[sid] ?? []).sorted { $0.sequenceNumber < $1.sequenceNumber }
+            let remoteSegs = snapshot.segmentsWithTranscripts
+                .filter { $0.segment.sessionId == sid }
+                .sorted { $0.segment.sequenceNumber < $1.segment.sequenceNumber }
+
+            let mode: UnifiedRecordingMode = {
+                if let m = localSess?.captureMode { return m }
+                if let rName = remoteSess?.captureModeName,
+                   let parsed = UnifiedRecordingMode.fromWire(rName) {
+                    return parsed
+                }
+                return .quickCapture
+            }()
+            guard mode == .voiceJournal || mode == .quickCapture else { continue }
+
+            let deviceName = remoteSess?.captureDeviceName.nilIfEmpty
+                ?? (localSess != nil ? "IPHONE" : "ANDROID")
+            let rawTitle = (remoteSess?.title.nilIfEmpty ?? localSess?.title.nilIfEmpty ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawCtx = (remoteSess?.userContext.nilIfEmpty ?? localSess?.userContext.nilIfEmpty ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayTitle = rawTitle.isEmpty ? (rawCtx.isEmpty ? mode.displayName : rawCtx) : rawTitle
+
+            let pendingLocal = localSegs.filter { !$0.committedOnAndroid }
+            let isPendingTx = !pendingLocal.isEmpty
+            let uploadProg: Float? = {
+                guard isPendingTx else { return nil }
+                let totalB = pendingLocal.reduce(Int64(0)) { $0 + max(1, $1.wavSizeBytes) }
+                let sentB = pendingLocal.reduce(Int64(0)) { acc, seg in
+                    if let active = iosTransferManager.activeProgressBySegment[seg.segmentId] {
+                        return acc + Int64(Float(seg.wavSizeBytes) * active)
+                    }
+                    return acc + seg.uploadedBytes
+                }
+                return totalB > 0 ? min(1, max(0, Float(sentB) / Float(totalB))) : 0
+            }()
+
+            let stitched = remoteSegs
+                .compactMap { $0.transcript?.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && $0 != "[Inaudible / No Speech Text]" }
+                .joined(separator: " ")
+
+            let localDurMs = localSegs.reduce(Int64(0)) { $0 + $1.durationMs }
+            let remoteDurMs = remoteSegs.reduce(Int64(0)) { $0 + $1.segment.durationMs }
+            let durMs = max(localDurMs, remoteDurMs)
+
+            let txLabel: String = {
+                if isPendingTx {
+                    if iosTransferManager.isTransferring {
+                        let pct = Int(((uploadProg ?? 0) * 100).rounded())
+                        return "BLE Uploading \(pct)%"
+                    }
+                    return pendingLocal.contains(where: { $0.transferState == .pausedRetry }) ? "Queued (Retry)" : "Saved on iPhone"
+                }
+                if remoteSess != nil { return "Synced via BLE" }
+                return localSess?.transferState.rawValue ?? "Saved Locally"
+            }()
+
+            let procLabel: String = {
+                if isPendingTx { return "Awaiting Transfer" }
+                let pendingRemote = remoteSegs.filter { $0.segment.asrStatusName == "PENDING" || $0.segment.asrStatusName == "PROCESSING" }.count
+                if pendingRemote > 0 { return "Processing on Android" }
+                if !stitched.isEmpty { return "Processed" }
+                return remoteSess?.processingStateName ?? "Queued"
+            }()
+
+            let transcriptIds = Set(remoteSegs.compactMap { $0.transcript?.transcriptId })
+            let commitmentsCount = snapshot.commitments.filter { $0.sessionId == sid }.count
+            let decisionsCount = snapshot.decisions.filter { $0.sessionId == sid }.count
+            let tasksCount = snapshot.tasks.filter { tid in
+                guard let stId = tid.sourceTranscriptId else { return false }
+                return transcriptIds.contains(stId)
+            }.count
+
+            let ts = max(remoteSess?.updatedAtMs ?? 0, localSess?.updatedAtMs ?? 0)
+            entries.append(JournalAndCaptureEntry(
+                sessionId: sid,
+                mode: mode,
+                captureDeviceName: deviceName,
+                title: displayTitle,
+                userContext: rawCtx,
+                timestampMs: ts,
+                totalDurationMs: durMs,
+                recordingStateLabel: localSess?.recordingState.rawValue ?? remoteSess?.recordingStateName ?? "COMPLETED",
+                transferStateLabel: txLabel,
+                processingStateLabel: procLabel,
+                isPendingTransfer: isPendingTx,
+                uploadProgressFraction: uploadProg,
+                stitchedTranscript: stitched,
+                segments: remoteSegs,
+                localSegmentCount: localSegs.count,
+                commitmentsCount: commitmentsCount,
+                decisionsCount: decisionsCount,
+                relatedTasksCount: tasksCount
+            ))
+        }
+        return entries.sorted { $0.timestampMs > $1.timestampMs }
     }
 
     public var filteredSegments: [MirroredSegmentWithTranscript] {
@@ -350,10 +486,11 @@ public final class RemoteSovereignController {
 
     // MARK: - Live Capture, Pipeline & Config Controls
 
-    /// Device-specific recording router adhering strictly to the mandatory matrix:
-    ///  - AMBIENT / MEETING -> Android microphone only (never activates iPhone mic)
-    ///  - VOICE_JOURNAL / QUICK_CAPTURE -> iPhone microphone only (works offline, never triggers Android mic)
-    /// Cross-device transitions finalize the previous device's active session BEFORE starting the new device.
+    /// Independent device-specific capture routing:
+    ///  - ANDROID (`AMBIENT`, `MEETING`) & IPHONE (`VOICE_JOURNAL`, `QUICK_CAPTURE`) own separate
+    ///    physical microphones and can record CONCURRENTLY.
+    ///  - Starting or stopping iPhone Voice Journal / Quick Capture NEVER stops Android Ambient / Meeting
+    ///    (and starting Android NEVER stops an active iPhone capture).
     public func startOrSwitchMode(
         _ targetMode: UnifiedRecordingMode,
         title: String = "",
@@ -363,47 +500,73 @@ public final class RemoteSovereignController {
     ) async {
         switch targetMode.requiredDevice {
         case .android:
-            guard CaptureModePolicy.canAndroidCapture(modeName: targetMode.rawValue) else { return }
-            if iosRecorder.recordingState == .recording || iosRecorder.recordingState == .paused {
-                _ = await iosRecorder.stopRecording()
-            }
-            if isAndroidSessionActive {
-                let currentAndroidMode = UnifiedRecordingMode.fromWire(liveStatus?.activeCaptureModeName)
-                if currentAndroidMode == targetMode {
-                    if liveStatus?.captureStateName.uppercased() == "PAUSED_STANDBY" {
-                        controlCapture(.resumeStandby)
-                    }
-                    return
-                }
-                await switchAndroidCaptureMode(
-                    targetMode: targetMode,
-                    title: title,
-                    category: category,
-                    participantsCsv: participantsCsv
-                )
-            } else {
-                controlCapture(
-                    .start,
-                    captureMode: targetMode.rawValue,
-                    meetingTitle: title.nilIfEmpty,
-                    meetingCategory: category.nilIfEmpty,
-                    participantsCsv: participantsCsv.nilIfEmpty
-                )
-            }
+            await startAndroidRecording(
+                targetMode,
+                title: title,
+                category: category,
+                participantsCsv: participantsCsv
+            )
         case .iphone:
-            guard CaptureModePolicy.canIphoneCapture(modeName: targetMode.rawValue) else { return }
-            if isReady && isAndroidSessionActive {
-                await sendStopAndAwaitAndroidAck()
+            await startIphoneRecording(
+                targetMode,
+                title: title,
+                userContext: userContext
+            )
+        }
+    }
+
+    public func startAndroidRecording(
+        _ targetMode: UnifiedRecordingMode,
+        title: String = "",
+        category: String = "",
+        participantsCsv: String = ""
+    ) async {
+        guard CaptureModePolicy.canAndroidCapture(modeName: targetMode.rawValue) else {
+            showNotice("\(targetMode.displayName) records on iPhone mic only.")
+            return
+        }
+        if isAndroidSessionActive {
+            let currentAndroidMode = UnifiedRecordingMode.fromWire(liveStatus?.activeCaptureModeName)
+            if currentAndroidMode == targetMode {
+                if liveStatus?.captureStateName.uppercased() == "PAUSED_STANDBY" {
+                    controlCapture(.resumeStandby)
+                }
+                return
             }
-            do {
-                _ = try await iosRecorder.startRecording(
-                    mode: targetMode,
-                    title: title,
-                    userContext: userContext
-                )
-            } catch {
-                showNotice(error.localizedDescription)
-            }
+            await switchAndroidCaptureMode(
+                targetMode: targetMode,
+                title: title,
+                category: category,
+                participantsCsv: participantsCsv
+            )
+        } else {
+            controlCapture(
+                .start,
+                captureMode: targetMode.rawValue,
+                meetingTitle: title.nilIfEmpty,
+                meetingCategory: category.nilIfEmpty,
+                participantsCsv: participantsCsv.nilIfEmpty
+            )
+        }
+    }
+
+    public func startIphoneRecording(
+        _ targetMode: UnifiedRecordingMode,
+        title: String = "",
+        userContext: String = ""
+    ) async {
+        guard CaptureModePolicy.canIphoneCapture(modeName: targetMode.rawValue) else {
+            showNotice("\(targetMode.displayName) records on Android mic only.")
+            return
+        }
+        do {
+            _ = try await iosRecorder.startRecording(
+                mode: targetMode,
+                title: title,
+                userContext: userContext
+            )
+        } catch {
+            showNotice(error.localizedDescription)
         }
     }
 
@@ -436,7 +599,7 @@ public final class RemoteSovereignController {
     }
 
     public func startQuickCaptureOneTap(context: String = "") async {
-        await startOrSwitchMode(.quickCapture, title: context, userContext: context)
+        await startIphoneRecording(.quickCapture, title: context, userContext: context)
     }
 
     public func pauseIphoneRecording() async {
@@ -458,18 +621,6 @@ public final class RemoteSovereignController {
 
     public func triggerIphoneAudioUploadNow() {
         iosTransferManager.triggerUploadDrain(force: true)
-    }
-
-    private func sendStopAndAwaitAndroidAck() async {
-        let cid = ObjectIdentifier(self)
-        guard !ControllerGateState.captureInFlight.contains(cid) else { return }
-        ControllerGateState.captureInFlight.insert(cid)
-        defer { ControllerGateState.captureInFlight.remove(cid) }
-
-        let payload = SovereignCaptureControlPayload(action: .stop)
-        guard let jsonStr = encodeJson(payload) else { return }
-        _ = await bleManager.sendSovereignCommand(type: .svControlCapture, payloadJson: jsonStr, timeoutSeconds: 10)
-        await refreshLiveStatus()
     }
 
     public func controlCapture(

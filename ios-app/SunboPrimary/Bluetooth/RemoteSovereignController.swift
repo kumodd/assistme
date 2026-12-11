@@ -182,7 +182,7 @@ public final class RemoteSovereignController {
     public var isReady: Bool { bleState == .ready }
 
     public var isAndroidSessionActive: Bool {
-        let stateName = liveStatus.captureStateName.uppercased()
+        let stateName = liveStatus?.captureStateName.uppercased() ?? ""
         return stateName == "STARTING" ||
             stateName == "LISTENING" ||
             stateName == "SPEECH_DETECTED" ||
@@ -193,8 +193,8 @@ public final class RemoteSovereignController {
     }
 
     public var isAndroidWaitingForArm: Bool {
-        liveStatus.captureStateName.uppercased() == "WAITING_FOR_USER_ACTION" ||
-            liveStatus.activeRecordingStateName?.uppercased() == "WAITING_FOR_USER_ACTION"
+        liveStatus?.captureStateName.uppercased() == "WAITING_FOR_USER_ACTION" ||
+            liveStatus?.activeRecordingStateName?.uppercased() == "WAITING_FOR_USER_ACTION"
     }
 
     public var sessionLookupById: [String: RemoteConversationSessionDto] {
@@ -368,9 +368,9 @@ public final class RemoteSovereignController {
                 _ = await iosRecorder.stopRecording()
             }
             if isAndroidSessionActive {
-                let currentAndroidMode = UnifiedRecordingMode.fromWire(liveStatus.activeCaptureModeName)
+                let currentAndroidMode = UnifiedRecordingMode.fromWire(liveStatus?.activeCaptureModeName)
                 if currentAndroidMode == targetMode {
-                    if liveStatus.captureStateName.uppercased() == "PAUSED_STANDBY" {
+                    if liveStatus?.captureStateName.uppercased() == "PAUSED_STANDBY" {
                         controlCapture(.resumeStandby)
                     }
                     return

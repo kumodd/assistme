@@ -52,21 +52,24 @@ public final class IosRecordingSessionManager {
     /// Hook invoked after finalization so `IphoneAudioTransferManager` starts encrypted BLE push if connected.
     public var onSessionFinalizedForTransfer: ((String) -> Void)?
 
-    private var audioEngine: AVAudioEngine?
-    private var converter: AVAudioConverter?
-    private var targetFormat: AVAudioFormat?
-    private let writerQueue = DispatchQueue(label: "com.personalai.sunbo.ios.wav.writer")
+    private final class WriterQueueState: @unchecked Sendable {
+        var converter: AVAudioConverter?
+        var targetFormat: AVAudioFormat?
+        var currentSegmentId: String?
+        var currentSegmentURL: URL?
+        var currentSegmentHandle: FileHandle?
+        var currentSegmentStartMs: Int64 = 0
+        var currentSegmentPcmBytes: Int64 = 0
+        var checkpointCounter: Int = 0
+    }
 
-    private var currentSegmentId: String?
-    private var currentSegmentURL: URL?
-    private var currentSegmentHandle: FileHandle?
-    private var currentSegmentStartMs: Int64 = 0
-    private var currentSegmentPcmBytes: Int64 = 0
+    private var audioEngine: AVAudioEngine?
+    private let writerQueue = DispatchQueue(label: "com.personalai.sunbo.ios.wav.writer")
+    private let writerState = WriterQueueState()
     private var activeSessionStartedAt: Date?
     private var accumulatedActiveSec: TimeInterval = 0
 
     private var durationTimer: Timer?
-    private var checkpointCounter: Int = 0
     private var pausedByInterruption: Bool = false
     private var interruptionObserver: NSObjectProtocol?
     private var routeObserver: NSObjectProtocol?
@@ -143,7 +146,12 @@ public final class IosRecordingSessionManager {
             }
         }
 
-        let granted = micPermissionAuthorized || (await requestMicrophonePermission())
+        let granted: Bool
+        if micPermissionAuthorized {
+            granted = true
+        } else {
+            granted = await requestMicrophonePermission()
+        }
         guard granted else {
             lastError = IosCaptureError.microphonePermissionDenied.localizedDescription
             throw IosCaptureError.microphonePermissionDenied
@@ -304,12 +312,15 @@ public final class IosRecordingSessionManager {
         guard let audioConverter = AVAudioConverter(from: hwFormat, to: desiredFormat) else {
             throw IosCaptureError.audioEngineFailed("Unable to initialize PCM resampler")
         }
-        audioConverter.sampleRateConverterQuality = .medium
+        audioConverter.sampleRateConverterQuality = AVAudioQuality.medium.rawValue
 
         try openNewSegmentFileSync(sessionId: sessionId)
 
-        self.targetFormat = desiredFormat
-        self.converter = audioConverter
+        let wState = self.writerState
+        writerQueue.sync {
+            wState.targetFormat = desiredFormat
+            wState.converter = audioConverter
+        }
 
         inputNode.installTap(onBus: 0, bufferSize: 4096, format: hwFormat) { [weak self] buffer, _ in
             guard let self else { return }
@@ -350,21 +361,24 @@ public final class IosRecordingSessionManager {
         )
         try database.upsertSegment(segRecord)
 
+        let wState = self.writerState
         writerQueue.sync {
-            self.currentSegmentId = segId
-            self.currentSegmentURL = fileURL
-            self.currentSegmentHandle = handle
-            self.currentSegmentStartMs = nowMs
-            self.currentSegmentPcmBytes = 0
-            self.checkpointCounter = 0
+            wState.currentSegmentId = segId
+            wState.currentSegmentURL = fileURL
+            wState.currentSegmentHandle = handle
+            wState.currentSegmentStartMs = nowMs
+            wState.currentSegmentPcmBytes = 0
+            wState.checkpointCounter = 0
         }
     }
 
     private nonisolated func processAudioBuffer(buffer: AVAudioPCMBuffer, sessionId: String) {
+        let wState = self.writerState
+        let db = self.database
+        let maxBytes = self.maxSegmentPcmBytes
         writerQueue.async { [weak self] in
-            guard let self else { return }
-            guard let converter = self.converter,
-                  let targetFormat = self.targetFormat else { return }
+            guard let converter = wState.converter,
+                  let targetFormat = wState.targetFormat else { return }
             let ratio = targetFormat.sampleRate / buffer.format.sampleRate
             let outCapacity = AVAudioFrameCount(max(512, Int(ceil(Double(buffer.frameLength) * ratio)) + 16))
             guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else { return }
@@ -393,28 +407,29 @@ public final class IosRecordingSessionManager {
                 sumSq += s * s
             }
             let rms = sampleCount > 0 ? sqrt(sumSq / Double(sampleCount)) : 0.0
-            let db = Float(max(-60.0, 20.0 * log10(max(rms, 1e-6))))
+            let dbLevel = Float(max(-60.0, 20.0 * log10(max(rms, 1e-6))))
 
-            if let handle = self.currentSegmentHandle {
+            if let handle = wState.currentSegmentHandle {
                 try? handle.write(contentsOf: pcmData)
-                self.currentSegmentPcmBytes += Int64(pcmData.count)
-                self.checkpointCounter += 1
-                if self.checkpointCounter >= 4 {
-                    self.checkpointCounter = 0
-                    if let url = self.currentSegmentURL {
+                wState.currentSegmentPcmBytes += Int64(pcmData.count)
+                wState.checkpointCounter += 1
+                if wState.checkpointCounter >= 4 {
+                    wState.checkpointCounter = 0
+                    if let url = wState.currentSegmentURL {
                         _ = try? WavFileHelper.patchHeaderOnly(at: url)
                     }
                 }
             }
 
-            let shouldRotate = self.currentSegmentPcmBytes >= self.maxSegmentPcmBytes
+            let shouldRotate = wState.currentSegmentPcmBytes >= maxBytes
             if shouldRotate {
-                self.finalizeActiveSegmentOnWriterQueueLocked()
-                try? self.openNewSegmentFileOnWriterQueueLocked(sessionId: sessionId)
+                Self.finalizeActiveSegmentOnWriterQueueLocked(state: wState, database: db)
+                try? Self.openNewSegmentFileOnWriterQueueLocked(sessionId: sessionId, state: wState, database: db)
             }
 
-            Task { @MainActor in
-                self.liveInputLevelDb = db
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.liveInputLevelDb = dbLevel
                 if shouldRotate {
                     self.refreshSnapshot()
                 }
@@ -423,22 +438,27 @@ public final class IosRecordingSessionManager {
     }
 
     private nonisolated func closeAndFinalizeCurrentSegment() {
+        let wState = self.writerState
+        let db = self.database
         writerQueue.sync {
-            self.finalizeActiveSegmentOnWriterQueueLocked()
+            Self.finalizeActiveSegmentOnWriterQueueLocked(state: wState, database: db)
         }
     }
 
-    private nonisolated func finalizeActiveSegmentOnWriterQueueLocked() {
-        guard let segId = currentSegmentId, let fileURL = currentSegmentURL else { return }
-        try? currentSegmentHandle?.synchronize()
-        try? currentSegmentHandle?.close()
-        currentSegmentHandle = nil
-        currentSegmentId = nil
-        currentSegmentURL = nil
+    private nonisolated static func finalizeActiveSegmentOnWriterQueueLocked(
+        state: WriterQueueState,
+        database: IosAudioSessionDatabase
+    ) {
+        guard let segId = state.currentSegmentId, let fileURL = state.currentSegmentURL else { return }
+        try? state.currentSegmentHandle?.synchronize()
+        try? state.currentSegmentHandle?.close()
+        state.currentSegmentHandle = nil
+        state.currentSegmentId = nil
+        state.currentSegmentURL = nil
 
-        let startMs = currentSegmentStartMs
-        let pcmCount = currentSegmentPcmBytes
-        currentSegmentPcmBytes = 0
+        let startMs = state.currentSegmentStartMs
+        let pcmCount = state.currentSegmentPcmBytes
+        state.currentSegmentPcmBytes = 0
 
         guard pcmCount > 1_600 else { // Ignore < 50ms empty tails
             try? FileManager.default.removeItem(at: fileURL)
@@ -457,7 +477,11 @@ public final class IosRecordingSessionManager {
         }
     }
 
-    private nonisolated func openNewSegmentFileOnWriterQueueLocked(sessionId: String) throws {
+    private nonisolated static func openNewSegmentFileOnWriterQueueLocked(
+        sessionId: String,
+        state: WriterQueueState,
+        database: IosAudioSessionDatabase
+    ) throws {
         let segId = "ip_seg_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(12))"
         let seq = try database.nextSequenceNumber()
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
@@ -486,12 +510,12 @@ public final class IosRecordingSessionManager {
         )
         try database.upsertSegment(segRecord)
 
-        currentSegmentId = segId
-        currentSegmentURL = fileURL
-        currentSegmentHandle = handle
-        currentSegmentStartMs = nowMs
-        currentSegmentPcmBytes = 0
-        checkpointCounter = 0
+        state.currentSegmentId = segId
+        state.currentSegmentURL = fileURL
+        state.currentSegmentHandle = handle
+        state.currentSegmentStartMs = nowMs
+        state.currentSegmentPcmBytes = 0
+        state.checkpointCounter = 0
     }
 
     private func cleanupEngineOnly() {

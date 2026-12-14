@@ -49,6 +49,8 @@ public struct MirrorDatabaseSnapshot: Sendable, Equatable {
     public let companies: [RemoteCompanyDto]
     public let relationships: [RemoteRelationshipDto]
     public let dailyBriefing: RemoteDailyBriefingDto?
+    public let speakerTurns: [RemoteSpeakerTurnDto]
+    public let bookmarks: [RemoteSessionBookmarkDto]
 
     public init(
         segmentsWithTranscripts: [MirroredSegmentWithTranscript],
@@ -74,7 +76,9 @@ public struct MirrorDatabaseSnapshot: Sendable, Equatable {
         people: [RemotePersonDto] = [],
         companies: [RemoteCompanyDto] = [],
         relationships: [RemoteRelationshipDto] = [],
-        dailyBriefing: RemoteDailyBriefingDto? = nil
+        dailyBriefing: RemoteDailyBriefingDto? = nil,
+        speakerTurns: [RemoteSpeakerTurnDto] = [],
+        bookmarks: [RemoteSessionBookmarkDto] = []
     ) {
         self.segmentsWithTranscripts = segmentsWithTranscripts
         self.activeMemories = activeMemories
@@ -100,6 +104,8 @@ public struct MirrorDatabaseSnapshot: Sendable, Equatable {
         self.companies = companies
         self.relationships = relationships
         self.dailyBriefing = dailyBriefing
+        self.speakerTurns = speakerTurns
+        self.bookmarks = bookmarks
     }
 
     public static let empty = MirrorDatabaseSnapshot(
@@ -179,9 +185,11 @@ public actor SovereignMirrorStore {
         guard let db else { throw MirrorStoreError.sqlError("DB closed") }
 
         // Duplicate synchronization prevention: if an identical incremental revision & digest was already committed, skip cleanly.
+        let tierRevKey = "last_applied_revision_\(bundle.syncTier.rawValue)"
+        let tierDigestKey = "last_applied_digest_\(bundle.syncTier.rawValue)"
         if !bundle.fullSnapshot && bundle.latestRevision > 0 {
-            let lastRevStr = try loadSyncMetadataValue(db, key: "last_applied_revision")
-            let lastDigest = try loadSyncMetadataValue(db, key: "last_applied_digest")
+            let lastRevStr = try loadSyncMetadataValue(db, key: tierRevKey)
+            let lastDigest = try loadSyncMetadataValue(db, key: tierDigestKey)
             if let lastRevStr, Int64(lastRevStr) == bundle.latestRevision {
                 if let sha = payloadSha256, !sha.isEmpty {
                     if lastDigest == sha {
@@ -195,7 +203,7 @@ public actor SovereignMirrorStore {
 
         try Self.execRaw(db, "BEGIN IMMEDIATE;")
         do {
-            if bundle.fullSnapshot {
+            if bundle.fullSnapshot && bundle.syncTier == .full {
                 try deleteAllMirroredContentLocked(db)
             }
 
@@ -326,8 +334,8 @@ public actor SovereignMirrorStore {
                 }
             }
 
-            if !bundle.tasks.isEmpty || bundle.fullSnapshot {
-                try Self.execRaw(db, "DELETE FROM task_reminders;")
+            if !bundle.tasks.isEmpty || (bundle.fullSnapshot && bundle.syncTier != .tier2Transcripts) {
+                try Self.execRaw(db, "DELETE FROM task_reminders WHERE taskId NOT LIKE 'local-task-%';")
                 for t in bundle.tasks {
                     try runStatement(
                         db,
@@ -351,14 +359,32 @@ public actor SovereignMirrorStore {
                 }
             }
 
+            if !bundle.memories.isEmpty {
+                try Self.execRaw(
+                    db,
+                    """
+                    DELETE FROM memory_items_fts
+                    WHERE memoryId LIKE 'local-%'
+                      AND SUBSTR(memoryId, 7) NOT IN (SELECT mutationId FROM remote_mutation_outbox);
+                    """
+                )
+                try Self.execRaw(
+                    db,
+                    """
+                    DELETE FROM memory_items
+                    WHERE memoryId LIKE 'local-%'
+                      AND SUBSTR(memoryId, 7) NOT IN (SELECT mutationId FROM remote_mutation_outbox);
+                    """
+                )
+            }
             for s in bundle.summaries {
                 try runStatement(
                     db,
                     """
                     INSERT OR REPLACE INTO summaries
                     (summaryId, summaryTypeName, title, periodStartMs, periodEndMs, sessionId,
-                     markdownBody, keyDecisionsJson, pendingTasksJson, followUpsJson, sourceTranscriptIdsJson, createdAtMs)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                     markdownBody, keyDecisionsJson, pendingTasksJson, followUpsJson, sourceTranscriptIdsJson, createdAtMs, tldr, templateKey)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """
                 ) { stmt in
                     Self.bindText(stmt, 1, s.summaryId)
@@ -373,6 +399,8 @@ public actor SovereignMirrorStore {
                     Self.bindText(stmt, 10, s.followUpsJson)
                     Self.bindText(stmt, 11, s.sourceTranscriptIdsJson)
                     sqlite3_bind_int64(stmt, 12, s.createdAtMs)
+                    Self.bindText(stmt, 13, s.tldr)
+                    Self.bindText(stmt, 14, s.templateKey)
                 }
             }
 
@@ -422,14 +450,22 @@ public actor SovereignMirrorStore {
                     try runStatement(db, "DELETE FROM people WHERE personId = ?;") { Self.bindText($0, 1, tomb.entityId) }
                 case "COMPANY":
                     try runStatement(db, "DELETE FROM companies WHERE companyId = ?;") { Self.bindText($0, 1, tomb.entityId) }
+                case "SPEAKER_TURN":
+                    try runStatement(db, "DELETE FROM speaker_turns WHERE turnId = ?;") { Self.bindText($0, 1, tomb.entityId) }
+                case "BOOKMARK":
+                    try runStatement(db, "DELETE FROM session_bookmarks WHERE bookmarkId = ?;") { Self.bindText($0, 1, tomb.entityId) }
                 default:
                     break
                 }
             }
 
             try applyExecutiveBundleLocked(db, bundle: bundle)
-            try saveSyncMetadataValue(db, key: "last_applied_revision", value: String(bundle.latestRevision))
-            try saveSyncMetadataValue(db, key: "last_applied_digest", value: payloadSha256 ?? "")
+            try saveSyncMetadataValue(db, key: tierRevKey, value: String(bundle.latestRevision))
+            try saveSyncMetadataValue(db, key: tierDigestKey, value: payloadSha256 ?? "")
+            if bundle.syncTier == .full || (bundle.syncTier == .tier2Transcripts && !bundle.hasMoreTranscripts) {
+                try saveSyncMetadataValue(db, key: "last_applied_revision", value: String(bundle.latestRevision))
+                try saveSyncMetadataValue(db, key: "last_applied_digest", value: payloadSha256 ?? "")
+            }
             try saveSyncMetadataValue(db, key: "last_protocol_version", value: String(bundle.protocolVersion))
 
             try Self.execRaw(db, "COMMIT;")
@@ -465,6 +501,8 @@ public actor SovereignMirrorStore {
         let companies = try loadCompanies(db, limit: 200)
         let relationships = try loadRelationships(db, limit: 300)
         let dailyBriefing = try loadDailyBriefing(db)
+        let speakerTurns = try loadSpeakerTurns(db, limit: 600)
+        let bookmarks = try loadSessionBookmarks(db, limit: 300)
         let outboxCount = try queryScalarInt(db, "SELECT COUNT(*) FROM remote_mutation_outbox;")
         let totalClips = try queryScalarInt(db, "SELECT COUNT(*) FROM synced_segments;")
         let pendingAsr = try queryScalarInt(db, "SELECT COUNT(*) FROM synced_segments WHERE asrStatusName IN ('PENDING', 'PROCESSING');")
@@ -496,7 +534,9 @@ public actor SovereignMirrorStore {
             people: people,
             companies: companies,
             relationships: relationships,
-            dailyBriefing: dailyBriefing
+            dailyBriefing: dailyBriefing,
+            speakerTurns: speakerTurns,
+            bookmarks: bookmarks
         )
     }
 
@@ -716,6 +756,187 @@ public actor SovereignMirrorStore {
                 sqlite3_bind_int64($0, 3, now)
                 Self.bindText($0, 4, id)
             }
+        case .promoteMemoryToTask:
+            guard let memId = payload.memoryId else { return }
+            let taskId = payload.taskId ?? "local-task-\(payload.mutationId)"
+            let prio = max(0, min(2, payload.priority ?? 1))
+            var memTitle = payload.title ?? ""
+            var memContent = payload.content ?? ""
+            var srcTrId = "promoted_\(memId)"
+            if memTitle.isEmpty {
+                try queryRows(db, "SELECT title, content, sourceTranscriptId FROM memory_items WHERE memoryId = ? LIMIT 1;") {
+                    Self.bindText($0, 1, memId)
+                } onRow: { stmt in
+                    memTitle = Self.colText(stmt, 0)
+                    memContent = Self.colText(stmt, 1)
+                    srcTrId = Self.colText(stmt, 2)
+                }
+            }
+            guard !memTitle.isEmpty else { return }
+            try runStatement(
+                db,
+                """
+                INSERT OR REPLACE INTO task_reminders
+                (taskId, memoryId, sourceTranscriptId, title, notes, dueAtMs, dueLabel, statusName, createdAtMs, priority)
+                VALUES (?, ?, ?, ?, ?, NULL, ?, 'OPEN', ?, ?);
+                """
+            ) { stmt in
+                Self.bindText(stmt, 1, taskId)
+                Self.bindText(stmt, 2, memId)
+                Self.bindText(stmt, 3, srcTrId)
+                Self.bindText(stmt, 4, memTitle)
+                Self.bindText(stmt, 5, memContent)
+                Self.bindOptionalText(stmt, 6, payload.dueLabel)
+                sqlite3_bind_int64(stmt, 7, now)
+                sqlite3_bind_int(stmt, 8, Int32(prio))
+            }
+        case .addSessionBookmark:
+            guard let sessionId = payload.sessionId else { return }
+            let bookmarkId = payload.entityId ?? "local-bm-\(payload.mutationId)"
+            let ts = payload.timestampMs ?? now
+            let label = (payload.title ?? "Highlight").trimmingCharacters(in: .whitespacesAndNewlines)
+            let note = payload.content ?? ""
+            var startMs: Int64 = ts
+            try queryRows(db, "SELECT COALESCE(NULLIF(startTimestampMs, 0), createdAtMs) FROM conversation_sessions WHERE sessionId = ? LIMIT 1;") {
+                Self.bindText($0, 1, sessionId)
+            } onRow: { stmt in
+                let found = sqlite3_column_int64(stmt, 0)
+                if found > 0 { startMs = found }
+            }
+            let relMs = max(0, ts - startMs)
+            try runStatement(
+                db,
+                """
+                INSERT OR REPLACE INTO session_bookmarks
+                (bookmarkId, sessionId, timestampMs, relativeMs, label, note, createdAtMs)
+                VALUES (?, ?, ?, ?, ?, ?, ?);
+                """
+            ) { stmt in
+                Self.bindText(stmt, 1, bookmarkId)
+                Self.bindText(stmt, 2, sessionId)
+                sqlite3_bind_int64(stmt, 3, ts)
+                sqlite3_bind_int64(stmt, 4, relMs)
+                Self.bindText(stmt, 5, label.isEmpty ? "Highlight" : label)
+                Self.bindText(stmt, 6, note)
+                sqlite3_bind_int64(stmt, 7, now)
+            }
+        case .editTranscriptText:
+            guard let transcriptId = payload.transcriptId else { return }
+            let newText = (payload.content ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !newText.isEmpty else { return }
+            var lang = "en"
+            var segId = payload.segmentId ?? ""
+            try queryRows(db, "SELECT language, segmentId FROM transcripts WHERE transcriptId = ? LIMIT 1;") {
+                Self.bindText($0, 1, transcriptId)
+            } onRow: { stmt in
+                lang = Self.colText(stmt, 0)
+                if segId.isEmpty { segId = Self.colText(stmt, 1) }
+            }
+            try runStatement(db, "UPDATE transcripts SET text = ? WHERE transcriptId = ?;") {
+                Self.bindText($0, 1, newText)
+                Self.bindText($0, 2, transcriptId)
+            }
+            try syncTranscriptFtsLocked(db, transcriptId: transcriptId, text: newText, language: lang)
+            if !segId.isEmpty {
+                try runStatement(db, "UPDATE speaker_turns SET text = ?, isUserCorrected = 1 WHERE segmentId = ?;") {
+                    Self.bindText($0, 1, newText)
+                    Self.bindText($0, 2, segId)
+                }
+            }
+        case .updateCommitmentOwner:
+            guard let id = payload.entityId else { return }
+            let owner = (payload.ownerName ?? payload.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !owner.isEmpty else { return }
+            try runStatement(
+                db,
+                """
+                UPDATE commitments
+                SET ownerName = ?, ownerRoleName = COALESCE(?, ownerRoleName), verificationStatusName = 'USER_VERIFIED', updatedAtMs = ?
+                WHERE commitmentId = ?;
+                """
+            ) {
+                Self.bindText($0, 1, owner)
+                Self.bindOptionalText($0, 2, payload.statusName)
+                sqlite3_bind_int64($0, 3, now)
+                Self.bindText($0, 4, id)
+            }
+        case .renameSpeakerCluster:
+            guard let sessionId = payload.sessionId else { return }
+            let newName = (payload.ownerName ?? payload.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !newName.isEmpty else { return }
+            var oldLabel = payload.speakerLabel ?? ""
+            if oldLabel.isEmpty, let turnId = payload.turnId {
+                try queryRows(db, "SELECT speakerLabel FROM speaker_turns WHERE turnId = ? LIMIT 1;") {
+                    Self.bindText($0, 1, turnId)
+                } onRow: { stmt in
+                    oldLabel = Self.colText(stmt, 0)
+                }
+            }
+            guard !oldLabel.isEmpty else { return }
+            try runStatement(
+                db,
+                "UPDATE speaker_turns SET speakerDisplayName = ?, isUserCorrected = 1 WHERE sessionId = ? AND (speakerLabel = ? OR speakerDisplayName = ?);"
+            ) {
+                Self.bindText($0, 1, newName)
+                Self.bindText($0, 2, sessionId)
+                Self.bindText($0, 3, oldLabel)
+                Self.bindText($0, 4, oldLabel)
+            }
+            try runStatement(
+                db,
+                "UPDATE transcripts SET speakerLabel = ? WHERE sessionId = ? AND speakerLabel = ?;"
+            ) {
+                Self.bindText($0, 1, newName)
+                Self.bindText($0, 2, sessionId)
+                Self.bindText($0, 3, oldLabel)
+            }
+            try runStatement(
+                db,
+                "UPDATE commitments SET ownerName = ?, updatedAtMs = ? WHERE sessionId = ? AND ownerName = ?;"
+            ) {
+                Self.bindText($0, 1, newName)
+                sqlite3_bind_int64($0, 2, now)
+                Self.bindText($0, 3, sessionId)
+                Self.bindText($0, 4, oldLabel)
+            }
+            try runStatement(
+                db,
+                "UPDATE decisions SET ownerName = ?, updatedAtMs = ? WHERE sessionId = ? AND ownerName = ?;"
+            ) {
+                Self.bindText($0, 1, newName)
+                sqlite3_bind_int64($0, 2, now)
+                Self.bindText($0, 3, sessionId)
+                Self.bindText($0, 4, oldLabel)
+            }
+            var summariesToPatch: [(String, String, String, String, String, String)] = []
+            try queryRows(
+                db,
+                "SELECT summaryId, markdownBody, keyDecisionsJson, pendingTasksJson, followUpsJson, tldr FROM summaries WHERE sessionId = ?;"
+            ) {
+                Self.bindText($0, 1, sessionId)
+            } onRow: { stmt in
+                summariesToPatch.append((
+                    Self.colText(stmt, 0),
+                    Self.colText(stmt, 1),
+                    Self.colText(stmt, 2),
+                    Self.colText(stmt, 3),
+                    Self.colText(stmt, 4),
+                    Self.colText(stmt, 5)
+                ))
+            }
+            for row in summariesToPatch {
+                try runStatement(
+                    db,
+                    "UPDATE summaries SET markdownBody = ?, keyDecisionsJson = ?, pendingTasksJson = ?, followUpsJson = ?, tldr = ? WHERE summaryId = ?;"
+                ) {
+                    Self.bindText($0, 1, row.1.replacingOccurrences(of: oldLabel, with: newName))
+                    Self.bindText($0, 2, row.2.replacingOccurrences(of: oldLabel, with: newName))
+                    Self.bindText($0, 3, row.3.replacingOccurrences(of: oldLabel, with: newName))
+                    Self.bindText($0, 4, row.4.replacingOccurrences(of: oldLabel, with: newName))
+                    Self.bindText($0, 5, row.5.replacingOccurrences(of: oldLabel, with: newName))
+                    Self.bindText($0, 6, row.0)
+                }
+            }
         default:
             break
         }
@@ -766,6 +987,17 @@ public actor SovereignMirrorStore {
         }
     }
 
+    public func purgeLocalOptimisticRecords(mutationId: String) throws {
+        guard let db else { throw MirrorStoreError.sqlError("DB closed") }
+        let memId = "local-\(mutationId)"
+        let taskId = "local-task-\(mutationId)"
+        let bmId = "local-bm-\(mutationId)"
+        try runStatement(db, "DELETE FROM memory_items_fts WHERE memoryId = ?;") { Self.bindText($0, 1, memId) }
+        try runStatement(db, "DELETE FROM memory_items WHERE memoryId = ?;") { Self.bindText($0, 1, memId) }
+        try runStatement(db, "DELETE FROM task_reminders WHERE taskId = ?;") { Self.bindText($0, 1, taskId) }
+        try runStatement(db, "DELETE FROM session_bookmarks WHERE bookmarkId = ?;") { Self.bindText($0, 1, bmId) }
+    }
+
     public func recordOutboxError(mutationId: String, error: String?) throws {
         guard let db else { throw MirrorStoreError.sqlError("DB closed") }
         try runStatement(db, "UPDATE remote_mutation_outbox SET retryCount = retryCount + 1, lastError = ? WHERE mutationId = ?;") {
@@ -812,6 +1044,8 @@ public actor SovereignMirrorStore {
         try Self.execRaw(db, "DELETE FROM companies;")
         try Self.execRaw(db, "DELETE FROM relationships;")
         try Self.execRaw(db, "DELETE FROM daily_briefing_cache;")
+        try Self.execRaw(db, "DELETE FROM speaker_turns;")
+        try Self.execRaw(db, "DELETE FROM session_bookmarks;")
         try Self.execRaw(db, "DELETE FROM sync_metadata;")
     }
 
@@ -980,7 +1214,8 @@ public actor SovereignMirrorStore {
             db,
             """
             SELECT summaryId, summaryTypeName, title, periodStartMs, periodEndMs, sessionId,
-                   markdownBody, keyDecisionsJson, pendingTasksJson, followUpsJson, sourceTranscriptIdsJson, createdAtMs
+                   markdownBody, keyDecisionsJson, pendingTasksJson, followUpsJson, sourceTranscriptIdsJson, createdAtMs,
+                   tldr, templateKey
             FROM summaries ORDER BY periodEndMs DESC, createdAtMs DESC LIMIT ?;
             """
         ) { sqlite3_bind_int($0, 1, Int32(limit)) } onRow: { stmt in
@@ -997,7 +1232,9 @@ public actor SovereignMirrorStore {
                     pendingTasksJson: Self.colText(stmt, 8),
                     followUpsJson: Self.colText(stmt, 9),
                     sourceTranscriptIdsJson: Self.colText(stmt, 10),
-                    createdAtMs: sqlite3_column_int64(stmt, 11)
+                    createdAtMs: sqlite3_column_int64(stmt, 11),
+                    tldr: Self.colText(stmt, 12),
+                    templateKey: Self.colText(stmt, 13)
                 )
             )
         }
@@ -1184,8 +1421,35 @@ public actor SovereignMirrorStore {
             pendingTasksJson TEXT NOT NULL,
             followUpsJson TEXT NOT NULL,
             sourceTranscriptIdsJson TEXT NOT NULL,
+            createdAtMs INTEGER NOT NULL,
+            tldr TEXT NOT NULL DEFAULT '',
+            templateKey TEXT NOT NULL DEFAULT 'EXECUTIVE_BRIEF'
+        );
+        CREATE TABLE IF NOT EXISTS speaker_turns (
+            turnId TEXT PRIMARY KEY NOT NULL,
+            sessionId TEXT NOT NULL,
+            segmentId TEXT,
+            speakerLabel TEXT NOT NULL,
+            speakerDisplayName TEXT NOT NULL,
+            speakerProfileId TEXT,
+            text TEXT NOT NULL,
+            startTimeMs INTEGER NOT NULL,
+            endTimeMs INTEGER NOT NULL,
+            confidence REAL NOT NULL,
+            sequenceIndex INTEGER NOT NULL,
+            isUserCorrected INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_turn_session_seq ON speaker_turns(sessionId, sequenceIndex);
+        CREATE TABLE IF NOT EXISTS session_bookmarks (
+            bookmarkId TEXT PRIMARY KEY NOT NULL,
+            sessionId TEXT NOT NULL,
+            timestampMs INTEGER NOT NULL,
+            relativeMs INTEGER NOT NULL,
+            label TEXT NOT NULL,
+            note TEXT NOT NULL,
             createdAtMs INTEGER NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS idx_bm_session ON session_bookmarks(sessionId, timestampMs);
         CREATE TABLE IF NOT EXISTS ask_ai_audit (
             queryId TEXT PRIMARY KEY NOT NULL,
             question TEXT NOT NULL,
@@ -1214,7 +1478,15 @@ public actor SovereignMirrorStore {
             diarizationStatusName TEXT NOT NULL,
             diarizationNote TEXT NOT NULL,
             createdAtMs INTEGER NOT NULL,
-            updatedAtMs INTEGER NOT NULL
+            updatedAtMs INTEGER NOT NULL,
+            captureDeviceName TEXT NOT NULL DEFAULT 'ANDROID',
+            sourceDeviceId TEXT NOT NULL DEFAULT 'sovereign_local',
+            recordingStateName TEXT NOT NULL DEFAULT 'COMPLETED',
+            transferStateName TEXT NOT NULL DEFAULT 'NOT_APPLICABLE',
+            processingStateName TEXT NOT NULL DEFAULT 'COMPLETED',
+            startTimestampMs INTEGER NOT NULL DEFAULT 0,
+            endTimestampMs INTEGER,
+            userContext TEXT NOT NULL DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS commitments (
             commitmentId TEXT PRIMARY KEY NOT NULL,
@@ -1358,6 +1630,33 @@ public actor SovereignMirrorStore {
         );
         """
         try execRaw(db, ddl)
+        try addColumnIfMissing(db, table: "summaries", column: "tldr", definition: "TEXT NOT NULL DEFAULT ''")
+        try addColumnIfMissing(db, table: "summaries", column: "templateKey", definition: "TEXT NOT NULL DEFAULT 'EXECUTIVE_BRIEF'")
+        try addColumnIfMissing(db, table: "conversation_sessions", column: "captureDeviceName", definition: "TEXT NOT NULL DEFAULT 'ANDROID'")
+        try addColumnIfMissing(db, table: "conversation_sessions", column: "sourceDeviceId", definition: "TEXT NOT NULL DEFAULT 'sovereign_local'")
+        try addColumnIfMissing(db, table: "conversation_sessions", column: "recordingStateName", definition: "TEXT NOT NULL DEFAULT 'COMPLETED'")
+        try addColumnIfMissing(db, table: "conversation_sessions", column: "transferStateName", definition: "TEXT NOT NULL DEFAULT 'NOT_APPLICABLE'")
+        try addColumnIfMissing(db, table: "conversation_sessions", column: "processingStateName", definition: "TEXT NOT NULL DEFAULT 'COMPLETED'")
+        try addColumnIfMissing(db, table: "conversation_sessions", column: "startTimestampMs", definition: "INTEGER NOT NULL DEFAULT 0")
+        try addColumnIfMissing(db, table: "conversation_sessions", column: "endTimestampMs", definition: "INTEGER")
+        try addColumnIfMissing(db, table: "conversation_sessions", column: "userContext", definition: "TEXT NOT NULL DEFAULT ''")
+    }
+
+    private static func addColumnIfMissing(_ db: OpaquePointer?, table: String, column: String, definition: String) throws {
+        guard let db else { return }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "PRAGMA table_info(\(table));", -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
+        var existing = false
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let cName = sqlite3_column_text(stmt, 1), String(cString: cName) == column {
+                existing = true
+                break
+            }
+        }
+        sqlite3_finalize(stmt)
+        if !existing {
+            try execRaw(db, "ALTER TABLE \(table) ADD COLUMN \(column) \(definition);")
+        }
     }
 
     // MARK: - Executive Intelligence Mirror Helpers
@@ -1386,8 +1685,10 @@ public actor SovereignMirrorStore {
                 """
                 INSERT OR REPLACE INTO conversation_sessions
                 (sessionId, captureModeName, title, category, participantsCsv, consentConfirmed,
-                 preserveAudio, summaryId, diarizationStatusName, diarizationNote, createdAtMs, updatedAtMs)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                 preserveAudio, summaryId, diarizationStatusName, diarizationNote, createdAtMs, updatedAtMs,
+                 captureDeviceName, sourceDeviceId, recordingStateName, transferStateName, processingStateName,
+                 startTimestampMs, endTimestampMs, userContext)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """
             ) { stmt in
                 Self.bindText(stmt, 1, cs.sessionId)
@@ -1402,6 +1703,14 @@ public actor SovereignMirrorStore {
                 Self.bindText(stmt, 10, cs.diarizationNote)
                 sqlite3_bind_int64(stmt, 11, cs.createdAtMs)
                 sqlite3_bind_int64(stmt, 12, cs.updatedAtMs)
+                Self.bindText(stmt, 13, cs.captureDeviceName)
+                Self.bindText(stmt, 14, cs.sourceDeviceId)
+                Self.bindText(stmt, 15, cs.recordingStateName)
+                Self.bindText(stmt, 16, cs.transferStateName)
+                Self.bindText(stmt, 17, cs.processingStateName)
+                sqlite3_bind_int64(stmt, 18, cs.startTimestampMs)
+                Self.bindOptionalInt64(stmt, 19, cs.endTimestampMs)
+                Self.bindText(stmt, 20, cs.userContext)
             }
         }
         for c in bundle.commitments {
@@ -1635,6 +1944,48 @@ public actor SovereignMirrorStore {
                 sqlite3_bind_int64(stmt, 2, brief.generatedAtMs)
             }
         }
+        for t in bundle.speakerTurns {
+            try runStatement(
+                db,
+                """
+                INSERT OR REPLACE INTO speaker_turns
+                (turnId, sessionId, segmentId, speakerLabel, speakerDisplayName, speakerProfileId, text,
+                 startTimeMs, endTimeMs, confidence, sequenceIndex, isUserCorrected)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """
+            ) { stmt in
+                Self.bindText(stmt, 1, t.turnId)
+                Self.bindText(stmt, 2, t.sessionId)
+                Self.bindOptionalText(stmt, 3, t.segmentId)
+                Self.bindText(stmt, 4, t.speakerLabel)
+                Self.bindText(stmt, 5, t.speakerDisplayName)
+                Self.bindOptionalText(stmt, 6, t.speakerProfileId)
+                Self.bindText(stmt, 7, t.text)
+                sqlite3_bind_int64(stmt, 8, t.startTimeMs)
+                sqlite3_bind_int64(stmt, 9, t.endTimeMs)
+                sqlite3_bind_double(stmt, 10, Double(t.confidence))
+                sqlite3_bind_int(stmt, 11, Int32(t.sequenceIndex))
+                sqlite3_bind_int(stmt, 12, t.isUserCorrected ? 1 : 0)
+            }
+        }
+        for bm in bundle.bookmarks {
+            try runStatement(
+                db,
+                """
+                INSERT OR REPLACE INTO session_bookmarks
+                (bookmarkId, sessionId, timestampMs, relativeMs, label, note, createdAtMs)
+                VALUES (?, ?, ?, ?, ?, ?, ?);
+                """
+            ) { stmt in
+                Self.bindText(stmt, 1, bm.bookmarkId)
+                Self.bindText(stmt, 2, bm.sessionId)
+                sqlite3_bind_int64(stmt, 3, bm.timestampMs)
+                sqlite3_bind_int64(stmt, 4, bm.relativeMs)
+                Self.bindText(stmt, 5, bm.label)
+                Self.bindText(stmt, 6, bm.note)
+                sqlite3_bind_int64(stmt, 7, bm.createdAtMs)
+            }
+        }
     }
 
     private func loadConversationSessions(_ db: OpaquePointer, limit: Int) throws -> [RemoteConversationSessionDto] {
@@ -1643,7 +1994,9 @@ public actor SovereignMirrorStore {
             db,
             """
             SELECT sessionId, captureModeName, title, category, participantsCsv, consentConfirmed,
-                   preserveAudio, summaryId, diarizationStatusName, diarizationNote, createdAtMs, updatedAtMs
+                   preserveAudio, summaryId, diarizationStatusName, diarizationNote, createdAtMs, updatedAtMs,
+                   captureDeviceName, sourceDeviceId, recordingStateName, transferStateName, processingStateName,
+                   startTimestampMs, endTimestampMs, userContext
             FROM conversation_sessions ORDER BY updatedAtMs DESC LIMIT ?;
             """
         ) { sqlite3_bind_int($0, 1, Int32(limit)) } onRow: { stmt in
@@ -1660,7 +2013,15 @@ public actor SovereignMirrorStore {
                     diarizationStatusName: Self.colText(stmt, 8),
                     diarizationNote: Self.colText(stmt, 9),
                     createdAtMs: sqlite3_column_int64(stmt, 10),
-                    updatedAtMs: sqlite3_column_int64(stmt, 11)
+                    updatedAtMs: sqlite3_column_int64(stmt, 11),
+                    captureDeviceName: Self.colText(stmt, 12),
+                    sourceDeviceId: Self.colText(stmt, 13),
+                    recordingStateName: Self.colText(stmt, 14),
+                    transferStateName: Self.colText(stmt, 15),
+                    processingStateName: Self.colText(stmt, 16),
+                    startTimestampMs: sqlite3_column_int64(stmt, 17),
+                    endTimestampMs: Self.colOptionalInt64(stmt, 18),
+                    userContext: Self.colText(stmt, 19)
                 )
             )
         }
@@ -1949,6 +2310,108 @@ public actor SovereignMirrorStore {
         }
         guard let rawJson, let data = rawJson.data(using: .utf8) else { return nil }
         return try? JSONDecoder().decode(RemoteDailyBriefingDto.self, from: data)
+    }
+
+    private func loadSpeakerTurns(_ db: OpaquePointer, limit: Int) throws -> [RemoteSpeakerTurnDto] {
+        var list: [RemoteSpeakerTurnDto] = []
+        try queryRows(
+            db,
+            """
+            SELECT turnId, sessionId, segmentId, speakerLabel, speakerDisplayName, speakerProfileId,
+                   text, startTimeMs, endTimeMs, confidence, sequenceIndex, isUserCorrected
+            FROM speaker_turns ORDER BY startTimeMs ASC, sequenceIndex ASC LIMIT ?;
+            """
+        ) { sqlite3_bind_int($0, 1, Int32(limit)) } onRow: { stmt in
+            list.append(
+                RemoteSpeakerTurnDto(
+                    turnId: Self.colText(stmt, 0),
+                    sessionId: Self.colText(stmt, 1),
+                    segmentId: Self.colOptionalText(stmt, 2),
+                    speakerLabel: Self.colText(stmt, 3),
+                    speakerDisplayName: Self.colText(stmt, 4),
+                    speakerProfileId: Self.colOptionalText(stmt, 5),
+                    text: Self.colText(stmt, 6),
+                    startTimeMs: sqlite3_column_int64(stmt, 7),
+                    endTimeMs: sqlite3_column_int64(stmt, 8),
+                    confidence: Float(sqlite3_column_double(stmt, 9)),
+                    sequenceIndex: Int(sqlite3_column_int(stmt, 10)),
+                    isUserCorrected: sqlite3_column_int(stmt, 11) != 0
+                )
+            )
+        }
+        return list
+    }
+
+    private func loadSessionBookmarks(_ db: OpaquePointer, limit: Int) throws -> [RemoteSessionBookmarkDto] {
+        var list: [RemoteSessionBookmarkDto] = []
+        try queryRows(
+            db,
+            """
+            SELECT bookmarkId, sessionId, timestampMs, relativeMs, label, note, createdAtMs
+            FROM session_bookmarks ORDER BY timestampMs ASC LIMIT ?;
+            """
+        ) { sqlite3_bind_int($0, 1, Int32(limit)) } onRow: { stmt in
+            list.append(
+                RemoteSessionBookmarkDto(
+                    bookmarkId: Self.colText(stmt, 0),
+                    sessionId: Self.colText(stmt, 1),
+                    timestampMs: sqlite3_column_int64(stmt, 2),
+                    relativeMs: sqlite3_column_int64(stmt, 3),
+                    label: Self.colText(stmt, 4),
+                    note: Self.colText(stmt, 5),
+                    createdAtMs: sqlite3_column_int64(stmt, 6)
+                )
+            )
+        }
+        return list
+    }
+
+    public func transcriptSnippet(transcriptId: String, timestampMs: Int64? = nil, windowRadius: Int = 2) throws -> [RemoteTranscriptDto] {
+        guard let db else { throw MirrorStoreError.sqlError("DB closed") }
+        var anchorSessionId: String?
+        var anchorStartMs: Int64 = timestampMs ?? 0
+        try queryRows(db, "SELECT sessionId, startTimeMs FROM transcripts WHERE transcriptId = ? LIMIT 1;") {
+            Self.bindText($0, 1, transcriptId)
+        } onRow: { stmt in
+            anchorSessionId = Self.colText(stmt, 0)
+            if timestampMs == nil { anchorStartMs = sqlite3_column_int64(stmt, 1) }
+        }
+        guard let sessionId = anchorSessionId else { return [] }
+        var allForSession: [RemoteTranscriptDto] = []
+        try queryRows(
+            db,
+            """
+            SELECT transcriptId, segmentId, sessionId, text, language, startTimeMs, endTimeMs,
+                   confidence, speakerLabel, asrProvider, createdAtMs, memoryExtractionStatusName
+            FROM transcripts WHERE sessionId = ? ORDER BY startTimeMs ASC;
+            """
+        ) {
+            Self.bindText($0, 1, sessionId)
+        } onRow: { stmt in
+            allForSession.append(
+                RemoteTranscriptDto(
+                    transcriptId: Self.colText(stmt, 0),
+                    segmentId: Self.colText(stmt, 1),
+                    sessionId: Self.colText(stmt, 2),
+                    text: Self.colText(stmt, 3),
+                    language: Self.colText(stmt, 4),
+                    startTimeMs: sqlite3_column_int64(stmt, 5),
+                    endTimeMs: sqlite3_column_int64(stmt, 6),
+                    confidence: Float(sqlite3_column_double(stmt, 7)),
+                    speakerLabel: Self.colOptionalText(stmt, 8),
+                    asrProvider: Self.colText(stmt, 9),
+                    createdAtMs: sqlite3_column_int64(stmt, 10),
+                    memoryExtractionStatusName: Self.colText(stmt, 11)
+                )
+            )
+        }
+        guard let idx = allForSession.firstIndex(where: { $0.transcriptId == transcriptId })
+            ?? allForSession.firstIndex(where: { $0.startTimeMs >= anchorStartMs }) else {
+            return Array(allForSession.prefix(max(1, windowRadius * 2 + 1)))
+        }
+        let lower = max(0, idx - windowRadius)
+        let upper = min(allForSession.count, idx + windowRadius + 1)
+        return Array(allForSession[lower..<upper])
     }
 
     private static func buildFts5PrefixQuery(_ raw: String) -> String {

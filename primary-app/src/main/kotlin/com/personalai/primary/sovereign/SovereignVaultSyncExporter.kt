@@ -1,6 +1,7 @@
 package com.personalai.primary.sovereign
 
 import com.personalai.primary.data.db.CaptureMode
+import com.personalai.primary.data.db.CommitmentOwnerRole
 import com.personalai.primary.data.db.CommitmentStatus
 import com.personalai.primary.data.db.DecisionAttributionType
 import com.personalai.primary.data.db.DecisionStatus
@@ -9,14 +10,19 @@ import com.personalai.primary.data.db.ExecutiveIntelligenceDao
 import com.personalai.primary.data.db.MemoryCategory
 import com.personalai.primary.data.db.MemoryDao
 import com.personalai.primary.data.db.OpportunityStage
+import com.personalai.primary.data.db.SessionBookmarkDao
+import com.personalai.primary.data.db.SessionBookmarkEntity
 import com.personalai.primary.data.db.SovereignCommandDedupeEntity
 import com.personalai.primary.data.db.SovereignSyncDao
+import com.personalai.primary.data.db.SpeakerMatchState
+import com.personalai.primary.data.db.SpeakerMeetingDao
 import com.personalai.primary.data.db.TaskReminderStatus
 import com.personalai.primary.data.db.VaultTombstoneEntity
 import com.personalai.primary.data.db.VerificationStatus
 import com.personalai.primary.executive.DailyExecutiveBriefingEngine
 import com.personalai.primary.executive.ExecutiveExtractionEngine
 import com.personalai.primary.memory.MemoryCoordinator
+import com.personalai.primary.speaker.MeetingIntelligenceCoordinator
 import com.personalai.protocol.AcknowledgementPayload
 import com.personalai.protocol.CachedCommandOutcome
 import com.personalai.protocol.CommandDedupeStore
@@ -37,15 +43,19 @@ import com.personalai.protocol.RemotePersonDto
 import com.personalai.protocol.RemoteRelationshipDto
 import com.personalai.protocol.RemoteRiskDto
 import com.personalai.protocol.RemoteSegmentDto
+import com.personalai.protocol.RemoteSessionBookmarkDto
 import com.personalai.protocol.RemoteSessionDto
+import com.personalai.protocol.RemoteSpeakerTurnDto
 import com.personalai.protocol.RemoteSummaryDto
 import com.personalai.protocol.RemoteTaskDto
 import com.personalai.protocol.RemoteTombstoneDto
 import com.personalai.protocol.RemoteTranscriptDto
 import com.personalai.protocol.SovereignMutationType
 import com.personalai.protocol.SovereignSyncDeltaBundle
+import com.personalai.protocol.SovereignSyncTier
 import com.personalai.protocol.SovereignVaultMutationPayload
 import com.personalai.protocol.SovereignVaultRevisionPayload
+import java.util.UUID
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -71,7 +81,10 @@ class SovereignVaultSyncExporter @Inject constructor(
     private val memoryCoordinator: MemoryCoordinator,
     private val executiveDao: ExecutiveIntelligenceDao,
     private val executiveGraphDao: ExecutiveGraphDao,
-    private val extractionEngine: ExecutiveExtractionEngine
+    private val extractionEngine: ExecutiveExtractionEngine,
+    private val sessionBookmarkDao: SessionBookmarkDao,
+    private val speakerMeetingDao: SpeakerMeetingDao,
+    private val meetingIntelligence: dagger.Lazy<MeetingIntelligenceCoordinator>
 ) {
     private val _vaultRevisionEvents = MutableSharedFlow<SovereignVaultRevisionPayload>(extraBufferCapacity = 32)
     val vaultRevisionEvents: SharedFlow<SovereignVaultRevisionPayload> = _vaultRevisionEvents.asSharedFlow()
@@ -115,43 +128,74 @@ class SovereignVaultSyncExporter @Inject constructor(
 
     suspend fun exportDelta(
         sinceRevision: Long,
-        sinceTimestampMs: Long
+        sinceTimestampMs: Long,
+        syncTier: SovereignSyncTier = SovereignSyncTier.FULL,
+        targetSessionId: String? = null
     ): SovereignSyncDeltaBundle {
         val latestRev = sovereignSettingsRepo.getVaultRevision()
         val now = System.currentTimeMillis()
         val full = sinceRevision <= 0L || sinceTimestampMs <= 0L
         val safeSinceMs = (sinceTimestampMs - 5_000L).coerceAtLeast(0L)
 
-        val sessions = if (full) {
+        val includeTier1 = syncTier != SovereignSyncTier.TIER2_TRANSCRIPTS
+        val includeTier2 = syncTier != SovereignSyncTier.TIER1_EXEC
+
+        val sessions = if (!includeTier1) emptyList() else if (full) {
             sovereignSyncDao.getRecentSessions(300)
         } else {
             sovereignSyncDao.getSessionsSince(safeSinceMs, 150)
         }
 
-        // Always include the latest 60 segments on incremental syncs so in-place asrStatus /
-        // audioDeleted updates propagate reliably even if syncedAtMs predated safeSinceMs.
-        val segments = if (full) {
+        val segments = if (!includeTier1) emptyList() else if (full) {
             sovereignSyncDao.getRecentSegments(400)
         } else {
             (sovereignSyncDao.getSegmentsSince(safeSinceMs, 200) + sovereignSyncDao.getRecentSegments(60))
                 .distinctBy { it.segmentId }
         }
 
-        val transcripts = if (full) {
+        val allRecentTranscripts = if (full) {
             sovereignSyncDao.getRecentTranscripts(400)
         } else {
             (sovereignSyncDao.getTranscriptsSince(safeSinceMs, 200) + sovereignSyncDao.getRecentTranscripts(60))
                 .distinctBy { it.transcriptId }
         }
+        val transcripts = if (!includeTier2) {
+            emptyList()
+        } else if (!targetSessionId.isNullOrBlank()) {
+            allRecentTranscripts.filter { it.sessionId == targetSessionId }
+        } else {
+            allRecentTranscripts
+        }
 
-        val memories = if (full) {
+        val speakerTurns = if (!includeTier2) {
+            emptyList()
+        } else if (!targetSessionId.isNullOrBlank()) {
+            speakerMeetingDao.getTurnsForSession(targetSessionId)
+        } else if (full) {
+            speakerMeetingDao.getRecentTurns(600)
+        } else {
+            (speakerMeetingDao.getTurnsSince(safeSinceMs, 300) + speakerMeetingDao.getRecentTurns(80))
+                .distinctBy { it.turnId }
+        }
+
+        val bookmarks = if (full) {
+            sessionBookmarkDao.getAllBookmarks(300)
+        } else {
+            sessionBookmarkDao.getBookmarksSince(safeSinceMs, 150)
+        }.let { list ->
+            if (!targetSessionId.isNullOrBlank() && syncTier == SovereignSyncTier.TIER2_TRANSCRIPTS) {
+                list.filter { it.sessionId == targetSessionId }
+            } else list
+        }
+
+        val memories = if (!includeTier1) emptyList() else if (full) {
             sovereignSyncDao.getAllMemories(600)
         } else {
             sovereignSyncDao.getMemoriesSince(safeSinceMs, 300)
         }
 
-        val entities = sovereignSyncDao.getTopEntities(120)
-        val crossRefs = if (memories.isNotEmpty()) {
+        val entities = if (includeTier1) sovereignSyncDao.getTopEntities(120) else emptyList()
+        val crossRefs = if (includeTier1 && memories.isNotEmpty()) {
             memories.chunked(250).flatMap { batch ->
                 sovereignSyncDao.getCrossRefsForMemories(batch.map { it.memoryId })
             }
@@ -159,74 +203,75 @@ class SovereignVaultSyncExporter @Inject constructor(
             emptyList()
         }
 
-        // Tasks & entities are compact (<4 KB GZIP) — sending the active list guarantees in-place
-        // status/priority edits never drift between Sovereign Vault and Primary.
-        val tasks = sovereignSyncDao.getAllTasks(400)
-        val summaries = if (full) {
+        val tasks = if (includeTier1) sovereignSyncDao.getAllTasks(400) else emptyList()
+        val summaries = if (!includeTier1) emptyList() else if (full) {
             sovereignSyncDao.getAllSummaries(80)
         } else {
             sovereignSyncDao.getSummariesSince(safeSinceMs, 40)
         }
-        val askHistory = if (full) {
+        val askHistory = if (!includeTier1) emptyList() else if (full) {
             sovereignSyncDao.getAskHistory(60)
         } else {
             sovereignSyncDao.getAskHistorySince(safeSinceMs, 30)
         }
-        val tombstones = if (full) {
+        val tombstones = if (full || !includeTier1) {
             emptyList()
         } else {
             sovereignSyncDao.getTombstonesSince(sinceRevision)
         }
 
-        // Phases 1-6 Executive Intelligence layer (exported compactly for executive parity on iPhone)
-        val conversationSessions = executiveDao.getRecentConversations(120)
-        val commitments = executiveDao.getAllCommitments(300)
-        val decisions = executiveDao.getAllDecisions(300)
-        val opportunities = executiveDao.getAllOpportunities(200)
-        val risks = executiveDao.getAllRisks(200)
-        val financials = executiveDao.getAllFinancialRecords(200)
-        val openQuestions = executiveDao.getAllOpenQuestions(200)
-        val people = executiveGraphDao.getAllPeople()
-        val companies = executiveGraphDao.getAllCompanies()
-        val relationships = executiveGraphDao.getAllRelationships(300)
-        val evidence = executiveDao.getRecentEvidence(400)
+        val conversationSessions = if (includeTier1) executiveDao.getRecentConversations(120) else emptyList()
+        val commitments = if (includeTier1) executiveDao.getAllCommitments(300) else emptyList()
+        val decisions = if (includeTier1) executiveDao.getAllDecisions(300) else emptyList()
+        val opportunities = if (includeTier1) executiveDao.getAllOpportunities(200) else emptyList()
+        val risks = if (includeTier1) executiveDao.getAllRisks(200) else emptyList()
+        val financials = if (includeTier1) executiveDao.getAllFinancialRecords(200) else emptyList()
+        val openQuestions = if (includeTier1) executiveDao.getAllOpenQuestions(200) else emptyList()
+        val people = if (includeTier1) executiveGraphDao.getAllPeople() else emptyList()
+        val companies = if (includeTier1) executiveGraphDao.getAllCompanies() else emptyList()
+        val relationships = if (includeTier1) executiveGraphDao.getAllRelationships(300) else emptyList()
+        val evidence = if (includeTier1) executiveDao.getRecentEvidence(400) else emptyList()
 
-        val briefingReport = DailyExecutiveBriefingEngine.generateReport(
-            nowMs = now,
-            commitments = commitments,
-            decisions = decisions,
-            opportunities = opportunities,
-            risks = risks,
-            financials = financials,
-            openQuestions = openQuestions,
-            people = people,
-            companies = companies,
-            relationships = relationships,
-            sessions = conversationSessions,
-            evidenceReferences = evidence
-        )
-        val briefingDto = RemoteDailyBriefingDto(
-            generatedAtMs = briefingReport.generatedAtMs,
-            dateLabel = briefingReport.dateLabel,
-            topPriorities = briefingReport.topPriorities.map { p ->
-                RemoteDailyBriefingPriorityDto(
-                    title = p.title,
-                    detail = p.detail,
-                    categoryLabel = p.categoryLabel,
-                    sessionId = p.sessionId,
-                    isUrgent = p.isUrgent
-                )
-            },
-            overdueCount = briefingReport.overdueItems.size,
-            pendingCommitmentsCount = briefingReport.pendingCommitments.size,
-            upcomingDeadlinesCount = briefingReport.upcomingDeadlines.size,
-            unresolvedDecisionsCount = briefingReport.unresolvedDecisions.size,
-            followUpPeopleCount = briefingReport.peopleRequiringFollowUp.size,
-            activeOpportunitiesCount = briefingReport.newOpportunities.size,
-            emergingRisksCount = briefingReport.emergingRisks.size,
-            recentMeetingsCount = briefingReport.recentMeetings.size,
-            markdownBody = briefingReport.markdownBody
-        )
+        val briefingDto = if (includeTier1) {
+            val briefingReport = DailyExecutiveBriefingEngine.generateReport(
+                nowMs = now,
+                commitments = commitments,
+                decisions = decisions,
+                opportunities = opportunities,
+                risks = risks,
+                financials = financials,
+                openQuestions = openQuestions,
+                people = people,
+                companies = companies,
+                relationships = relationships,
+                sessions = conversationSessions,
+                evidenceReferences = evidence
+            )
+            RemoteDailyBriefingDto(
+                generatedAtMs = briefingReport.generatedAtMs,
+                dateLabel = briefingReport.dateLabel,
+                topPriorities = briefingReport.topPriorities.map { p ->
+                    RemoteDailyBriefingPriorityDto(
+                        title = p.title,
+                        detail = p.detail,
+                        categoryLabel = p.categoryLabel,
+                        sessionId = p.sessionId,
+                        isUrgent = p.isUrgent
+                    )
+                },
+                overdueCount = briefingReport.overdueItems.size,
+                pendingCommitmentsCount = briefingReport.pendingCommitments.size,
+                upcomingDeadlinesCount = briefingReport.upcomingDeadlines.size,
+                unresolvedDecisionsCount = briefingReport.unresolvedDecisions.size,
+                followUpPeopleCount = briefingReport.peopleRequiringFollowUp.size,
+                activeOpportunitiesCount = briefingReport.newOpportunities.size,
+                emergingRisksCount = briefingReport.emergingRisks.size,
+                recentMeetingsCount = briefingReport.recentMeetings.size,
+                markdownBody = briefingReport.markdownBody
+            )
+        } else null
+
+        val hasMoreTranscripts = syncTier == SovereignSyncTier.TIER1_EXEC && allRecentTranscripts.isNotEmpty()
 
         return SovereignSyncDeltaBundle(
             latestRevision = latestRev,
@@ -334,7 +379,9 @@ class SovereignVaultSyncExporter @Inject constructor(
                     pendingTasksJson = it.pendingTasksJson,
                     followUpsJson = it.followUpsJson,
                     sourceTranscriptIdsJson = it.sourceTranscriptIdsJson,
-                    createdAtMs = it.createdAtMs
+                    createdAtMs = it.createdAtMs,
+                    tldr = it.tldr,
+                    templateKey = it.templateKey
                 )
             },
             askHistory = askHistory.map {
@@ -530,7 +577,36 @@ class SovereignVaultSyncExporter @Inject constructor(
                     updatedAtMs = it.updatedAtMs
                 )
             },
-            dailyBriefing = briefingDto
+            dailyBriefing = briefingDto,
+            syncTier = syncTier,
+            hasMoreTranscripts = hasMoreTranscripts,
+            speakerTurns = speakerTurns.mapIndexed { idx, turn ->
+                RemoteSpeakerTurnDto(
+                    turnId = turn.turnId,
+                    sessionId = turn.sessionId,
+                    segmentId = turn.segmentId,
+                    speakerLabel = turn.clusterSpeakerId,
+                    speakerDisplayName = turn.matchedDisplayName ?: turn.clusterSpeakerId,
+                    speakerProfileId = turn.matchedProfileId,
+                    text = turn.text,
+                    startTimeMs = turn.startTimeMs,
+                    endTimeMs = turn.endTimeMs,
+                    confidence = turn.matchConfidence,
+                    sequenceIndex = idx,
+                    isUserCorrected = turn.isManuallyCorrected || turn.matchState == SpeakerMatchState.IDENTIFIED
+                )
+            },
+            bookmarks = bookmarks.map { bm ->
+                RemoteSessionBookmarkDto(
+                    bookmarkId = bm.bookmarkId,
+                    sessionId = bm.sessionId,
+                    timestampMs = bm.timestampMs,
+                    relativeMs = bm.relativeMs,
+                    label = bm.label,
+                    note = bm.note,
+                    createdAtMs = bm.createdAtMs
+                )
+            }
         )
     }
 
@@ -728,6 +804,68 @@ class SovereignVaultSyncExporter @Inject constructor(
                 }
                 val rev = notifyVaultMutated("executive_backfill")
                 rev to "Extracted executive intelligence across $processed transcript(s)"
+            }
+            SovereignMutationType.ADD_SESSION_BOOKMARK -> {
+                val sessionId = requireNotNull(req.sessionId) { "sessionId required" }
+                val now = System.currentTimeMillis()
+                val ts = req.timestampMs ?: req.clientTimestampMs.takeIf { it > 0L } ?: now
+                val conv = runCatching { executiveDao.getConversationSession(sessionId) }.getOrNull()
+                val startMs = conv?.startTimestampMs?.takeIf { it > 0L } ?: conv?.createdAtMs ?: ts
+                val bmId = req.entityId ?: "bm-${UUID.randomUUID()}"
+                val entity = SessionBookmarkEntity(
+                    bookmarkId = bmId,
+                    sessionId = sessionId,
+                    timestampMs = ts,
+                    relativeMs = (ts - startMs).coerceAtLeast(0L),
+                    label = req.title?.trim()?.ifBlank { null } ?: "Highlight",
+                    note = req.content?.trim().orEmpty(),
+                    createdAtMs = now
+                )
+                sessionBookmarkDao.insertBookmark(entity)
+                val rev = notifyVaultMutated("bookmark_added")
+                rev to "Bookmarked key moment"
+            }
+            SovereignMutationType.RENAME_SPEAKER_CLUSTER -> {
+                val sessionId = requireNotNull(req.sessionId) { "sessionId required" }
+                val newName = requireNotNull(req.ownerName ?: req.title) { "new speaker name required" }
+                meetingIntelligence.get().renameSpeakerInSession(
+                    sessionId = sessionId,
+                    turnId = req.turnId,
+                    oldLabel = req.speakerLabel,
+                    newDisplayName = newName,
+                    note = "Renamed via Companion"
+                ).getOrThrow()
+                val rev = notifyVaultMutated("speaker_renamed")
+                rev to "Renamed speaker to $newName"
+            }
+            SovereignMutationType.EDIT_TRANSCRIPT_TEXT -> {
+                val transcriptId = requireNotNull(req.transcriptId) { "transcriptId required" }
+                val newText = requireNotNull(req.content) { "transcript text required" }
+                memoryCoordinator.editTranscriptText(transcriptId, newText).getOrThrow()
+                val rev = notifyVaultMutated("transcript_edited")
+                rev to "Updated transcript text"
+            }
+            SovereignMutationType.UPDATE_COMMITMENT_OWNER -> {
+                val id = requireNotNull(req.entityId) { "commitment entityId required" }
+                val newOwner = requireNotNull(req.ownerName ?: req.title) { "ownerName required" }.trim()
+                val role = when (req.statusName?.uppercase()) {
+                    "SELF", "PRINCIPAL" -> CommitmentOwnerRole.PRINCIPAL
+                    else -> req.statusName?.let { runCatching { CommitmentOwnerRole.valueOf(it) }.getOrNull() }
+                        ?: if (newOwner.equals("Self", ignoreCase = true) || newOwner.equals("Me", ignoreCase = true) || newOwner.equals("Principal", ignoreCase = true)) {
+                            CommitmentOwnerRole.PRINCIPAL
+                        } else {
+                            CommitmentOwnerRole.OTHER
+                        }
+                }
+                executiveDao.updateCommitmentOwner(
+                    commitmentId = id,
+                    ownerName = newOwner,
+                    ownerRole = role,
+                    verificationStatus = VerificationStatus.USER_VERIFIED,
+                    updatedAtMs = System.currentTimeMillis()
+                )
+                val rev = notifyVaultMutated("commitment_owner_updated")
+                rev to "Reassigned commitment to $newOwner"
             }
         }
     }

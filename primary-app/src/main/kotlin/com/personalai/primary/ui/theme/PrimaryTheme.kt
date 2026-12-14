@@ -2,6 +2,7 @@ package com.personalai.primary.ui.theme
 
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
@@ -143,6 +144,57 @@ private val SecondMindTypography = Typography(
 fun PrimaryTheme(content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme = PrimaryColorScheme,
+        typography = SecondMindTypography,
+        content = content
+    )
+}
+
+object SovereignDarkColors {
+    val Obsidian = Color(0xFF0B0D10)
+    val Surface = Color(0xFF14181F)
+    val Card = Color(0xFF1C222C)
+    val Hairline = Color(0xFF28313F)
+    val Ink = Color(0xFFE8ECF2)
+    val Muted = Color(0xFF94A3B8)
+    val EncryptedGreen = Color(0xFF22C55E)
+    val EncryptedGreenBg = Color(0xFF102A1B)
+    val ThermalAmber = Color(0xFFF59E0B)
+    val ThermalAmberBg = Color(0xFF2B210B)
+    val AlertRed = Color(0xFFEF4444)
+    val AlertRedBg = Color(0xFF2E1215)
+    val InfoBlue = Color(0xFF38BDF8)
+    val InfoBlueBg = Color(0xFF0F2636)
+}
+
+private val SovereignDarkColorScheme = darkColorScheme(
+    primary = SovereignDarkColors.InfoBlue,
+    onPrimary = Color(0xFF06131D),
+    primaryContainer = SovereignDarkColors.InfoBlueBg,
+    onPrimaryContainer = SovereignDarkColors.Ink,
+    secondary = SovereignDarkColors.EncryptedGreen,
+    onSecondary = Color(0xFF051A0D),
+    secondaryContainer = SovereignDarkColors.EncryptedGreenBg,
+    onSecondaryContainer = SovereignDarkColors.Ink,
+    tertiary = SovereignDarkColors.ThermalAmber,
+    onTertiary = Color(0xFF1E1402),
+    error = SovereignDarkColors.AlertRed,
+    onError = Color.White,
+    errorContainer = SovereignDarkColors.AlertRedBg,
+    onErrorContainer = Color(0xFFFECACA),
+    background = SovereignDarkColors.Obsidian,
+    onBackground = SovereignDarkColors.Ink,
+    surface = SovereignDarkColors.Surface,
+    onSurface = SovereignDarkColors.Ink,
+    surfaceVariant = SovereignDarkColors.Card,
+    onSurfaceVariant = SovereignDarkColors.Muted,
+    outline = SovereignDarkColors.Hairline,
+    outlineVariant = SovereignDarkColors.Hairline
+)
+
+@Composable
+fun SovereignApplianceTheme(content: @Composable () -> Unit) {
+    MaterialTheme(
+        colorScheme = SovereignDarkColorScheme,
         typography = SecondMindTypography,
         content = content
     )

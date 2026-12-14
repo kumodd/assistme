@@ -16,24 +16,22 @@ public struct AskSunboTab: View {
     @State private var confirmClearHistory: Bool = false
     @FocusState private var composerFocused: Bool
 
-    private let categorizedPrompts: [(String, [String])] = [
-        ("Execution & Commitments", [
-            "What am I supposed to do today?",
-            "Which commitments or follow-ups are pending?"
-        ]),
-        ("Memory & People", [
-            "What happened in my recent meetings?",
-            "Who did I talk to recently?"
-        ]),
-        ("Investment & Financials", [
-            "Which investment opportunities or funding deals were discussed?",
-            "What revenue or valuation figures were mentioned?"
-        ]),
-        ("Strategic & Risks", [
-            "What decisions did I make or postpone?",
-            "What recurring blockers or risks keep coming up?"
-        ])
-    ]
+    private func dynamicContextPrompts() -> [String] {
+        var prompts: [String] = []
+        if let latestSession = controller.snapshot.conversationSessions.first {
+            let title = latestSession.title.isEmpty ? "my latest session" : latestSession.title
+            prompts.append("Summarize key decisions & next steps from \(title)")
+        }
+        let openCommitCount = controller.snapshot.commitments.filter { $0.statusName != "COMPLETED" }.count
+        if openCommitCount > 0 {
+            prompts.append("Which of my \(openCommitCount) open commitments have upcoming deadlines?")
+        }
+        if let risk = controller.snapshot.risks.first {
+            prompts.append("What evidence backs risk: \"\(String(risk.description.prefix(48)))\"?")
+        }
+        prompts.append("What commitments am I waiting on others to finish?")
+        return Array(prompts.prefix(4))
+    }
 
     public init(
         controller: RemoteSovereignController,
@@ -83,15 +81,10 @@ public struct AskSunboTab: View {
                         headerSection
 
                         if !controller.isReady {
-                            MindSurfaceCard(background: SunboPalette.amberSoft, borderColor: SunboPalette.amber.opacity(0.3), padding: 14) {
-                                HStack(spacing: 10) {
-                                    Image(systemName: "antenna.radiowaves.left.and.right.slash")
-                                        .foregroundStyle(SunboPalette.amber)
-                                    Text("Offline — connect to your Sovereign Vault over Bluetooth to ask live questions. Past answers remain readable below.")
-                                        .font(.footnote)
-                                        .foregroundStyle(SunboPalette.inkPrimary)
-                                }
-                            }
+                            InlineOfflineGateBanner(
+                                featureName: "Live Ask Sunbo",
+                                detail: "Past Q&A threads below remain readable offline. Connect to Sovereign Vault over Bluetooth to run local LLM search & inference."
+                            )
                         }
 
                         if hasActiveThread {
@@ -104,7 +97,7 @@ public struct AskSunboTab: View {
                             }
                         }
 
-                        if controller.isAskingRemote {
+                        if controller.isAskingRemote || controller.askPartialInterrupted {
                             AskStreamingAnswerCardView(controller: controller)
                         } else if let latest = controller.latestAskAnswer {
                             latestAnswerCard(latest)
@@ -140,19 +133,20 @@ public struct AskSunboTab: View {
     }
 
     private var headerSection: some View {
-        HStack(alignment: .top) {
-            VStack(alignment: .leading, spacing: 4) {
-                StarEyebrowBadge("Private On-Device Recall")
+        HStack(alignment: .center) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text("Ask Sunbo")
-                    .font(.largeTitle.weight(.bold))
+                    .font(.title.weight(.bold))
                     .foregroundStyle(SunboPalette.inkPrimary)
-                Text("\(controller.snapshot.activeMemories.count) memories • \(controller.insights.openTasksCount) open tasks grounded on Vault")
-                    .font(.footnote)
-                    .foregroundStyle(SunboPalette.inkSecondary)
+                Text("\(controller.snapshot.activeMemories.count) memories • \(controller.insights.openTasksCount) open tasks")
+                    .font(.caption)
+                    .foregroundStyle(SunboPalette.inkMuted)
             }
             Spacer()
             HStack(spacing: 8) {
-                BleStateBadge(state: controller.bleState)
+                Circle()
+                    .fill(controller.isReady ? SunboPalette.emerald : SunboPalette.amber)
+                    .frame(width: 8, height: 8)
                 Button(action: onOpenSettings) {
                     Image(systemName: "gearshape.fill")
                         .font(.subheadline.weight(.semibold))
@@ -201,43 +195,37 @@ public struct AskSunboTab: View {
     }
 
     private var starterPromptsCard: some View {
-        MindSurfaceCard {
-            Text("Executive Chief of Staff Prompts")
+        let contextChips = dynamicContextPrompts()
+        return MindSurfaceCard {
+            Text("Suggested For You")
                 .font(.subheadline.weight(.bold))
                 .foregroundStyle(SunboPalette.inkPrimary)
 
-            VStack(alignment: .leading, spacing: 12) {
-                ForEach(categorizedPrompts, id: \.0) { category, prompts in
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(category.uppercased())
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(SunboPalette.inkMuted)
-                        ForEach(prompts, id: \.self) { prompt in
-                            Button {
-                                questionText = prompt
-                                submitQuestion()
-                            } label: {
-                                HStack {
-                                    Image(systemName: "sparkle")
-                                        .font(.caption)
-                                        .foregroundStyle(SunboPalette.heroCoral)
-                                    Text(prompt)
-                                        .font(.subheadline)
-                                        .foregroundStyle(SunboPalette.inkPrimary)
-                                        .multilineTextAlignment(.leading)
-                                    Spacer()
-                                    Image(systemName: "arrow.up.right")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(SunboPalette.inkMuted)
-                                }
-                                .padding(11)
-                                .background(SunboPalette.surfaceMuted)
-                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(!controller.isReady)
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(contextChips, id: \.self) { prompt in
+                    Button {
+                        questionText = prompt
+                        submitQuestion()
+                    } label: {
+                        HStack {
+                            Image(systemName: "sparkle")
+                                .font(.caption)
+                                .foregroundStyle(SunboPalette.heroCoral)
+                            Text(prompt)
+                                .font(.subheadline)
+                                .foregroundStyle(SunboPalette.inkPrimary)
+                                .multilineTextAlignment(.leading)
+                            Spacer()
+                            Image(systemName: "arrow.up.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(SunboPalette.inkMuted)
                         }
+                        .padding(11)
+                        .background(SunboPalette.surfaceMuted)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
+                    .buttonStyle(.plain)
+                    .disabled(!controller.isReady)
                 }
             }
         }
@@ -247,28 +235,55 @@ public struct AskSunboTab: View {
         let spokenIds = spokenTranscriptIds
         return MindSurfaceCard(borderColor: SunboPalette.linkBlue.opacity(0.35)) {
             HStack {
-                StatusPill(
-                    ans.grounded
-                        ? (ans.detectedIntentLabel ?? "Grounded Answer")
-                        : "Vault Answer",
-                    fg: ans.grounded ? SunboPalette.emerald : SunboPalette.linkBlue,
-                    bg: ans.grounded ? SunboPalette.emeraldSoft : SunboPalette.linkBlueSoft,
-                    systemImage: "checkmark.seal.fill"
-                )
+                Text(ans.grounded ? (ans.detectedIntentLabel ?? "Grounded Answer") : "Vault Answer")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(ans.grounded ? SunboPalette.emerald : SunboPalette.linkBlue)
                 Spacer()
-                if !ans.citedSources.isEmpty {
-                    Text("\(ans.citedSources.count) source(s)")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(SunboPalette.inkMuted)
-                }
-            }
+                HStack(spacing: 12) {
+                    Button {
+                        SunboClipboard.copySensitive("\(ans.question)\n\n\(ans.answer)")
+                        controller.showNotice("Copied answer (auto-expires from clipboard in 60s).")
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(SunboPalette.inkSecondary)
+                    }
+                    .buttonStyle(.plain)
 
-            if !ans.retrievalChannelsUsed.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(ans.retrievalChannelsUsed, id: \.self) { ch in
-                            StatusPill(ch, fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft)
+                    ShareLink(item: "\(ans.question)\n\n\(ans.answer)") {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(SunboPalette.inkSecondary)
+                    }
+                    .buttonStyle(.plain)
+
+                    Menu {
+                        Button {
+                            controller.captureManualMemory(
+                                title: String(ans.question.prefix(58)),
+                                content: ans.answer,
+                                category: "FACT",
+                                pinned: true,
+                                createTask: false
+                            )
+                        } label: {
+                            Label("Save to 2nd Mind", systemImage: "bookmark")
                         }
+                        Button {
+                            controller.createManualTask(
+                                title: String(ans.question.prefix(64)),
+                                notes: String(ans.answer.prefix(260)),
+                                dueLabel: nil,
+                                priority: 1
+                            )
+                            controller.showNotice("Added to Open Tasks.")
+                        } label: {
+                            Label("Create Task", systemImage: "checkmark.circle.badge.plus")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.subheadline)
+                            .foregroundStyle(SunboPalette.inkSecondary)
                     }
                 }
             }
@@ -278,51 +293,6 @@ public struct AskSunboTab: View {
                 .foregroundStyle(SunboPalette.inkPrimary)
 
             MarkdownBlockText(ans.answer)
-
-            // 1-Tap Executive Action Row
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    SoftPillButton("Copy", systemImage: "doc.on.doc") {
-                        UIPasteboard.general.string = "\(ans.question)\n\n\(ans.answer)"
-                        controller.showNotice("Copied answer to clipboard.")
-                    }
-
-                    ShareLink(item: "\(ans.question)\n\n\(ans.answer)") {
-                        HStack(spacing: 5) {
-                            Image(systemName: "square.and.arrow.up")
-                                .font(.caption.weight(.semibold))
-                            Text("Share")
-                                .font(.caption.weight(.bold))
-                        }
-                        .foregroundStyle(SunboPalette.inkPrimary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(SunboPalette.tonalPill)
-                        .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-
-                    SoftPillButton("Save to Vault", systemImage: "bookmark") {
-                        controller.captureManualMemory(
-                            title: String(ans.question.prefix(58)),
-                            content: ans.answer,
-                            category: "FACT",
-                            pinned: true,
-                            createTask: false
-                        )
-                    }
-
-                    SoftPillButton("+ Task", systemImage: "checkmark.circle.badge.plus") {
-                        controller.createManualTask(
-                            title: String(ans.question.prefix(64)),
-                            notes: String(ans.answer.prefix(260)),
-                            dueLabel: nil,
-                            priority: 1
-                        )
-                        controller.showNotice("Added to Open Tasks.")
-                    }
-                }
-            }
 
             if !ans.citedSources.isEmpty {
                 Divider()
@@ -530,8 +500,8 @@ public struct AskSunboTab: View {
                                             composerFocused = true
                                         }
                                         SoftPillButton("Copy", systemImage: "doc.on.doc") {
-                                            UIPasteboard.general.string = "\(item.question)\n\n\(item.answer)"
-                                            controller.showNotice("Copied Q&A.")
+                                            SunboClipboard.copySensitive("\(item.question)\n\n\(item.answer)")
+                                            controller.showNotice("Copied Q&A (expires in 60s).")
                                         }
                                         SoftPillButton("Delete", systemImage: "trash", fg: SunboPalette.heroCoral, bg: SunboPalette.heroCoralSoft, border: nil) {
                                             controller.deleteAskHistoryItem(item.queryId)
@@ -628,26 +598,40 @@ private struct AskStreamingAnswerCardView: View {
     let controller: RemoteSovereignController
 
     var body: some View {
-        MindSurfaceCard(borderColor: SunboPalette.heroCoral.opacity(0.4)) {
+        let stage = controller.askStageLabel ?? "Generating…"
+        MindSurfaceCard(borderColor: (controller.askPartialInterrupted ? SunboPalette.amber : SunboPalette.heroCoral).opacity(0.45)) {
             HStack {
                 HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(SunboPalette.heroCoral)
-                    Text("Synthesizing on Sovereign Vault…")
-                        .font(.footnote.weight(.bold))
-                        .foregroundStyle(SunboPalette.heroCoral)
+                    if controller.askPartialInterrupted {
+                        Image(systemName: "wifi.exclamationmark")
+                            .foregroundStyle(SunboPalette.amber)
+                        Text("Connection dropped — partial response preserved")
+                            .font(.footnote.weight(.bold))
+                            .foregroundStyle(SunboPalette.amber)
+                    } else {
+                        Circle()
+                            .fill(SunboPalette.heroCoral)
+                            .frame(width: 8, height: 8)
+                        Text(stage)
+                            .font(.footnote.weight(.bold))
+                            .foregroundStyle(SunboPalette.heroCoral)
+                    }
                 }
                 Spacer()
-                SoftPillButton("Stop", systemImage: "stop.fill", fg: SunboPalette.heroCoral, bg: SunboPalette.heroCoralSoft, border: nil) {
-                    controller.stopAskAi()
+                if controller.isAskingRemote {
+                    SoftPillButton("Stop", systemImage: "stop.fill", fg: SunboPalette.heroCoral, bg: SunboPalette.heroCoralSoft, border: nil) {
+                        controller.stopAskAi()
+                    }
                 }
             }
 
             if controller.streamingAskText.isEmpty {
-                Text("Retrieving grounded memories, transcripts & tasks over encrypted Bluetooth…")
-                    .font(.subheadline)
-                    .foregroundStyle(SunboPalette.inkMuted)
+                VStack(alignment: .leading, spacing: 8) {
+                    SkeletonBlock(height: 13, widthFraction: 0.92)
+                    SkeletonBlock(height: 13, widthFraction: 0.78)
+                    SkeletonBlock(height: 13, widthFraction: 0.56)
+                }
+                .padding(.top, 2)
             } else {
                 MarkdownBlockText(controller.streamingAskText)
             }

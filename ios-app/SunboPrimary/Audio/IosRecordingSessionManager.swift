@@ -224,6 +224,7 @@ public final class IosRecordingSessionManager {
         liveInputLevelDb = -60
         try? database.updateSessionState(sessionId: sid, recordingState: .paused, transferState: .queued)
         refreshSnapshot()
+        onSessionFinalizedForTransfer?(sid)
     }
 
     public func resumeRecording() async throws {
@@ -338,6 +339,7 @@ public final class IosRecordingSessionManager {
                 self.liveInputLevelDb = dbLevel
                 if didRotate {
                     self.refreshSnapshot()
+                    self.onSessionFinalizedForTransfer?(sessionId)
                 }
             }
         }

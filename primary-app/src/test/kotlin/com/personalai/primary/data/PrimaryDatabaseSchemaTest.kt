@@ -89,5 +89,26 @@ class PrimaryDatabaseSchemaTest {
         assertTrue(PrimaryDatabase.MIGRATION_8_9.startVersion == 8 && PrimaryDatabase.MIGRATION_8_9.endVersion == 9)
         assertTrue(PrimaryDatabase.MIGRATION_9_10.startVersion == 9 && PrimaryDatabase.MIGRATION_9_10.endVersion == 10)
         assertTrue(PrimaryDatabase.MIGRATION_10_11.startVersion == 10 && PrimaryDatabase.MIGRATION_10_11.endVersion == 11)
+        assertTrue(PrimaryDatabase.MIGRATION_11_12.startVersion == 11 && PrimaryDatabase.MIGRATION_11_12.endVersion == 12)
+    }
+
+    @Test
+    fun `exported Room v12 schema includes session_bookmarks and summary tldr template columns`() {
+        val candidates = listOf(
+            File("schemas/com.personalai.primary.data.db.PrimaryDatabase/12.json"),
+            File("primary-app/schemas/com.personalai.primary.data.db.PrimaryDatabase/12.json")
+        )
+        val schemaFile = candidates.firstOrNull { it.exists() }
+        assertTrue("Expected Room exported schema 12.json", schemaFile != null)
+
+        val root = Json.parseToJsonElement(schemaFile!!.readText()).jsonObject
+        val entities = root["database"]!!.jsonObject["entities"]!!.jsonArray
+        val entitiesByTable = entities.associateBy { it.jsonObject["tableName"]!!.jsonPrimitive.content }
+
+        assertTrue("session_bookmarks" in entitiesByTable.keys)
+        val summaryCols = entitiesByTable["summaries"]!!.jsonObject["fields"]!!.jsonArray
+            .map { it.jsonObject["columnName"]!!.jsonPrimitive.content }.toSet()
+        assertTrue("tldr" in summaryCols)
+        assertTrue("templateKey" in summaryCols)
     }
 }

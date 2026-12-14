@@ -34,7 +34,8 @@ class ExecutiveHybridRetriever @Inject constructor(
         question: String,
         nowMs: Long = System.currentTimeMillis(),
         maxSources: Int = 10,
-        priorTurns: List<AskConversationTurn> = emptyList()
+        priorTurns: List<AskConversationTurn> = emptyList(),
+        sessionId: String? = null
     ): HybridRetrievalResult {
         val classified = ExecutiveQueryClassifier.classify(
             question = question,
@@ -158,6 +159,9 @@ class ExecutiveHybridRetriever @Inject constructor(
             .take(120)
 
         val transcripts = buildList {
+            if (!sessionId.isNullOrBlank()) {
+                addAll(runCatching { transcriptDao.getBySession(sessionId) }.getOrDefault(emptyList()))
+            }
             if (extraTranscriptIds.isNotEmpty()) {
                 addAll(runCatching { transcriptDao.getByIds(extraTranscriptIds) }.getOrDefault(emptyList()))
             }
@@ -191,7 +195,10 @@ class ExecutiveHybridRetriever @Inject constructor(
         val sessions = (recentSessions + extraSessions).distinctBy { it.sessionId }
 
         val speakerTurns = buildList<SpeakerTurnEntity> {
-            val activeSessionIds = transcripts.map { it.sessionId }.distinct().take(12)
+            val activeSessionIds = buildList {
+                if (!sessionId.isNullOrBlank()) add(sessionId)
+                addAll(transcripts.map { it.sessionId })
+            }.distinct().take(12)
             for (sid in activeSessionIds) {
                 addAll(runCatching { speakerMeetingDao.getTurnsForSession(sid) }.getOrDefault(emptyList()))
             }

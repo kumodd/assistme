@@ -436,21 +436,27 @@ public struct ExecutiveCompanionSheet: View {
         if !controller.snapshot.conversationSessions.isEmpty {
             GallerySectionLabel("Recent Meetings & Captures", subtitle: "\(controller.snapshot.conversationSessions.count) session(s)")
             ForEach(controller.snapshot.conversationSessions.prefix(15)) { cs in
-                MindSurfaceCard(padding: 14) {
-                    HStack {
-                        StatusPill(SunboFormatters.formatHumanEnum(cs.captureModeName), fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft)
-                        Spacer()
-                        StatusPill("Diarization: \(SunboFormatters.formatHumanEnum(cs.diarizationStatusName))")
-                    }
-                    Text(cs.title.isEmpty ? "Conversation \(SunboFormatters.formatTimestampShort(cs.createdAtMs))" : cs.title)
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(SunboPalette.inkPrimary)
-                    if !cs.participantsCsv.isEmpty {
-                        Text("Participants: \(cs.participantsCsv)")
-                            .font(.caption)
-                            .foregroundStyle(SunboPalette.inkSecondary)
+                NavigationLink {
+                    SessionDetailView(controller: controller, sessionId: cs.sessionId)
+                } label: {
+                    MindSurfaceCard(padding: 14) {
+                        HStack {
+                            StatusPill(SunboFormatters.formatHumanEnum(cs.captureModeName), fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft)
+                            Spacer()
+                            StatusPill("Diarization: \(SunboFormatters.formatHumanEnum(cs.diarizationStatusName))")
+                        }
+                        Text(cs.title.isEmpty ? "Conversation \(SunboFormatters.formatTimestampShort(cs.createdAtMs))" : cs.title)
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(SunboPalette.inkPrimary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if !cs.participantsCsv.isEmpty {
+                            Text("Participants: \(cs.participantsCsv)")
+                                .font(.caption)
+                                .foregroundStyle(SunboPalette.inkSecondary)
+                        }
                     }
                 }
+                .buttonStyle(.plain)
             }
         }
     }

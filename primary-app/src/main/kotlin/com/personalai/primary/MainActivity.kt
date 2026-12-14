@@ -3,6 +3,7 @@ package com.personalai.primary
 import android.content.Intent
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.fragment.app.FragmentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -150,6 +151,22 @@ class MainActivity : FragmentActivity() {
                 }
                 lifecycleOwner.lifecycle.addObserver(observer)
                 onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+            }
+
+            LaunchedEffect(role) {
+                if (role == AppDeviceRole.SOVEREIGN_VAULT) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    enableEdgeToEdge(
+                        statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+                        navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                    )
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    enableEdgeToEdge(
+                        statusBarStyle = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT),
+                        navigationBarStyle = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                    )
+                }
             }
 
             PrimaryTheme {
@@ -819,7 +836,8 @@ private fun SovereignVaultHost(
         onSetBlePairingWindow = viewModel::setBlePairingWindowOpen,
         onApproveBlePairing = viewModel::approvePendingBlePairing,
         onRejectBlePairing = viewModel::rejectPendingBlePairing,
-        onUnpairRemotePrimary = viewModel::unpairRemotePrimary
+        onUnpairRemotePrimary = viewModel::unpairRemotePrimary,
+        onBookmarkActiveMoment = viewModel::addActiveBookmark
     )
 }
 

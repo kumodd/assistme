@@ -28,6 +28,7 @@ import com.personalai.primary.data.db.TranscriptEntity
 import com.personalai.primary.data.db.VoiceProfileEntity
 import com.personalai.primary.data.prefs.PrimaryAppSettings
 import com.personalai.primary.data.prefs.PrimarySettingsRepository
+import com.personalai.primary.memory.MemoryCoordinator
 import com.personalai.primary.speaker.EnrollmentRecordingState
 import com.personalai.primary.speaker.MeetingIntelligenceCoordinator
 import com.personalai.primary.speaker.SpeakerDiarizationEngine
@@ -98,7 +99,8 @@ class MeetingIntelligenceViewModel @Inject constructor(
     private val diarizationEngine: SpeakerDiarizationEngine,
     private val speakerEmbeddingService: SpeakerEmbeddingService,
     private val enrollmentRecorder: VoiceEnrollmentRecorder,
-    private val meetingCoordinator: MeetingIntelligenceCoordinator
+    private val meetingCoordinator: MeetingIntelligenceCoordinator,
+    private val memoryCoordinator: MemoryCoordinator
 ) : ViewModel() {
 
     private val _selectedSessionId = MutableStateFlow<String?>(null)
@@ -349,13 +351,21 @@ class MeetingIntelligenceViewModel @Inject constructor(
                 note = note
             ).onSuccess {
                 _notice.value = if (applyToWholeCluster) {
-                    "Updated speaker cluster to $newDisplayName."
+                    "Updated speaker cluster, summary, and action owners to $newDisplayName."
                 } else {
                     "Updated speaker turn to $newDisplayName."
                 }
             }.onFailure {
                 _notice.value = "Speaker correction failed: ${it.message}"
             }
+        }
+    }
+
+    fun editTranscriptText(transcriptId: String, newText: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            memoryCoordinator.editTranscriptText(transcriptId, newText)
+                .onSuccess { _notice.value = "Updated transcript text and re-indexed search." }
+                .onFailure { _notice.value = "Transcript edit failed: ${it.message}" }
         }
     }
 

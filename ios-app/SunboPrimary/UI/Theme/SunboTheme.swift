@@ -1,33 +1,92 @@
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 
-/// Sunbo — Your 2nd Mind (Google AI Edge Gallery Expressive Editorial Light Palette).
-/// Exact visual parity with the Android Sunbo Primary & Sovereign Vault design system.
+/// Sunbo — Adaptive Executive Palette supporting both Boardroom Stealth Dark (default) and Clean Editorial Light.
 public enum SunboPalette {
-    public static let canvas = Color(hex: 0xFFF5F5)
-    public static let surface = Color.white
-    public static let surfaceMuted = Color(hex: 0xF8F9FA)
-    public static let border = Color(hex: 0xECE2E2)
-    public static let borderSubtle = Color(hex: 0xF1E8E8)
+    private static func adaptive(light: UInt32, dark: UInt32) -> Color {
+        Color(uiColor: UIColor { traits in
+            let hex = traits.userInterfaceStyle == .dark ? dark : light
+            let r = CGFloat((hex >> 16) & 0xFF) / 255.0
+            let g = CGFloat((hex >> 8) & 0xFF) / 255.0
+            let b = CGFloat(hex & 0xFF) / 255.0
+            return UIColor(red: r, green: g, blue: b, alpha: 1.0)
+        })
+    }
 
-    public static let heroCoral = Color(hex: 0xDE4A41)
-    public static let heroCoralSoft = Color(hex: 0xFDECEB)
+    public static let canvas = adaptive(light: 0xFFF5F5, dark: 0x0A0C0F)
+    public static let surface = adaptive(light: 0xFFFFFF, dark: 0x12151B)
+    public static let surfaceMuted = adaptive(light: 0xF8F9FA, dark: 0x191E26)
+    public static let border = adaptive(light: 0xECE2E2, dark: 0x252C38)
+    public static let borderSubtle = adaptive(light: 0xF1E8E8, dark: 0x1E242E)
 
-    public static let linkBlue = Color(hex: 0x32628D)
-    public static let linkBlueSoft = Color(hex: 0xE8F1F8)
+    public static let heroCoral = adaptive(light: 0xDE4A41, dark: 0xE11D48)
+    public static let heroCoralSoft = adaptive(light: 0xFDECEB, dark: 0x2D1119)
 
-    public static let emerald = Color(hex: 0x1E8E3E)
-    public static let emeraldSoft = Color(hex: 0xE6F4EA)
+    public static let linkBlue = adaptive(light: 0x32628D, dark: 0x60A5FA)
+    public static let linkBlueSoft = adaptive(light: 0xE8F1F8, dark: 0x10233C)
 
-    public static let amber = Color(hex: 0xB06000)
-    public static let amberSoft = Color(hex: 0xFEF7E0)
+    public static let emerald = adaptive(light: 0x1E8E3E, dark: 0x22C55E)
+    public static let emeraldSoft = adaptive(light: 0xE6F4EA, dark: 0x0F291A)
+
+    public static let amber = adaptive(light: 0xB06000, dark: 0xF59E0B)
+    public static let amberSoft = adaptive(light: 0xFEF7E0, dark: 0x2C200A)
 
     public static let goldStar = Color(hex: 0xFCC934)
-    public static let tonalPill = Color(hex: 0xF0F4F9)
-    public static let tonalPillBorder = Color(hex: 0xDDE5EE)
+    public static let tonalPill = adaptive(light: 0xF0F4F9, dark: 0x1B212B)
+    public static let tonalPillBorder = adaptive(light: 0xDDE5EE, dark: 0x2A3240)
 
-    public static let inkPrimary = Color(hex: 0x1F1F1F)
-    public static let inkSecondary = Color(hex: 0x444746)
-    public static let inkMuted = Color(hex: 0x747775)
+    public static let inkPrimary = adaptive(light: 0x1F1F1F, dark: 0xF2F4F8)
+    public static let inkSecondary = adaptive(light: 0x444746, dark: 0xB6C0CF)
+    public static let inkMuted = adaptive(light: 0x747775, dark: 0x7D8797)
+
+    private static let speakerColors: [Color] = [
+        Color(hex: 0x38BDF8),
+        Color(hex: 0x34D399),
+        Color(hex: 0xFBBF24),
+        Color(hex: 0xA78BFA),
+        Color(hex: 0xF472B6),
+        Color(hex: 0xFB7185)
+    ]
+
+    public static func speakerTint(for label: String) -> Color {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return linkBlue }
+        var hash: Int = 5381
+        for scalar in trimmed.unicodeScalars {
+            hash = ((hash << 5) &+ hash) &+ Int(scalar.value)
+        }
+        return speakerColors[abs(hash) % speakerColors.count]
+    }
+}
+
+@MainActor
+public enum SunboHaptics {
+    public static func impact(_ style: UIImpactFeedbackGenerator.FeedbackStyle = .medium) {
+        let gen = UIImpactFeedbackGenerator(style: style)
+        gen.prepare()
+        gen.impactOccurred()
+    }
+
+    public static func notification(_ type: UINotificationFeedbackGenerator.FeedbackType) {
+        let gen = UINotificationFeedbackGenerator()
+        gen.prepare()
+        gen.notificationOccurred(type)
+    }
+}
+
+@MainActor
+public enum SunboClipboard {
+    /// Copies text strictly local-only (never Universal Clipboard / Handoff) and auto-expires in 60s.
+    public static func copySensitive(_ text: String, expireAfterSeconds: TimeInterval = 60) {
+        UIPasteboard.general.setItems(
+            [[UTType.plainText.identifier: text]],
+            options: [
+                .localOnly: true,
+                .expirationDate: Date().addingTimeInterval(expireAfterSeconds)
+            ]
+        )
+    }
 }
 
 public extension Color {

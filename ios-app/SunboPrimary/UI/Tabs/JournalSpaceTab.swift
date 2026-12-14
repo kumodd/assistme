@@ -106,6 +106,9 @@ public struct JournalSpaceTab: View {
             .background(SunboPalette.canvas.ignoresSafeArea())
             .refreshable {
                 controller.iosRecorder.refreshSnapshot()
+                if controller.isReady {
+                    controller.iosTransferManager.triggerUploadDrain()
+                }
                 await controller.syncDeltaNow(forceFull: false)
                 await controller.refreshLiveStatus()
             }
@@ -490,17 +493,21 @@ private struct JournalSessionEntryCard: View {
             }
 
             HStack(spacing: 8) {
-                if let firstSeg = entry.segments.first?.segment, !firstSeg.audioDeleted {
-                    let isPlaying = controller.audioPlayer.playingSegmentId == firstSeg.segmentId
-                    SoftPillButton(
-                        isPlaying ? "Stop Audio" : "Play Audio",
-                        systemImage: isPlaying ? "stop.fill" : "play.fill",
-                        fg: isPlaying ? .white : SunboPalette.inkPrimary,
-                        bg: isPlaying ? SunboPalette.heroCoral : SunboPalette.surfaceMuted,
-                        border: isPlaying ? nil : SunboPalette.border,
-                        disabled: !controller.isReady && controller.fetchingAudioSegmentId == nil
-                    ) {
-                        controller.togglePlayClip(firstSeg)
+                if let firstSeg = entry.segments.first?.segment {
+                    if firstSeg.audioDeleted {
+                        AudioShreddedBadge(compact: true)
+                    } else {
+                        let isPlaying = controller.audioPlayer.playingSegmentId == firstSeg.segmentId
+                        SoftPillButton(
+                            isPlaying ? "Stop Audio" : "Play Audio",
+                            systemImage: isPlaying ? "stop.fill" : "play.fill",
+                            fg: isPlaying ? .white : SunboPalette.inkPrimary,
+                            bg: isPlaying ? SunboPalette.heroCoral : SunboPalette.surfaceMuted,
+                            border: isPlaying ? nil : SunboPalette.border,
+                            disabled: !controller.isReady && controller.fetchingAudioSegmentId == nil
+                        ) {
+                            controller.togglePlayClip(firstSeg)
+                        }
                     }
                 }
                 if !entry.stitchedTranscript.isEmpty {
@@ -508,22 +515,23 @@ private struct JournalSessionEntryCard: View {
                         "Ask Sunbo",
                         systemImage: "sparkles",
                         fg: SunboPalette.linkBlue,
-                        bg: SunboPalette.linkBlueSoft
+                        bg: SunboPalette.linkBlueSoft,
+                        disabled: !controller.isReady
                     ) {
                         onAskAboutContext("Regarding my note \"\(entry.title)\": summarize key action items and commitments.")
                     }
                 }
                 Spacer()
+                NavigationLink {
+                    SessionDetailView(controller: controller, sessionId: entry.sessionId)
+                } label: {
+                    Text("Open")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(SunboPalette.linkBlue)
+                }
                 if entry.stitchedTranscript.count > 160 || entry.segments.count > 1 {
                     Button(isExpanded ? "Collapse" : "Details") {
                         onToggleExpand()
-                    }
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(SunboPalette.linkBlue)
-                }
-                if let trId = entry.segments.first?.transcript?.transcriptId {
-                    Button("Audio") {
-                        onOpenAudioTranscript(trId)
                     }
                     .font(.caption.weight(.bold))
                     .foregroundStyle(SunboPalette.inkSecondary)

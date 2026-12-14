@@ -77,9 +77,13 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
     // Async GATT operation continuations (serialized on `queue`)
     private var connectReadyContinuation: CheckedContinuation<Bool, Never>?
     private var writeContinuation: CheckedContinuation<Bool, Never>?
+    private var writeTimeoutWorkItem: DispatchWorkItem?
     private var readContinuation: CheckedContinuation<Data?, Never>?
+    private var readTimeoutWorkItem: DispatchWorkItem?
     private var l2capContinuation: CheckedContinuation<L2capChannelBox, Error>?
+    private var l2capTimeoutWorkItem: DispatchWorkItem?
     private var pendingAcks: [String: CheckedContinuation<AcknowledgementPayload?, Never>] = [:]
+    private var pendingAckTimeouts: [String: DispatchWorkItem] = [:]
     private var commandInFlight = false
     private var commandWaiters: [CheckedContinuation<Void, Never>] = []
 
@@ -482,24 +486,23 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
             )
         }
         let cmdId = UUID().uuidString.lowercased()
-        let seq: Int64 = queue.sync {
-            let s = self.sequenceNumber
-            self.sequenceNumber += 1
-            return s
-        }
         let payloadBytes = Data(payloadJson.utf8)
+        var assignedSequence: Int64?
 
         for attempt in 0..<max(1, retries) {
-            let ack = await sendEnvelopeAndAwaitAck(
+            let result = await sendEnvelopeAndAwaitAckWithSeq(
                 commandType: type,
                 payloadBytes: payloadBytes,
                 authenticated: true,
                 encryptPayload: true,
                 explicitCommandId: cmdId,
-                explicitSequence: seq,
+                explicitSequence: assignedSequence,
                 timeoutSeconds: timeoutSeconds
             )
-            if let ack { return ack }
+            if assignedSequence == nil {
+                assignedSequence = result.usedSequence
+            }
+            if let ack = result.ack { return ack }
             if attempt == 0 && retries > 1 && queue.sync(execute: { currentBleState == .ready }) {
                 try? await Task.sleep(for: .milliseconds(250))
             }
@@ -510,17 +513,12 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
     public func watchdogPing() async -> Bool {
         guard queue.sync(execute: { currentBleState == .ready }) else { return false }
         let pingBytes = (try? JSONEncoder().encode(PingPayload(clientTimeMs: Int64(Date().timeIntervalSince1970 * 1000)))) ?? Data("{}".utf8)
-        let seq: Int64 = queue.sync {
-            let s = self.sequenceNumber
-            self.sequenceNumber += 1
-            return s
-        }
         let ack = await sendEnvelopeAndAwaitAck(
             commandType: .ping,
             payloadBytes: pingBytes,
             authenticated: true,
             encryptPayload: false,
-            explicitSequence: seq,
+            explicitSequence: nil,
             timeoutSeconds: 5
         )
         return ack?.success == true
@@ -533,13 +531,17 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
                     continuation.resume(throwing: SovereignL2capClient.TransferError.streamUnavailable)
                     return
                 }
+                self.l2capTimeoutWorkItem?.cancel()
                 self.l2capContinuation = continuation
                 peripheral.openL2CAPChannel(CBL2CAPPSM(psm))
-                self.queue.asyncAfter(deadline: .now() + timeoutSeconds) { [weak self] in
+                let timeoutItem = DispatchWorkItem { [weak self] in
                     guard let self, let pending = self.l2capContinuation else { return }
                     self.l2capContinuation = nil
+                    self.l2capTimeoutWorkItem = nil
                     pending.resume(throwing: SovereignL2capClient.TransferError.readTimedOut)
                 }
+                self.l2capTimeoutWorkItem = timeoutItem
+                self.queue.asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutItem)
             }
         }
     }
@@ -648,14 +650,17 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
                     continuation.resume(returning: nil)
                     return
                 }
+                self.readTimeoutWorkItem?.cancel()
                 self.readContinuation = continuation
                 p.readValue(for: ch)
-                self.queue.asyncAfter(deadline: .now() + 3) { [weak self] in
-                    if let c = self?.readContinuation {
-                        self?.readContinuation = nil
-                        c.resume(returning: nil)
-                    }
+                let timeoutItem = DispatchWorkItem { [weak self] in
+                    guard let self, let c = self.readContinuation else { return }
+                    self.readContinuation = nil
+                    self.readTimeoutWorkItem = nil
+                    c.resume(returning: nil)
                 }
+                self.readTimeoutWorkItem = timeoutItem
+                self.queue.asyncAfter(deadline: .now() + 3, execute: timeoutItem)
             }
         }
         guard let data else { return nil }
@@ -668,14 +673,41 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
         authenticated: Bool,
         encryptPayload: Bool,
         explicitCommandId: String = UUID().uuidString.lowercased(),
-        explicitSequence: Int64 = 0,
+        explicitSequence: Int64? = 0,
         timeoutSeconds: TimeInterval = 10
     ) async -> AcknowledgementPayload? {
+        await sendEnvelopeAndAwaitAckWithSeq(
+            commandType: commandType,
+            payloadBytes: payloadBytes,
+            authenticated: authenticated,
+            encryptPayload: encryptPayload,
+            explicitCommandId: explicitCommandId,
+            explicitSequence: explicitSequence,
+            timeoutSeconds: timeoutSeconds
+        ).ack
+    }
+
+    private func sendEnvelopeAndAwaitAckWithSeq(
+        commandType: CommandType,
+        payloadBytes: Data,
+        authenticated: Bool,
+        encryptPayload: Bool,
+        explicitCommandId: String = UUID().uuidString.lowercased(),
+        explicitSequence: Int64? = nil,
+        timeoutSeconds: TimeInterval = 10
+    ) async -> (ack: AcknowledgementPayload?, usedSequence: Int64) {
         await acquireCommandLock()
         defer { releaseCommandLock() }
 
-        let prep: (CBPeripheral, CBCharacteristic, [Data])? = queue.sync {
+        let prep: (CBPeripheral, CBCharacteristic, [Data], Int64)? = queue.sync {
             guard let p = self.activePeripheral, let ch = self.charCommand else { return nil }
+            let seqToUse: Int64
+            if let explicitSequence {
+                seqToUse = explicitSequence
+            } else {
+                seqToUse = self.sequenceNumber
+                self.sequenceNumber += 1
+            }
             let flags: UInt8 = authenticated
                 ? (ProtocolEnvelope.flagRequiresAck | ProtocolEnvelope.flagAuthenticated)
                 : ProtocolEnvelope.flagRequiresAck
@@ -684,7 +716,7 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
                 msgType: .command,
                 opCode: commandType.opCode,
                 commandId: explicitCommandId,
-                sequenceNumber: explicitSequence,
+                sequenceNumber: seqToUse,
                 timestampMs: Int64(Date().timeIntervalSince1970 * 1000),
                 ttlMs: Int32(max(30_000, Int(timeoutSeconds * 1000))),
                 payload: payloadBytes
@@ -699,29 +731,38 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
                     finalEnv = base
                 }
                 let encoded = try finalEnv.encode()
-                let maxWrite = min(p.maximumWriteValueLength(for: .withResponse), BleChunkFraming.maxGattValueBytes)
+                // Strictly size frames to `.withoutResponse` (`ATT_MTU - 3`) even when writing `.withResponse`,
+                // avoiding CoreBluetooth Prepare/Execute Write fragmentation across Android GATT servers.
+                let singleAttWriteLimit = max(20, p.maximumWriteValueLength(for: .withoutResponse))
+                let maxWrite = min(singleAttWriteLimit, BleChunkFraming.maxGattValueBytes)
                 let id = self.msgIdCounter
                 self.msgIdCounter &+= 1
                 if self.msgIdCounter == 0 { self.msgIdCounter = 1 }
                 let frames = BleChunkFraming.split(messageBytes: encoded, maxWriteBytes: maxWrite, msgId: id)
-                return (p, ch, frames)
+                return (p, ch, frames, seqToUse)
             } catch {
                 return nil
             }
         }
 
-        guard let (peripheral, cmdChar, frames) = prep else { return nil }
+        guard let (peripheral, cmdChar, frames, usedSeq) = prep else {
+            return (nil, explicitSequence ?? 0)
+        }
 
         // Register ACK waiter before writing frames so instant ACKs can never race!
         let ackTask = Task<AcknowledgementPayload?, Never> {
             await withCheckedContinuation { cont in
                 self.queue.async {
+                    self.pendingAckTimeouts[explicitCommandId]?.cancel()
                     self.pendingAcks[explicitCommandId] = cont
-                    self.queue.asyncAfter(deadline: .now() + timeoutSeconds) { [weak self] in
+                    let timeoutItem = DispatchWorkItem { [weak self] in
+                        self?.pendingAckTimeouts.removeValue(forKey: explicitCommandId)
                         if let timedOut = self?.pendingAcks.removeValue(forKey: explicitCommandId) {
                             timedOut.resume(returning: nil)
                         }
                     }
+                    self.pendingAckTimeouts[explicitCommandId] = timeoutItem
+                    self.queue.asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutItem)
                 }
             }
         }
@@ -730,29 +771,33 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
             let ok = await writeFrame(peripheral: peripheral, characteristic: cmdChar, data: frame)
             if !ok {
                 queue.async {
+                    self.pendingAckTimeouts.removeValue(forKey: explicitCommandId)?.cancel()
                     if let c = self.pendingAcks.removeValue(forKey: explicitCommandId) {
                         c.resume(returning: nil)
                     }
                 }
-                return await ackTask.value
+                return (await ackTask.value, usedSeq)
             }
         }
 
-        return await ackTask.value
+        return (await ackTask.value, usedSeq)
     }
 
     private func writeFrame(peripheral: CBPeripheral, characteristic: CBCharacteristic, data: Data) async -> Bool {
         await withCheckedContinuation { cont in
             queue.async { [weak self] in
                 guard let self else { cont.resume(returning: false); return }
+                self.writeTimeoutWorkItem?.cancel()
                 self.writeContinuation = cont
                 peripheral.writeValue(data, for: characteristic, type: .withResponse)
-                self.queue.asyncAfter(deadline: .now() + 4) { [weak self] in
-                    if let c = self?.writeContinuation {
-                        self?.writeContinuation = nil
-                        c.resume(returning: false)
-                    }
+                let timeoutItem = DispatchWorkItem { [weak self] in
+                    guard let self, let c = self.writeContinuation else { return }
+                    self.writeContinuation = nil
+                    self.writeTimeoutWorkItem = nil
+                    c.resume(returning: false)
                 }
+                self.writeTimeoutWorkItem = timeoutItem
+                self.queue.asyncAfter(deadline: .now() + 4, execute: timeoutItem)
             }
         }
     }
@@ -897,6 +942,7 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
             plainPayload = env.payload
         }
         guard let ack = try? JSONDecoder().decode(AcknowledgementPayload.self, from: plainPayload) else { return }
+        pendingAckTimeouts.removeValue(forKey: ack.commandId)?.cancel()
         if let waiter = pendingAcks.removeValue(forKey: ack.commandId) {
             waiter.resume(returning: ack)
         }
@@ -928,20 +974,28 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
         charDeviceInfo = nil
         statusReassembler.clear()
         ackReassembler.clear()
+        for (_, item) in pendingAckTimeouts { item.cancel() }
+        pendingAckTimeouts.removeAll()
         for (_, cont) in pendingAcks { cont.resume(returning: nil) }
         pendingAcks.removeAll()
         if let c = connectReadyContinuation {
             connectReadyContinuation = nil
             c.resume(returning: false)
         }
+        writeTimeoutWorkItem?.cancel()
+        writeTimeoutWorkItem = nil
         if let w = writeContinuation {
             writeContinuation = nil
             w.resume(returning: false)
         }
+        readTimeoutWorkItem?.cancel()
+        readTimeoutWorkItem = nil
         if let r = readContinuation {
             readContinuation = nil
             r.resume(returning: nil)
         }
+        l2capTimeoutWorkItem?.cancel()
+        l2capTimeoutWorkItem = nil
         if let l = l2capContinuation {
             l2capContinuation = nil
             l.resume(throwing: SovereignL2capClient.TransferError.streamUnavailable)
@@ -1140,6 +1194,8 @@ extension SovereignBleCentralManager: CBCentralManagerDelegate, CBPeripheralDele
 
     public func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
         let ok = (error == nil)
+        writeTimeoutWorkItem?.cancel()
+        writeTimeoutWorkItem = nil
         if let cont = writeContinuation {
             writeContinuation = nil
             cont.resume(returning: ok)
@@ -1149,6 +1205,8 @@ extension SovereignBleCentralManager: CBCentralManagerDelegate, CBPeripheralDele
     public func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         let data = characteristic.value
         if characteristic.uuid == charDeviceInfoUuid, let cont = readContinuation {
+            readTimeoutWorkItem?.cancel()
+            readTimeoutWorkItem = nil
             readContinuation = nil
             cont.resume(returning: error == nil ? data : nil)
             return
@@ -1169,6 +1227,8 @@ extension SovereignBleCentralManager: CBCentralManagerDelegate, CBPeripheralDele
     }
 
     public func peripheral(_ peripheral: CBPeripheral, didOpen channel: CBL2CAPChannel?, error: Error?) {
+        l2capTimeoutWorkItem?.cancel()
+        l2capTimeoutWorkItem = nil
         guard let cont = l2capContinuation else { return }
         l2capContinuation = nil
         if let error {

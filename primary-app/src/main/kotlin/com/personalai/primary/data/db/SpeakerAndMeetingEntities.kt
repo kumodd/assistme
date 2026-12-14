@@ -189,6 +189,18 @@ interface SpeakerMeetingDao {
     @Query("SELECT * FROM speaker_turns WHERE sessionId = :sessionId AND clusterSpeakerId = :clusterSpeakerId")
     suspend fun getTurnsForCluster(sessionId: String, clusterSpeakerId: String): List<SpeakerTurnEntity>
 
+    @Query("SELECT * FROM speaker_turns ORDER BY startTimeMs DESC, relativeStartMs ASC LIMIT :limit")
+    suspend fun getRecentTurns(limit: Int = 600): List<SpeakerTurnEntity>
+
+    @Query("SELECT * FROM speaker_turns WHERE updatedAtMs >= :sinceMs OR createdAtMs >= :sinceMs ORDER BY startTimeMs DESC, relativeStartMs ASC LIMIT :limit")
+    suspend fun getTurnsSince(sinceMs: Long, limit: Int = 300): List<SpeakerTurnEntity>
+
+    @Query("UPDATE speaker_turns SET text = :text, isManuallyCorrected = 1, updatedAtMs = :updatedAtMs WHERE segmentId = :segmentId")
+    suspend fun updateTurnTextBySegmentId(segmentId: String, text: String, updatedAtMs: Long)
+
+    @Query("UPDATE speaker_turns SET text = :text, isManuallyCorrected = 1, updatedAtMs = :updatedAtMs WHERE turnId = :turnId")
+    suspend fun updateTurnText(turnId: String, text: String, updatedAtMs: Long)
+
     @Query("DELETE FROM speaker_turns WHERE sessionId = :sessionId")
     suspend fun deleteTurnsForSession(sessionId: String)
 

@@ -14,6 +14,7 @@ import com.personalai.primary.data.db.ExecutiveIntelligenceDao
 import com.personalai.primary.data.db.MemoryDao
 import com.personalai.primary.data.db.PairedRecorderDao
 import com.personalai.primary.data.db.PrimaryDatabase
+import com.personalai.primary.data.db.SessionBookmarkDao
 import com.personalai.primary.data.db.SovereignSyncDao
 import com.personalai.primary.data.db.SpeakerMeetingDao
 import com.personalai.primary.data.db.SyncedContentDao
@@ -65,7 +66,8 @@ object PrimaryModule {
                 PrimaryDatabase.MIGRATION_7_8,
                 PrimaryDatabase.MIGRATION_8_9,
                 PrimaryDatabase.MIGRATION_9_10,
-                PrimaryDatabase.MIGRATION_10_11
+                PrimaryDatabase.MIGRATION_10_11,
+                PrimaryDatabase.MIGRATION_11_12
             )
             .build()
     }
@@ -99,6 +101,9 @@ object PrimaryModule {
 
     @Provides
     fun provideExecutiveGraphDao(db: PrimaryDatabase): ExecutiveGraphDao = db.executiveGraphDao()
+
+    @Provides
+    fun provideSessionBookmarkDao(db: PrimaryDatabase): SessionBookmarkDao = db.sessionBookmarkDao()
 
     @Provides
     @Singleton

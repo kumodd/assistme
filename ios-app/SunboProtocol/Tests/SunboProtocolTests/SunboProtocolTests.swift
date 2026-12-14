@@ -509,4 +509,71 @@ final class SunboProtocolTests: XCTestCase {
         )
         XCTAssertEqual(Data(req.suffix(32)), expectedMac)
     }
+
+    func testV3ProtocolModelsAndSyncTierRoundTrip() throws {
+        let bundle = SovereignSyncDeltaBundle(
+            latestRevision: 88,
+            fullSnapshot: false,
+            serverTimeMs: 4_000,
+            summaries: [
+                RemoteSummaryDto(
+                    summaryId: "sum-1",
+                    summaryTypeName: "SESSION",
+                    title: "Board Review",
+                    periodStartMs: 1_000,
+                    periodEndMs: 2_000,
+                    sessionId: "sess-1",
+                    markdownBody: "# Brief",
+                    createdAtMs: 2_000,
+                    tldr: "Board approved budget.",
+                    templateKey: "EXECUTIVE_BRIEF"
+                )
+            ],
+            protocolVersion: 3,
+            syncTier: .tier1Exec,
+            hasMoreTranscripts: true,
+            speakerTurns: [
+                RemoteSpeakerTurnDto(
+                    turnId: "t-1",
+                    sessionId: "sess-1",
+                    speakerLabel: "Speaker 1",
+                    speakerDisplayName: "Meera",
+                    text: "Approved.",
+                    startTimeMs: 1_000,
+                    endTimeMs: 1_500
+                )
+            ],
+            bookmarks: [
+                RemoteSessionBookmarkDto(
+                    bookmarkId: "bm-1",
+                    sessionId: "sess-1",
+                    timestampMs: 1_200,
+                    relativeMs: 200,
+                    label: "Decision"
+                )
+            ]
+        )
+
+        let data = try JSONEncoder().encode(bundle)
+        let decoded = try JSONDecoder().decode(SovereignSyncDeltaBundle.self, from: data)
+        XCTAssertEqual(decoded.syncTier, .tier1Exec)
+        XCTAssertTrue(decoded.hasMoreTranscripts)
+        XCTAssertEqual(decoded.summaries.first?.tldr, "Board approved budget.")
+        XCTAssertEqual(decoded.speakerTurns.first?.speakerDisplayName, "Meera")
+        XCTAssertEqual(decoded.bookmarks.first?.label, "Decision")
+
+        let errData = try JSONEncoder().encode(ProtocolErrorCode.audioAlreadyShredded)
+        let errDecoded = try JSONDecoder().decode(ProtocolErrorCode.self, from: errData)
+        XCTAssertEqual(errDecoded, .audioAlreadyShredded)
+
+        let mut = SovereignVaultMutationPayload(
+            type: .renameSpeakerCluster,
+            sessionId: "sess-1",
+            speakerLabel: "Speaker 1",
+            ownerName: "Meera"
+        )
+        let mutDecoded = try JSONDecoder().decode(SovereignVaultMutationPayload.self, from: try JSONEncoder().encode(mut))
+        XCTAssertEqual(mutDecoded.type, .renameSpeakerCluster)
+        XCTAssertEqual(mutDecoded.ownerName, "Meera")
+    }
 }

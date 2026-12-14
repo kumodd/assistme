@@ -55,8 +55,10 @@ import com.personalai.primary.data.db.CaptureMode
 import com.personalai.primary.data.db.ExecutiveGraphDao
 import com.personalai.primary.data.db.ExecutiveIntelligenceDao
 import com.personalai.primary.data.db.MemoryDao
+import com.personalai.primary.data.db.SessionBookmarkDao
 import com.personalai.primary.data.db.SummaryType
 import com.personalai.primary.data.db.SyncedContentDao
+import com.personalai.primary.speaker.MeetingIntelligenceCoordinator
 import com.personalai.primary.data.prefs.DeviceTierOverride
 import com.personalai.primary.data.prefs.PrimarySettingsRepository
 import com.personalai.primary.executive.DailyExecutiveBriefingEngine
@@ -207,7 +209,9 @@ class SovereignBleHostManager @Inject constructor(
     private val executiveDao: ExecutiveIntelligenceDao,
     private val executiveGraphDao: ExecutiveGraphDao,
     private val sessionManager: AndroidRecordingSessionManager,
-    private val ingestionCoordinator: UnifiedAudioIngestionCoordinator
+    private val ingestionCoordinator: UnifiedAudioIngestionCoordinator,
+    private val sessionBookmarkDao: SessionBookmarkDao,
+    private val meetingIntelligence: dagger.Lazy<MeetingIntelligenceCoordinator>
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -216,6 +220,8 @@ class SovereignBleHostManager @Inject constructor(
     private val reassembler = PacketReassembler()
     private val replayGuard = CommandReplayGuard(dedupeStore)
     private val notifyMutex = Mutex()
+    private val commandValidationMutex = Mutex()
+    private val preparedWriteBuffers = ConcurrentHashMap<String, java.io.ByteArrayOutputStream>()
     private val hostStartElapsedMs = SystemClock.elapsedRealtime()
     private val lastAuthChallengeElapsedMs = AtomicLong(0L)
 
@@ -254,8 +260,9 @@ class SovereignBleHostManager @Inject constructor(
         val frame: ByteArray
     )
 
-    private var notifyChannel = Channel<OutgoingNotify>(capacity = 256)
+    private var notifyChannel = Channel<OutgoingNotify>(capacity = Channel.UNLIMITED)
     private var notifyWorkerJob: Job? = null
+    @Volatile
     private var notifySentDeferred: CompletableDeferred<Int>? = null
     private var statusPushJob: Job? = null
     private var captionPushJob: Job? = null
@@ -301,34 +308,48 @@ class SovereignBleHostManager @Inject constructor(
     @SuppressLint("MissingPermission")
     fun startHosting(): Result<Unit> {
         if (_hostState.value.isHosting && gattServer != null) return Result.success(Unit)
-        val adapter = bluetoothAdapter ?: return Result.failure(IllegalStateException("Bluetooth hardware unavailable"))
-        if (!adapter.isEnabled) return Result.failure(IllegalStateException("Bluetooth is turned off"))
+        val adapter = bluetoothAdapter ?: run {
+            val msg = "Bluetooth hardware unavailable"
+            _hostState.value = _hostState.value.copy(isHosting = false, isAdvertising = false, lastHostError = msg)
+            return Result.failure(IllegalStateException(msg))
+        }
+        if (!adapter.isEnabled) {
+            val msg = "Bluetooth is turned off"
+            _hostState.value = _hostState.value.copy(isHosting = false, isAdvertising = false, lastHostError = msg)
+            return Result.failure(IllegalStateException(msg))
+        }
         if (!hasBleHostPermissions()) {
-            return Result.failure(SecurityException("Grant Bluetooth Connect & Advertise permissions first"))
+            val msg = "Grant Bluetooth Connect & Advertise permissions first"
+            _hostState.value = _hostState.value.copy(isHosting = false, isAdvertising = false, lastHostError = msg)
+            return Result.failure(SecurityException(msg))
         }
 
         credentialsStore.getOrCreateIdentity()
         registerBtReceiver()
         startNotifyWorker()
 
-        val server = bluetoothManager.openGattServer(context, gattCallback)
-            ?: return Result.failure(IllegalStateException("Unable to open BluetoothGattServer"))
+        val server = bluetoothManager.openGattServer(context, gattCallback) ?: run {
+            val msg = "Unable to open BluetoothGattServer"
+            _hostState.value = _hostState.value.copy(isHosting = false, isAdvertising = false, lastHostError = msg)
+            return Result.failure(IllegalStateException(msg))
+        }
         gattServer = server
 
         if (!server.addService(buildGattService())) {
             runCatching { server.close() }
             gattServer = null
-            return Result.failure(IllegalStateException("Failed adding Sovereign BLE GATT service"))
+            val msg = "Failed adding Sovereign BLE GATT service"
+            _hostState.value = _hostState.value.copy(isHosting = false, isAdvertising = false, lastHostError = msg)
+            return Result.failure(IllegalStateException(msg))
         }
-
-        startAdvertising(adapter)
-        startLiveObservers()
 
         _hostState.value = _hostState.value.copy(
             isHosting = true,
             bleState = if (connectedDevice != null) _hostState.value.bleState else BleConnectionState.DISCONNECTED,
             lastHostError = null
         )
+        startAdvertising(adapter)
+        startLiveObservers()
         return Result.success(Unit)
     }
 
@@ -521,7 +542,7 @@ class SovereignBleHostManager @Inject constructor(
 
     private fun startNotifyWorker() {
         notifyWorkerJob?.cancel()
-        notifyChannel = Channel(capacity = 256)
+        notifyChannel = Channel(capacity = Channel.UNLIMITED)
         notifyWorkerJob = scope.launch {
             for (item in notifyChannel) {
                 sendNotifyFrameBlocking(item)
@@ -756,6 +777,7 @@ class SovereignBleHostManager @Inject constructor(
         currentSessionContext = ByteArray(0)
         lastAuthChallengeElapsedMs.set(0L)
         reassembler.clear()
+        preparedWriteBuffers.clear()
         replayGuard.resetSessionSequence()
         l2capServer.closeChannel()
         activeAskJobs.values.forEach { it.cancel() }
@@ -875,28 +897,54 @@ class SovereignBleHostManager @Inject constructor(
             if (responseNeeded) {
                 gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
             }
-            val frame = value ?: return
-            val assembled = reassembler.acceptFrame(frame) ?: return
+            val fragment = value ?: return
+            if (preparedWrite) {
+                val key = "${device.address}|${characteristic.uuid}"
+                val buf = preparedWriteBuffers.getOrPut(key) { java.io.ByteArrayOutputStream() }
+                if (offset == 0) buf.reset()
+                buf.write(fragment)
+                return
+            }
+            val assembled = reassembler.acceptFrame(fragment) ?: return
             scope.launch {
                 handleAssembledEnvelope(device, assembled)
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onExecuteWrite(device: BluetoothDevice, requestId: Int, execute: Boolean) {
+            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+            val prefix = "${device.address}|"
+            val keys = preparedWriteBuffers.keys.filter { it.startsWith(prefix) }
+            for (key in keys) {
+                val stream = preparedWriteBuffers.remove(key) ?: continue
+                if (!execute) continue
+                val frame = stream.toByteArray()
+                val assembled = reassembler.acceptFrame(frame) ?: continue
+                scope.launch {
+                    handleAssembledEnvelope(device, assembled)
+                }
             }
         }
     }
 
     private suspend fun handleAssembledEnvelope(device: BluetoothDevice, bytes: ByteArray) {
         val decoded = ProtocolEnvelope.decode(bytes).getOrElse { err ->
-            Log.w(TAG, "Malformed incoming BLE envelope: ${err.message}")
+            Log.w(TAG, "Malformed incoming BLE envelope (${bytes.size}B): ${err.message}")
             return
         }
-        val validation = replayGuard.validateIncoming(
-            envelope = decoded,
-            sessionHmacKey = currentSessionKeys?.hmacKey,
-            sessionContext = currentSessionContext,
-            allowPreAuthCommands = true
-        )
+        val validation = commandValidationMutex.withLock {
+            replayGuard.validateIncoming(
+                envelope = decoded,
+                sessionHmacKey = currentSessionKeys?.hmacKey,
+                sessionContext = currentSessionContext,
+                allowPreAuthCommands = true
+            )
+        }
         when (validation) {
             is CommandValidationResult.Rejected -> {
                 val cmd = CommandType.fromOpCode(decoded.opCode) ?: CommandType.PING
+                Log.w(TAG, "Rejected BLE cmd=${cmd.name} code=${validation.errorCode.name} reason=${validation.reason}")
                 sendAck(
                     device = device,
                     commandId = decoded.commandId,
@@ -943,6 +991,7 @@ class SovereignBleHostManager @Inject constructor(
                         return
                     }
                     runCatching { validation.envelope.decryptPayload(encKey) }.getOrElse { err ->
+                        Log.w(TAG, "Decrypt failed for cmd=${validation.commandType.name}: ${err.message}")
                         sendAck(
                             device,
                             validation.envelope.commandId,
@@ -1015,6 +1064,9 @@ class SovereignBleHostManager @Inject constructor(
 
         val shouldEncrypt = currentSessionKeys != null &&
             (commandType.isSovereignCommand || commandType == CommandType.FETCH_SEGMENT_CHUNK)
+        if (!ack.success) {
+            Log.w(TAG, "BLE cmd=${commandType.name} ack=false code=${ack.errorCode} msg=${ack.message}")
+        }
         if (commandType != CommandType.PAIR_EXCHANGE && commandType != CommandType.AUTH_VERIFY && commandType != CommandType.GET_DEVICE_INFO) {
             replayGuard.recordOutcome(envelope, ack)
         }
@@ -1532,7 +1584,25 @@ class SovereignBleHostManager @Inject constructor(
                 val priorTurns = req.priorTurns.map {
                     com.personalai.primary.memory.AskConversationTurn(it.question, it.answer)
                 }
-                val answer = pipelineCoordinator.runInteractiveAsk(req.question, priorTurns) { fullSoFar ->
+                val answer = pipelineCoordinator.runInteractiveAsk(
+                    question = req.question,
+                    priorTurns = priorTurns,
+                    sessionId = req.sessionId,
+                    onStageChanged = { stage ->
+                        scope.launch {
+                            pushAskStreamEvent(
+                                device = connectedDevice ?: device,
+                                event = SovereignAskStreamEventPayload(
+                                    queryId = req.queryId,
+                                    chunkSeq = -1,
+                                    deltaText = "",
+                                    isFinal = false,
+                                    stageLabel = stage
+                                )
+                            )
+                        }
+                    }
+                ) { fullSoFar ->
                     val now = SystemClock.elapsedRealtime()
                     if (fullSoFar.length > sentLen && (now - lastPushElapsedMs >= 100L || fullSoFar.length - sentLen >= 100)) {
                         val delta = fullSoFar.substring(sentLen)
@@ -1673,19 +1743,29 @@ class SovereignBleHostManager @Inject constructor(
                         )
                     }
                     SovereignReportType.CONVERSATION_DIGEST -> {
-                        val sum = memoryCoordinator.generateSummary(SummaryType.CONVERSATION).getOrThrow()
+                        val tpl = req.templateKey?.ifBlank { null } ?: "EXECUTIVE_BRIEF"
+                        val sum = memoryCoordinator.generateSummary(
+                            summaryType = SummaryType.CONVERSATION,
+                            sessionId = req.sessionId,
+                            templateKey = tpl
+                        ).getOrThrow()
                         SovereignReportResponsePayload(
                             reportType = req.reportType,
                             summaryId = sum.summaryId,
-                            vaultRevision = syncExporter.currentRevision()
+                            vaultRevision = syncExporter.notifyVaultMutated("conversation_digest")
                         )
                     }
                     SovereignReportType.MEETING_DIGEST -> {
-                        val sum = memoryCoordinator.generateSummary(SummaryType.MEETING).getOrThrow()
+                        val tpl = req.templateKey?.ifBlank { null } ?: "EXECUTIVE_BRIEF"
+                        val sum = if (!req.sessionId.isNullOrBlank()) {
+                            meetingIntelligence.get().generateMeetingSummary(req.sessionId!!, templateKey = tpl).getOrThrow()
+                        } else {
+                            memoryCoordinator.generateSummary(SummaryType.MEETING, templateKey = tpl).getOrThrow()
+                        }
                         SovereignReportResponsePayload(
                             reportType = req.reportType,
                             summaryId = sum.summaryId,
-                            vaultRevision = syncExporter.currentRevision()
+                            vaultRevision = syncExporter.notifyVaultMutated("meeting_digest")
                         )
                     }
                     SovereignReportType.PRODUCTIVITY_BRIEF -> {
@@ -1740,10 +1820,16 @@ class SovereignBleHostManager @Inject constructor(
             json.decodeFromString<SovereignSyncDeltaRequestPayload>(envelope.payload.toString(Charsets.UTF_8))
         }.getOrDefault(SovereignSyncDeltaRequestPayload())
 
-        val bundle = syncExporter.exportDelta(req.sinceRevision, req.sinceTimestampMs)
+        val bundle = syncExporter.exportDelta(
+            sinceRevision = req.sinceRevision,
+            sinceTimestampMs = req.sinceTimestampMs,
+            syncTier = req.syncTier,
+            targetSessionId = req.targetSessionId
+        )
         val totalItems = bundle.segments.size + bundle.memories.size + bundle.tasks.size +
             bundle.summaries.size + bundle.askHistory.size + bundle.commitments.size +
-            bundle.decisions.size + bundle.opportunities.size + bundle.people.size
+            bundle.decisions.size + bundle.opportunities.size + bundle.people.size +
+            bundle.speakerTurns.size + bundle.bookmarks.size
         val plainBytes = json.encodeToString(bundle).toByteArray(Charsets.UTF_8)
         val payloadSha256 = ProtocolCrypto.sha256Hex(plainBytes)
         val gzipBytes = SovereignL2capFraming.gzipCompress(plainBytes)
@@ -1758,12 +1844,14 @@ class SovereignBleHostManager @Inject constructor(
                 totalItemCount = totalItems,
                 message = "Inline delta ready (${gzipBytes.size}B)",
                 protocolVersion = 2,
-                payloadSha256 = payloadSha256
+                payloadSha256 = payloadSha256,
+                syncTier = req.syncTier,
+                hasMoreTranscripts = bundle.hasMoreTranscripts
             )
             return buildAck(envelope.commandId, CommandType.SV_SYNC_DELTA, true, dataJson = json.encodeToString(resp))
         }
 
-        val cacheKey = "delta:${req.sinceRevision}"
+        val cacheKey = "delta:${req.sinceRevision}:${req.syncTier.name}:${req.targetSessionId.orEmpty()}"
         l2capServer.cachePayloadForGattFallback(cacheKey, gzipBytes)
         val adapter = bluetoothAdapter
         val keys = currentSessionKeys
@@ -1786,7 +1874,9 @@ class SovereignBleHostManager @Inject constructor(
             totalItemCount = totalItems,
             message = if (psm != null) "L2CAP delta ready (${gzipBytes.size}B)" else "GATT fallback delta ready (${gzipBytes.size}B)",
             protocolVersion = 2,
-            payloadSha256 = payloadSha256
+            payloadSha256 = payloadSha256,
+            syncTier = req.syncTier,
+            hasMoreTranscripts = bundle.hasMoreTranscripts
         )
         return buildAck(envelope.commandId, CommandType.SV_SYNC_DELTA, true, dataJson = json.encodeToString(resp))
     }
@@ -1804,6 +1894,15 @@ class SovereignBleHostManager @Inject constructor(
             ProtocolErrorCode.INVALID_ARGUMENT,
             "Clip not found on Sovereign Vault"
         )
+        if (segment.audioDeleted) {
+            return buildAck(
+                envelope.commandId,
+                CommandType.SV_FETCH_AUDIO_CLIP,
+                false,
+                ProtocolErrorCode.AUDIO_ALREADY_SHREDDED,
+                "Raw audio was already shredded on Sovereign Vault (transcript preserved)."
+            )
+        }
         val wavRes = l2capServer.loadAudioClipWav(req.segmentId)
         if (wavRes.isFailure) {
             return buildAck(
@@ -2046,7 +2145,12 @@ class SovereignBleHostManager @Inject constructor(
             importedIphonePendingCount = segs.count {
                 (it.segment.sourceDeviceId.startsWith("iphone", ignoreCase = true) || it.segment.sessionId.startsWith("ip_")) &&
                     (it.segment.asrStatus == AsrProcessingStatus.PENDING || it.segment.asrStatus == AsrProcessingStatus.PROCESSING)
-            }
+            },
+            pipelineStageName = pipe.currentStageName,
+            estimatedQueueSecondsRemaining = pipe.estimatedSecondsRemaining,
+            thermalPaused = pipe.thermalPaused,
+            activeSessionBookmarkCount = cap.sessionId?.let { runCatching { sessionBookmarkDao.countForSession(it) }.getOrDefault(0) } ?: 0,
+            pipelineQueueItems = pipe.queueItems
         )
     }
 

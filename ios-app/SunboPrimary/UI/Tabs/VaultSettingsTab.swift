@@ -388,21 +388,90 @@ public struct VaultSettingsTab: View {
 
     private var iphoneCompanionInfoCard: some View {
         MindSurfaceCard(background: SunboPalette.surface, borderColor: SunboPalette.border) {
-            GallerySectionLabel("iPhone Stateless Storage", subtitle: "Zero iCloud Backups • Zero Disk Audio")
+            GallerySectionLabel("Companion Security & Storage", subtitle: "Zero iCloud Backups · Hardware Keychain")
+
             Toggle(isOn: Binding(
-                get: { controller.keyBundle.isStatelessMode },
-                set: { controller.setStatelessMode($0) }
+                get: { controller.keyBundle.isStealthDark },
+                set: { controller.updatePrivacyPreferences(stealthDark: $0) }
             )) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Stateless RAM-Only Mode")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Boardroom Stealth Dark")
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(SunboPalette.inkPrimary)
-                    Text("Keeps transcripts, memories, and streamed audio strictly in RAM — zero user files written to iPhone flash. Only the hardware Keychain BLE key (ThisDeviceOnly) is stored.")
+                    Text("Low-glare OLED dark surface for discreet boardroom capture.")
                         .font(.caption)
                         .foregroundStyle(SunboPalette.inkSecondary)
                 }
             }
             .tint(SunboPalette.emerald)
+
+            Divider()
+
+            Toggle(isOn: Binding(
+                get: { controller.keyBundle.isFaceIdLockEnabled },
+                set: { controller.updatePrivacyPreferences(faceIdLock: $0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Face ID & Passcode Lock")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                    Text("Blurs screen in App Switcher and locks notes automatically.")
+                        .font(.caption)
+                        .foregroundStyle(SunboPalette.inkSecondary)
+                }
+            }
+            .tint(SunboPalette.emerald)
+
+            if controller.keyBundle.isFaceIdLockEnabled {
+                HStack(spacing: 6) {
+                    Text("Auto-Lock:")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkSecondary)
+                    ForEach([(0, "Immediate"), (60, "1 min"), (300, "5 min")], id: \.0) { sec, label in
+                        let selected = controller.keyBundle.effectiveAutoLockTimeoutSeconds == sec
+                        Button(label) {
+                            controller.updatePrivacyPreferences(autoLockSeconds: sec)
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(selected ? SunboPalette.linkBlue : SunboPalette.tonalPill, in: Capsule())
+                        .foregroundStyle(selected ? .white : SunboPalette.inkPrimary)
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Divider()
+
+            Toggle(isOn: Binding(
+                get: { controller.keyBundle.isStatelessMode },
+                set: { controller.setStatelessMode($0) }
+            )) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("RAM-Only Burn Mode (Ephemeral)")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                    Text("Off (Default): Encrypted SQLite cache (`FileProtectionComplete`, `isExcludedFromBackup = true`) keeps notes offline. On: RAM-only `:memory:` with instant shred.")
+                        .font(.caption)
+                        .foregroundStyle(SunboPalette.inkSecondary)
+                }
+            }
+            .tint(SunboPalette.amber)
+
+            HStack {
+                StatusPill("iCloud Sync: Disabled", fg: SunboPalette.emerald, bg: SunboPalette.emeraldSoft, systemImage: "icloud.slash.fill")
+                Spacer()
+                SoftPillButton(
+                    "Panic Quick-Wipe",
+                    systemImage: "flame.fill",
+                    fg: SunboPalette.heroCoral,
+                    bg: SunboPalette.heroCoralSoft,
+                    border: SunboPalette.heroCoral.opacity(0.3)
+                ) {
+                    controller.triggerPanicWipe(includeVaultUnpair: false)
+                }
+            }
 
             Divider()
 
@@ -524,9 +593,9 @@ public struct VaultModelManagerView: View {
                     .padding(.bottom, 24)
                 }
             } else {
-                MindSurfaceCard {
-                    ProgressView("Fetching Sovereign Vault model catalog...")
-                        .frame(maxWidth: .infinity, alignment: .center)
+                VStack(spacing: 12) {
+                    SkeletonCardPlaceholder(lineCount: 3)
+                    SkeletonCardPlaceholder(lineCount: 2)
                 }
                 .padding(16)
                 Spacer()

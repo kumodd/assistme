@@ -6,8 +6,10 @@ import SwiftUI
 public struct VaultAudioTab: View {
     @Bindable public var controller: RemoteSovereignController
     public var onOpenSettings: () -> Void = {}
+    public var onOpenJournal: () -> Void = {}
 
     @State private var segmentPendingDelete: RemoteSegmentDto?
+    @State private var viewMode: Int = 0 // 0 = Sessions (Executive), 1 = Raw Clips
 
     private let filterOptions: [(code: String, label: String)] = [
         ("ALL", "All"),
@@ -28,11 +30,16 @@ public struct VaultAudioTab: View {
     ]
 
     public var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                headerArea
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
+        VStack(spacing: 0) {
+            searchAndFilterHeader
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                        Picker("View", selection: $viewMode) {
+                            Text("Sessions (\(controller.snapshot.conversationSessions.count))").tag(0)
+                            Text("Clips (\(controller.filteredSegments.count))").tag(1)
+                        }
+                        .pickerStyle(.segmented)
+
                         if !controller.iosRecorder.localSessions.isEmpty || controller.iosRecorder.queuedUploadCount > 0 {
                             iphoneQueueSection
                         }
@@ -41,37 +48,58 @@ public struct VaultAudioTab: View {
                             batchAsrActionsRow
                         }
 
-                        if controller.highlightedTranscriptId != nil {
-                            HStack {
-                                StatusPill("Showing Cited Source", fg: SunboPalette.heroCoral, bg: SunboPalette.heroCoralSoft, systemImage: "pin.fill")
-                                Spacer()
-                                Button("Clear Highlight") {
-                                    controller.highlightedTranscriptId = nil
+                        if viewMode == 0 {
+                            let sessions = controller.snapshot.conversationSessions
+                            if sessions.isEmpty {
+                                MindSurfaceCard(background: SunboPalette.surfaceMuted, borderColor: SunboPalette.borderSubtle) {
+                                    Text("No sessions synced yet. Start listening on Live or open Voice Journal.")
+                                        .font(.footnote)
+                                        .foregroundStyle(SunboPalette.inkMuted)
+                                    SoftPillButton("Open Voice Journal", systemImage: "book.closed", action: onOpenJournal)
                                 }
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(SunboPalette.linkBlue)
-                            }
-                        }
-
-                        let segments = controller.filteredSegments
-                        if segments.isEmpty {
-                            MindSurfaceCard(background: SunboPalette.surfaceMuted, borderColor: SunboPalette.borderSubtle) {
-                                Text("No clips match this filter. Clips captured on your Sovereign Vault appear here with zero automatic raw audio transfer.")
-                                    .font(.footnote)
-                                    .foregroundStyle(SunboPalette.inkMuted)
+                            } else {
+                                ForEach(sessions) { cs in
+                                    NavigationLink {
+                                        SessionDetailView(controller: controller, sessionId: cs.sessionId)
+                                    } label: {
+                                        SessionFeedRowCard(controller: controller, session: cs)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
                             }
                         } else {
-                            let highlightedId = controller.highlightedTranscriptId
-                            let sessLookup = controller.sessionLookupById
-                            ForEach(segments) { item in
-                                let conv = sessLookup[item.segment.sessionId]
-                                VaultAudioSegmentCardView(
-                                    item: item,
-                                    sessionMeta: conv,
-                                    isHighlighted: item.transcript?.transcriptId != nil && item.transcript?.transcriptId == highlightedId,
-                                    controller: controller,
-                                    onRequestDeleteAudio: { seg in segmentPendingDelete = seg }
-                                )
+                            if controller.highlightedTranscriptId != nil {
+                                HStack {
+                                    StatusPill("Showing Cited Source", fg: SunboPalette.heroCoral, bg: SunboPalette.heroCoralSoft, systemImage: "pin.fill")
+                                    Spacer()
+                                    Button("Clear Highlight") {
+                                        controller.highlightedTranscriptId = nil
+                                    }
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(SunboPalette.linkBlue)
+                                }
+                            }
+
+                            let segments = controller.filteredSegments
+                            if segments.isEmpty {
+                                MindSurfaceCard(background: SunboPalette.surfaceMuted, borderColor: SunboPalette.borderSubtle) {
+                                    Text("No clips match this filter. Clips captured on your Sovereign Vault appear here with zero automatic raw audio transfer.")
+                                        .font(.footnote)
+                                        .foregroundStyle(SunboPalette.inkMuted)
+                                }
+                            } else {
+                                let highlightedId = controller.highlightedTranscriptId
+                                let sessLookup = controller.sessionLookupById
+                                ForEach(segments) { item in
+                                    let conv = sessLookup[item.segment.sessionId]
+                                    VaultAudioSegmentCardView(
+                                        item: item,
+                                        sessionMeta: conv,
+                                        isHighlighted: item.transcript?.transcriptId != nil && item.transcript?.transcriptId == highlightedId,
+                                        controller: controller,
+                                        onRequestDeleteAudio: { seg in segmentPendingDelete = seg }
+                                    )
+                                }
                             }
                         }
                     }
@@ -83,60 +111,45 @@ public struct VaultAudioTab: View {
                     await controller.syncDeltaNow(forceFull: false)
                     await controller.refreshLiveStatus()
                 }
-            }
-            .background(SunboPalette.canvas.ignoresSafeArea())
-            .navigationBarTitleDisplayMode(.inline)
-            .alert("Delete Raw Audio on Vault?", isPresented: Binding(
-                get: { segmentPendingDelete != nil },
-                set: { if !$0 { segmentPendingDelete = nil } }
-            )) {
-                Button("Delete Raw Audio", role: .destructive) {
-                    if let seg = segmentPendingDelete {
-                        controller.triggerPipeline(.deleteSegmentAudio, segmentId: seg.segmentId)
-                    }
-                    segmentPendingDelete = nil
-                }
-                Button("Cancel", role: .cancel) { segmentPendingDelete = nil }
-            } message: {
-                Text("This permanently deletes the encrypted WAV file on your Sovereign Vault while preserving the transcript and extracted 2nd Mind memories.")
-            }
         }
-    }
-
-    private var headerArea: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 2) {
-                    StarEyebrowBadge("On-Demand Encrypted L2CAP Audio")
-                    Text("Vault Audio")
-                        .font(.largeTitle.weight(.bold))
-                        .foregroundStyle(SunboPalette.inkPrimary)
-                }
-                Spacer()
-                HStack(spacing: 8) {
-                    StatusPill(
-                        "\(controller.snapshot.activeAudioChunkCount) WAV • \(SunboFormatters.formatStorageBytes(controller.snapshot.activeAudioBytes))",
-                        fg: SunboPalette.linkBlue,
-                        bg: SunboPalette.linkBlueSoft
-                    )
-                    Button(action: onOpenSettings) {
-                        Image(systemName: "gearshape.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(SunboPalette.inkPrimary)
-                            .frame(width: 34, height: 34)
-                            .background(SunboPalette.surface)
-                            .clipShape(Circle())
-                            .overlay(Circle().stroke(SunboPalette.border, lineWidth: 1))
+        .background(SunboPalette.canvas.ignoresSafeArea())
+        .navigationTitle("Sessions")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                HStack(spacing: 12) {
+                    Button(action: onOpenJournal) {
+                        Image(systemName: "book.closed")
                     }
-                    .buttonStyle(.plain)
+                    .accessibilityLabel("Voice Journal")
+                    Button(action: onOpenSettings) {
+                        Image(systemName: "gearshape")
+                    }
                     .accessibilityLabel("Settings")
                 }
             }
+        }
+        .alert("Delete Raw Audio on Vault?", isPresented: Binding(
+            get: { segmentPendingDelete != nil },
+            set: { if !$0 { segmentPendingDelete = nil } }
+        )) {
+            Button("Delete Raw Audio", role: .destructive) {
+                if let seg = segmentPendingDelete {
+                    controller.triggerPipeline(.deleteSegmentAudio, segmentId: seg.segmentId)
+                }
+                segmentPendingDelete = nil
+            }
+            Button("Cancel", role: .cancel) { segmentPendingDelete = nil }
+        } message: {
+            Text("This permanently deletes the encrypted WAV file on your Sovereign Vault while preserving the transcript and extracted 2nd Mind memories.")
+        }
+    }
 
-            HStack(spacing: 8) {
+    private var searchAndFilterHeader: some View {
+        HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(SunboPalette.inkMuted)
-                TextField("Search transcripts or #clip…", text: $controller.audioSearchQuery)
+                TextField("Search transcripts or sessions…", text: $controller.audioSearchQuery)
                     .font(.subheadline)
                 if !controller.audioSearchQuery.isEmpty {
                     Button { controller.audioSearchQuery = "" } label: {
@@ -144,47 +157,51 @@ public struct VaultAudioTab: View {
                     }
                     .buttonStyle(.plain)
                 }
+                let hasFilter = controller.audioLanguageFilter != "ALL" || controller.audioModeFilter != "ALL"
+                Menu {
+                    Section("Mode") {
+                        ForEach(modeFilterOptions, id: \.code) { opt in
+                            Button {
+                                controller.audioModeFilter = opt.code
+                            } label: {
+                                HStack {
+                                    Text(opt.label)
+                                    if controller.audioModeFilter == opt.code { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                    }
+                    Section("Status & Language") {
+                        ForEach(filterOptions, id: \.code) { opt in
+                            Button {
+                                controller.audioLanguageFilter = opt.code
+                            } label: {
+                                HStack {
+                                    Text(opt.label)
+                                    if controller.audioLanguageFilter == opt.code { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                    }
+                    if hasFilter {
+                        Button("Reset Filters", role: .destructive) {
+                            controller.audioLanguageFilter = "ALL"
+                            controller.audioModeFilter = "ALL"
+                        }
+                    }
+                } label: {
+                    Image(systemName: hasFilter ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                        .font(.title3)
+                        .foregroundStyle(hasFilter ? SunboPalette.linkBlue : SunboPalette.inkMuted)
+                }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 10)
+            .padding(.vertical, 9)
             .background(SunboPalette.surface)
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(SunboPalette.border, lineWidth: 1))
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(filterOptions, id: \.code) { opt in
-                        let selected = controller.audioLanguageFilter == opt.code
-                        SoftPillButton(
-                            opt.label,
-                            fg: selected ? .white : SunboPalette.inkSecondary,
-                            bg: selected ? SunboPalette.inkPrimary : SunboPalette.surface,
-                            border: selected ? nil : SunboPalette.border
-                        ) {
-                            controller.audioLanguageFilter = opt.code
-                        }
-                    }
-                }
-            }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(modeFilterOptions, id: \.code) { opt in
-                        let selected = controller.audioModeFilter == opt.code
-                        SoftPillButton(
-                            opt.label,
-                            fg: selected ? .white : SunboPalette.inkSecondary,
-                            bg: selected ? SunboPalette.linkBlue : SunboPalette.surface,
-                            border: selected ? nil : SunboPalette.border
-                        ) {
-                            controller.audioModeFilter = opt.code
-                        }
-                    }
-                }
-            }
-        }
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(SunboPalette.border, lineWidth: 1))
         .padding(.horizontal, 16)
-        .padding(.top, 10)
+        .padding(.top, 8)
         .padding(.bottom, 6)
     }
 
@@ -323,6 +340,46 @@ private struct VaultAudioSegmentCardView: View {
     }
 }
 
+private struct SessionFeedRowCard: View {
+    let controller: RemoteSovereignController
+    let session: RemoteConversationSessionDto
+
+    var body: some View {
+        let segs = controller.snapshot.segmentsWithTranscripts.filter { $0.segment.sessionId == session.sessionId }
+        let allShredded = !segs.isEmpty && segs.allSatisfy { $0.segment.audioDeleted }
+        let summary = controller.snapshot.summaries.first { $0.sessionId == session.sessionId }
+        let actionCount = controller.snapshot.commitments.filter { $0.sessionId == session.sessionId }.count
+
+        MindSurfaceCard(padding: 14) {
+            HStack(spacing: 8) {
+                StatusPill(SunboFormatters.formatHumanEnum(session.captureModeName), fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft)
+                if allShredded {
+                    AudioShreddedBadge(compact: true)
+                }
+                Spacer()
+                if actionCount > 0 {
+                    StatusPill("\(actionCount) Action(s)", fg: SunboPalette.amber, bg: SunboPalette.amberSoft)
+                }
+            }
+            Text(session.title.isEmpty ? "Session \(SunboFormatters.formatTimestampShort(session.createdAtMs))" : session.title)
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(SunboPalette.inkPrimary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let tldr = summary?.tldr, !tldr.isEmpty {
+                Text(tldr)
+                    .font(.caption)
+                    .foregroundStyle(SunboPalette.inkSecondary)
+                    .lineLimit(2)
+            } else if let preview = segs.compactMap({ $0.transcript?.text }).first, !preview.isEmpty {
+                Text(preview)
+                    .font(.caption)
+                    .foregroundStyle(SunboPalette.inkSecondary)
+                    .lineLimit(2)
+            }
+        }
+    }
+}
+
 private struct VaultAudioSegmentHeaderBlock: View, Equatable {
     let sequenceNumber: Int64
     let asrStatusName: String
@@ -437,7 +494,7 @@ private struct VaultSegmentPlaybackAccessoryView: View {
 
             HStack(spacing: 10) {
                 if segment.audioDeleted {
-                    StatusPill("Raw Audio Auto-Shredded", fg: SunboPalette.inkMuted, bg: SunboPalette.surfaceMuted, systemImage: "checkmark.shield")
+                    AudioShreddedBadge(compact: true)
                 } else {
                     SoftPillButton(
                         isPlaying ? "Stop" : "Stream Over BLE",

@@ -364,4 +364,91 @@ class SovereignProtocolTest {
         )
         assertArrayEquals(wavBytes.copyOfRange(512, wavBytes.size), streamedTail.toByteArray())
     }
+
+    @Test
+    fun `v3 progressive sync, speaker turns, bookmarks, audio shredded error, and mutations round-trip JSON`() {
+        val summary = RemoteSummaryDto(
+            summaryId = "sum-v3",
+            summaryTypeName = "SESSION",
+            title = "Board Sync",
+            periodStartMs = 1_000L,
+            periodEndMs = 2_000L,
+            sessionId = "sess-v3",
+            markdownBody = "# Summary",
+            createdAtMs = 2_500L,
+            tldr = "Approved Q4 budget and assigned compliance audit.",
+            templateKey = "BOARD_MINUTES"
+        )
+        val queueItem = RemotePipelineQueueItemDto(
+            sessionId = "sess-q1",
+            sessionTitle = "Founder Call",
+            stageName = "DIARIZING",
+            queuePosition = 1,
+            estimatedSecondsRemaining = 42,
+            progressFraction = 0.6f
+        )
+        val turn = RemoteSpeakerTurnDto(
+            turnId = "turn-1",
+            sessionId = "sess-v3",
+            segmentId = "seg-v3",
+            speakerLabel = "Speaker 1",
+            speakerDisplayName = "Aarav",
+            text = "We will close Series A paperwork by Friday.",
+            startTimeMs = 1_100L,
+            endTimeMs = 1_900L,
+            confidence = 0.94f,
+            sequenceIndex = 0,
+            isUserCorrected = true
+        )
+        val bookmark = RemoteSessionBookmarkDto(
+            bookmarkId = "bm-1",
+            sessionId = "sess-v3",
+            timestampMs = 1_250L,
+            relativeMs = 250L,
+            label = "Decision",
+            note = "Key pricing concession",
+            createdAtMs = 1_260L
+        )
+        val bundle = SovereignSyncDeltaBundle(
+            latestRevision = 77L,
+            fullSnapshot = false,
+            serverTimeMs = 3_000L,
+            summaries = listOf(summary),
+            protocolVersion = 3,
+            syncTier = SovereignSyncTier.TIER1_EXEC,
+            hasMoreTranscripts = true,
+            speakerTurns = listOf(turn),
+            bookmarks = listOf(bookmark)
+        )
+        val encodedBundle = json.encodeToString(bundle)
+        val decodedBundle = json.decodeFromString<SovereignSyncDeltaBundle>(encodedBundle)
+        assertEquals(SovereignSyncTier.TIER1_EXEC, decodedBundle.syncTier)
+        assertTrue(decodedBundle.hasMoreTranscripts)
+        assertEquals("BOARD_MINUTES", decodedBundle.summaries.first().templateKey)
+        assertEquals("Aarav", decodedBundle.speakerTurns.first().speakerDisplayName)
+        assertEquals("Decision", decodedBundle.bookmarks.first().label)
+
+        val liveStatus = SovereignLiveStatusPayload(
+            captureStateName = "LISTENING",
+            sessionId = "sess-v3",
+            pipelineStageName = "TRANSCRIBING",
+            estimatedQueueSecondsRemaining = 42,
+            thermalPaused = true,
+            activeSessionBookmarkCount = 2,
+            pipelineQueueItems = listOf(queueItem)
+        )
+        val decodedStatus = json.decodeFromString<SovereignLiveStatusPayload>(json.encodeToString(liveStatus))
+        assertTrue(decodedStatus.thermalPaused)
+        assertEquals(2, decodedStatus.activeSessionBookmarkCount)
+        assertEquals("DIARIZING", decodedStatus.pipelineQueueItems.first().stageName)
+
+        assertEquals(ProtocolErrorCode.AUDIO_ALREADY_SHREDDED, ProtocolErrorCode.valueOf("AUDIO_ALREADY_SHREDDED"))
+        val v3Mutations = listOf(
+            SovereignMutationType.ADD_SESSION_BOOKMARK,
+            SovereignMutationType.RENAME_SPEAKER_CLUSTER,
+            SovereignMutationType.EDIT_TRANSCRIPT_TEXT,
+            SovereignMutationType.UPDATE_COMMITMENT_OWNER
+        )
+        assertEquals(4, v3Mutations.size)
+    }
 }

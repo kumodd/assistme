@@ -291,7 +291,8 @@ class MemoryCoordinator @Inject constructor(
     suspend fun generateSummary(
         summaryType: SummaryType,
         sessionId: String? = null,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        templateKey: String = "EXECUTIVE_BRIEF"
     ): Result<SummaryEntity> {
         val settings = settingsRepo.getSettings()
         val useThinking = summaryType == SummaryType.DAILY && settings.eodThinkingBudget > 0
@@ -304,7 +305,8 @@ class MemoryCoordinator @Inject constructor(
             } else {
                 LlmThinkingConfig(enableThinking = false, thinkingTokenBudget = 0)
             },
-            isNightDeepBrief = false
+            isNightDeepBrief = false,
+            templateKey = templateKey.uppercase(Locale.US).ifBlank { "EXECUTIVE_BRIEF" }
         )
     }
 
@@ -313,7 +315,8 @@ class MemoryCoordinator @Inject constructor(
         sessionId: String?,
         nowMs: Long,
         thinkingConfig: LlmThinkingConfig,
-        isNightDeepBrief: Boolean
+        isNightDeepBrief: Boolean,
+        templateKey: String = "EXECUTIVE_BRIEF"
     ): Result<SummaryEntity> {
         _status.value = _status.value.copy(isSummarizing = true, lastError = null)
         return try {
@@ -476,22 +479,36 @@ class MemoryCoordinator @Inject constructor(
             }
 
             val draft = draftRes.getOrThrow()
-            val existingSamePeriod = if (summaryType == SummaryType.DAILY) {
-                memoryDao.findRecentSummaryByType(SummaryType.DAILY, startMs)
-            } else null
+            val normalizedTemplate = templateKey.uppercase(Locale.US).ifBlank { "EXECUTIVE_BRIEF" }
+            val existingSamePeriod = when {
+                summaryType == SummaryType.DAILY -> memoryDao.findRecentSummaryByType(SummaryType.DAILY, startMs)
+                sessionId != null -> memoryDao.getSummariesForSession(sessionId).firstOrNull {
+                    it.templateKey.equals(normalizedTemplate, ignoreCase = true)
+                }
+                else -> null
+            }
+            val formattedBody = formatSummaryBodyForTemplate(draft.markdownBody, draft, normalizedTemplate)
+            val tldrText = extractTldrSummary(draft.markdownBody, draft.keyDecisions, periodLabel)
+            val viewTitle = when (normalizedTemplate) {
+                "FOLLOW_UP_EMAIL" -> "${draft.title} · Follow-Up Email"
+                "BOARD_MINUTES" -> "${draft.title} · Board Minutes"
+                else -> draft.title
+            }
             val entity = SummaryEntity(
                 summaryId = existingSamePeriod?.summaryId ?: UUID.randomUUID().toString(),
                 summaryType = summaryType,
-                title = draft.title,
+                title = viewTitle,
                 periodStartMs = startMs,
                 periodEndMs = endMs,
                 sessionId = sessionId,
-                markdownBody = draft.markdownBody,
+                markdownBody = formattedBody,
                 keyDecisionsJson = json.encodeToString(draft.keyDecisions),
                 pendingTasksJson = json.encodeToString(draft.pendingTasks),
                 followUpsJson = json.encodeToString(draft.followUps),
                 sourceTranscriptIdsJson = json.encodeToString(transcripts.map { it.transcriptId }),
-                createdAtMs = System.currentTimeMillis()
+                createdAtMs = System.currentTimeMillis(),
+                tldr = tldrText,
+                templateKey = normalizedTemplate
             )
             memoryDao.upsertSummary(entity)
             runCatching { searchEngine.indexSummary(entity) }
@@ -510,11 +527,14 @@ class MemoryCoordinator @Inject constructor(
         question: String,
         nowMs: Long = System.currentTimeMillis(),
         priorTurns: List<AskConversationTurn> = emptyList(),
+        sessionId: String? = null,
+        onStageChanged: ((String) -> Unit)? = null,
         onStreamToken: (String) -> Unit = {}
     ): AskAiAnswer {
         val cleaned = question.trim()
         _status.value = _status.value.copy(isAnswering = true, lastError = null)
         return try {
+            onStageChanged?.invoke("Searching Vault...")
             val settings = settingsRepo.getSettings()
             if (settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM) {
                 deviceTierManager.ensureEmbeddingReady()
@@ -523,7 +543,8 @@ class MemoryCoordinator @Inject constructor(
                 question = cleaned,
                 nowMs = nowMs,
                 maxSources = 10,
-                priorTurns = priorTurns
+                priorTurns = priorTurns,
+                sessionId = sessionId
             )
             val sources = retrievalResult.sources
             val detectedIntentLabel = retrievalResult.classified.primaryIntent.displayLabel
@@ -563,6 +584,7 @@ class MemoryCoordinator @Inject constructor(
 
             val llmReady = settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM &&
                 deviceTierManager.ensureLlmReady(isNightDeepBrief = false).isSuccess
+            onStageChanged?.invoke("Generating...")
             var usedProviderName = if (llmReady) {
                 "LiteRT-LM (${llmEngine.activeModelId() ?: "local"})"
             } else {
@@ -1070,6 +1092,127 @@ class MemoryCoordinator @Inject constructor(
         }.trim()
         settingsRepo.setCachedProductivityBrief(fallback)
         return Result.success(fallback)
+    }
+
+    suspend fun editTranscriptText(transcriptId: String, newText: String): Result<TranscriptEntity> = runCatching {
+        val clean = newText.trim()
+        require(clean.isNotEmpty()) { "Transcript text cannot be empty." }
+        val existing = transcriptDao.getById(transcriptId)
+            ?: throw IllegalArgumentException("Transcript not found.")
+        val now = System.currentTimeMillis()
+        transcriptDao.updateText(transcriptId, clean)
+        speakerMeetingDao.updateTurnTextBySegmentId(existing.segmentId, clean, now)
+        val updated = existing.copy(text = clean)
+        runCatching { searchEngine.indexTranscript(updated) }
+        updated
+    }
+
+    suspend fun cascadeRenameInSessionSummaries(
+        sessionId: String,
+        oldNames: List<String>,
+        newName: String
+    ) {
+        val cleanNew = newName.trim()
+        if (cleanNew.isEmpty() || oldNames.isEmpty()) return
+        val summaries = memoryDao.getSummariesForSession(sessionId)
+        for (summary in summaries) {
+            var body = summary.markdownBody
+            var decisions = summary.keyDecisionsJson
+            var tasks = summary.pendingTasksJson
+            var followUps = summary.followUpsJson
+            var tldr = summary.tldr
+            for (old in oldNames) {
+                if (old.isNotBlank() && !old.equals(cleanNew, ignoreCase = true)) {
+                    body = body.replace(old, cleanNew)
+                    decisions = decisions.replace(old, cleanNew)
+                    tasks = tasks.replace(old, cleanNew)
+                    followUps = followUps.replace(old, cleanNew)
+                    tldr = tldr.replace(old, cleanNew)
+                }
+            }
+            if (body != summary.markdownBody ||
+                decisions != summary.keyDecisionsJson ||
+                tasks != summary.pendingTasksJson ||
+                followUps != summary.followUpsJson ||
+                tldr != summary.tldr
+            ) {
+                val updated = summary.copy(
+                    markdownBody = body,
+                    keyDecisionsJson = decisions,
+                    pendingTasksJson = tasks,
+                    followUpsJson = followUps,
+                    tldr = tldr
+                )
+                memoryDao.upsertSummary(updated)
+                runCatching { searchEngine.indexSummary(updated) }
+            }
+        }
+    }
+
+    private fun extractTldrSummary(
+        markdownBody: String,
+        keyDecisions: List<String>,
+        periodLabel: String
+    ): String {
+        val plainLines = markdownBody
+            .lineSequence()
+            .map { it.trim().removePrefix("- ").removePrefix("* ").removePrefix("### ").removePrefix("## ").removePrefix("# ").trim() }
+            .filter { it.length >= 24 && !it.startsWith("Subject:", ignoreCase = true) }
+            .take(2)
+            .toList()
+        if (plainLines.isNotEmpty()) {
+            return plainLines.joinToString(" ").take(320)
+        }
+        if (keyDecisions.isNotEmpty()) {
+            return keyDecisions.take(2).joinToString(" · ").take(320)
+        }
+        return "Executive synthesis for $periodLabel."
+    }
+
+    private fun formatSummaryBodyForTemplate(
+        rawMarkdown: String,
+        draft: GeneratedSummaryDraft,
+        templateKey: String
+    ): String = when (templateKey) {
+        "FOLLOW_UP_EMAIL" -> buildString {
+            appendLine("Subject: Follow-up & Next Steps — ${draft.title}")
+            appendLine()
+            appendLine("Hi team,")
+            appendLine()
+            appendLine("Thank you for the discussion. Below is a concise recap of confirmed decisions and next actions:")
+            appendLine()
+            if (draft.keyDecisions.isNotEmpty()) {
+                appendLine("**Confirmed Decisions**")
+                draft.keyDecisions.forEach { appendLine("- $it") }
+                appendLine()
+            }
+            if (draft.pendingTasks.isNotEmpty()) {
+                appendLine("**Action Items**")
+                draft.pendingTasks.forEach { appendLine("- $it") }
+                appendLine()
+            }
+            if (draft.followUps.isNotEmpty()) {
+                appendLine("**Open Follow-Ups**")
+                draft.followUps.forEach { appendLine("- $it") }
+                appendLine()
+            }
+            append("Best regards,")
+        }.trim()
+        "BOARD_MINUTES" -> buildString {
+            appendLine("## Formal Minutes: ${draft.title}")
+            appendLine()
+            appendLine("### Resolutions & Key Decisions")
+            if (draft.keyDecisions.isEmpty()) appendLine("- No formal resolutions recorded.")
+            else draft.keyDecisions.forEachIndexed { idx, item -> appendLine("${idx + 1}. $item") }
+            appendLine()
+            appendLine("### Assigned Action Register")
+            if (draft.pendingTasks.isEmpty()) appendLine("- No action items recorded.")
+            else draft.pendingTasks.forEach { appendLine("- $it") }
+            appendLine()
+            appendLine("### Discussion Summary")
+            appendLine(rawMarkdown)
+        }.trim()
+        else -> rawMarkdown
     }
 
     fun clearSearchCache() {

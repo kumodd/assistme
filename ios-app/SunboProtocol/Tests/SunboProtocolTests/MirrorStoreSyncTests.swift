@@ -290,4 +290,174 @@ final class MirrorStoreSyncTests: XCTestCase {
         XCTAssertTrue(legacyDecoded.commitments.isEmpty)
         XCTAssertNil(legacyDecoded.dailyBriefing)
     }
+
+    func testProgressiveTierSyncBookmarkEditAndCascadingSpeakerRename() async throws {
+        let store = try SovereignMirrorStore(path: ":memory:")
+        let nowMs: Int64 = 1_700_010_000_000
+
+        // Stage 1: Tier 1 Executive data arrives first (session, summary, commitment)
+        let tier1 = SovereignSyncDeltaBundle(
+            latestRevision: 60,
+            fullSnapshot: false,
+            serverTimeMs: nowMs,
+            summaries: [
+                RemoteSummaryDto(
+                    summaryId: "sum-p1",
+                    summaryTypeName: "SESSION",
+                    title: "Product Sync",
+                    periodStartMs: nowMs,
+                    periodEndMs: nowMs + 60_000,
+                    sessionId: "sess-p1",
+                    markdownBody: "Speaker 2 will deliver the beta.",
+                    createdAtMs: nowMs,
+                    tldr: "Speaker 2 owns beta delivery.",
+                    templateKey: "EXECUTIVE_BRIEF"
+                )
+            ],
+            protocolVersion: 3,
+            conversationSessions: [
+                RemoteConversationSessionDto(
+                    sessionId: "sess-p1",
+                    captureModeName: "MEETING",
+                    title: "Product Sync",
+                    createdAtMs: nowMs,
+                    updatedAtMs: nowMs
+                )
+            ],
+            commitments: [
+                RemoteCommitmentDto(
+                    commitmentId: "com-p1",
+                    ownerRoleName: "OTHER",
+                    ownerName: "Speaker 2",
+                    actionText: "Deliver iOS beta build",
+                    dueLabel: "Friday",
+                    statusName: "OPEN",
+                    sessionId: "sess-p1",
+                    sourceTranscriptId: "tr-p1",
+                    verificationStatusName: "AI_EXTRACTED",
+                    createdAtMs: nowMs,
+                    updatedAtMs: nowMs
+                )
+            ],
+            syncTier: .tier1Exec,
+            hasMoreTranscripts: true
+        )
+        _ = try await store.applyDeltaBundle(tier1, payloadSha256: "sha-t1")
+
+        // Stage 2: Tier 2 transcripts & speaker turns hydrate in background WITHOUT wiping Tier 1 items
+        let tier2 = SovereignSyncDeltaBundle(
+            latestRevision: 60,
+            fullSnapshot: false,
+            serverTimeMs: nowMs + 500,
+            segments: [
+                RemoteSegmentDto(
+                    segmentId: "seg-p1",
+                    sessionId: "sess-p1",
+                    sequenceNumber: 1,
+                    startTimestampMs: nowMs,
+                    endTimestampMs: nowMs + 10_000,
+                    durationMs: 10_000,
+                    wavSizeBytes: 0,
+                    checksum: "none",
+                    syncedAtMs: nowMs,
+                    asrStatusName: "COMPLETED",
+                    audioDeleted: true
+                )
+            ],
+            transcripts: [
+                RemoteTranscriptDto(
+                    transcriptId: "tr-p1",
+                    segmentId: "seg-p1",
+                    sessionId: "sess-p1",
+                    text: "We will ship the btea on Friday.",
+                    language: "en",
+                    startTimeMs: nowMs,
+                    endTimeMs: nowMs + 10_000,
+                    confidence: 0.91,
+                    asrProvider: "local",
+                    createdAtMs: nowMs,
+                    memoryExtractionStatusName: "COMPLETED"
+                )
+            ],
+            protocolVersion: 3,
+            syncTier: .tier2Transcripts,
+            hasMoreTranscripts: false,
+            speakerTurns: [
+                RemoteSpeakerTurnDto(
+                    turnId: "turn-p1",
+                    sessionId: "sess-p1",
+                    segmentId: "seg-p1",
+                    speakerLabel: "Speaker 2",
+                    speakerDisplayName: "Speaker 2",
+                    text: "We will ship the btea on Friday.",
+                    startTimeMs: nowMs,
+                    endTimeMs: nowMs + 10_000
+                )
+            ]
+        )
+        _ = try await store.applyDeltaBundle(tier2, payloadSha256: "sha-t2")
+
+        var snap = try await store.fetchSnapshot()
+        XCTAssertEqual(snap.commitments.count, 1)
+        XCTAssertEqual(snap.summaries.first?.tldr, "Speaker 2 owns beta delivery.")
+        XCTAssertEqual(snap.segmentsWithTranscripts.count, 1)
+        XCTAssertEqual(snap.speakerTurns.first?.speakerDisplayName, "Speaker 2")
+
+        // Bookmark + transcript typo fix + cascading speaker rename + commitment owner update
+        try await store.applyOptimisticMutation(
+            SovereignVaultMutationPayload(
+                mutationId: "mut-bm-1",
+                type: .addSessionBookmark,
+                title: "Key Commitment",
+                sessionId: "sess-p1",
+                timestampMs: nowMs + 2_000
+            )
+        )
+        try await store.applyOptimisticMutation(
+            SovereignVaultMutationPayload(
+                mutationId: "mut-edit-1",
+                type: .editTranscriptText,
+                content: "We will ship the beta on Friday.",
+                sessionId: "sess-p1",
+                segmentId: "seg-p1",
+                transcriptId: "tr-p1"
+            )
+        )
+        try await store.applyOptimisticMutation(
+            SovereignVaultMutationPayload(
+                mutationId: "mut-rename-1",
+                type: .renameSpeakerCluster,
+                sessionId: "sess-p1",
+                speakerLabel: "Speaker 2",
+                ownerName: "Vikram"
+            )
+        )
+
+        snap = try await store.fetchSnapshot()
+        XCTAssertEqual(snap.bookmarks.count, 1)
+        XCTAssertEqual(snap.segmentsWithTranscripts.first?.transcript?.text, "We will ship the beta on Friday.")
+        XCTAssertEqual(snap.speakerTurns.first?.speakerDisplayName, "Vikram")
+        XCTAssertEqual(snap.commitments.first?.ownerName, "Vikram")
+
+        let snippet = try await store.transcriptSnippet(transcriptId: "tr-p1", windowRadius: 1)
+        XCTAssertEqual(snippet.first?.text, "We will ship the beta on Friday.")
+
+        // Reassign commitment owner directly & test purgeLocalOptimisticRecords
+        try await store.applyOptimisticMutation(
+            SovereignVaultMutationPayload(
+                mutationId: "mut-owner-1",
+                type: .updateCommitmentOwner,
+                entityId: "com-p1",
+                statusName: "PRINCIPAL",
+                ownerName: "Me"
+            )
+        )
+        snap = try await store.fetchSnapshot()
+        XCTAssertEqual(snap.commitments.first?.ownerName, "Me")
+        XCTAssertEqual(snap.commitments.first?.ownerRoleName, "PRINCIPAL")
+
+        try await store.purgeLocalOptimisticRecords(mutationId: "mut-bm-1")
+        snap = try await store.fetchSnapshot()
+        XCTAssertTrue(snap.bookmarks.isEmpty)
+    }
 }

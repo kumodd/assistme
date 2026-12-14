@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -101,6 +102,8 @@ fun MeetingDetailScreen(
     var showAddParticipant by remember { mutableStateOf(false) }
     var showEditMeta by remember { mutableStateOf(false) }
     var editingTurn by remember { mutableStateOf<SpeakerTurnEntity?>(null) }
+    var editingTranscriptId by remember { mutableStateOf<String?>(null) }
+    var transcriptDraftText by remember { mutableStateOf("") }
     var showAuditLog by remember { mutableStateOf(false) }
 
     BackHandler(onBack = onBack)
@@ -379,21 +382,48 @@ fun MeetingDetailScreen(
                             }
                         }
                     } else if (uiState.turns.isNotEmpty()) {
-                        items(uiState.turns, key = { it.turnId }) { turn ->
+                        items(uiState.turns.indices.toList(), key = { uiState.turns[it].turnId }) { idx ->
+                            val turn = uiState.turns[idx]
+                            val prev = if (idx > 0) uiState.turns[idx - 1] else null
+                            val prevLabel = prev?.let { it.matchedDisplayName?.takeIf { n -> n.isNotBlank() } ?: it.clusterSpeakerId }
+                            val curLabel = turn.matchedDisplayName?.takeIf { it.isNotBlank() } ?: turn.clusterSpeakerId
+                            val groupedWithPrevious = prevLabel != null && prevLabel.equals(curLabel, ignoreCase = true)
                             SpeakerTurnCard(
                                 turn = turn,
-                                onEditSpeaker = { editingTurn = turn }
+                                groupedWithPrevious = groupedWithPrevious,
+                                onEditSpeaker = { editingTurn = turn },
+                                onEditTranscriptText = turn.transcriptId?.let { trId ->
+                                    {
+                                        editingTranscriptId = trId
+                                        transcriptDraftText = turn.text
+                                    }
+                                }
                             )
                         }
                     } else {
                         items(uiState.transcripts, key = { it.transcriptId }) { tr ->
                             MindSurfaceCard {
-                                Text(
-                                    text = "${formatRelativeMmSs(tr.startTimeMs - (session?.createdAtMs ?: tr.startTimeMs))} • ${tr.speakerLabel ?: "Unattributed"}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = SecondMindColors.CyanAccent
-                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "${formatRelativeMmSs(tr.startTimeMs - (session?.createdAtMs ?: tr.startTimeMs))} • ${tr.speakerLabel ?: "Unattributed"}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = SecondMindColors.CyanAccent
+                                    )
+                                    IconButton(
+                                        onClick = {
+                                            editingTranscriptId = tr.transcriptId
+                                            transcriptDraftText = tr.text
+                                        },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(Icons.Default.Edit, contentDescription = "Edit transcript", tint = SecondMindColors.MutedText, modifier = Modifier.size(15.dp))
+                                    }
+                                }
                                 Text(tr.text, style = MaterialTheme.typography.bodyMedium, color = SecondMindColors.PrimaryInk)
                             }
                         }
@@ -595,14 +625,61 @@ fun MeetingDetailScreen(
             }
         )
     }
+
+    editingTranscriptId?.let { trId ->
+        AlertDialog(
+            onDismissRequest = { editingTranscriptId = null },
+            containerColor = SecondMindColors.CardSurface,
+            title = { Text("Fix Transcript Text") },
+            text = {
+                OutlinedTextField(
+                    value = transcriptDraftText,
+                    onValueChange = { transcriptDraftText = it },
+                    label = { Text("Corrected transcript") },
+                    minLines = 3,
+                    maxLines = 8,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = transcriptDraftText.trim().isNotEmpty(),
+                    onClick = {
+                        viewModel.editTranscriptText(trId, transcriptDraftText)
+                        editingTranscriptId = null
+                    }
+                ) { Text("Save Text") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingTranscriptId = null }) { Text("Cancel") }
+            }
+        )
+    }
+}
+
+private val SpeakerDistinctPalette = listOf(
+    Color(0xFF2563EB),
+    Color(0xFF059669),
+    Color(0xFFD97706),
+    Color(0xFF7C3AED),
+    Color(0xFFDB2777),
+    Color(0xFF0891B2)
+)
+
+private fun speakerDistinctColor(label: String): Color {
+    val idx = kotlin.math.abs(label.lowercase().hashCode()) % SpeakerDistinctPalette.size
+    return SpeakerDistinctPalette[idx]
 }
 
 @Composable
 private fun SpeakerTurnCard(
     turn: SpeakerTurnEntity,
-    onEditSpeaker: () -> Unit
+    groupedWithPrevious: Boolean = false,
+    onEditSpeaker: () -> Unit,
+    onEditTranscriptText: (() -> Unit)? = null
 ) {
     val label = turn.matchedDisplayName?.takeIf { it.isNotBlank() } ?: turn.clusterSpeakerId
+    val speakerAccent = speakerDistinctColor(label)
     val (stateBadge, stateColor) = when {
         turn.isManuallyCorrected -> "Verified" to SecondMindColors.EmeraldPrivacy
         turn.matchState == SpeakerMatchState.IDENTIFIED -> "Matched · ${(turn.matchConfidence * 100).toInt()}%" to SecondMindColors.EmeraldPrivacy
@@ -612,52 +689,78 @@ private fun SpeakerTurnCard(
     }
 
     MindSurfaceCard {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+        if (!groupedWithPrevious) {
             Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier
-                    .weight(1f)
-                    .clickable(onClick = onEditSpeaker)
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = stateColor.copy(alpha = 0.14f)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable(onClick = onEditSpeaker)
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = speakerAccent.copy(alpha = 0.14f)
                     ) {
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = stateColor,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Icon(
-                            imageVector = Icons.Default.Edit,
-                            contentDescription = "Edit speaker",
-                            tint = stateColor,
-                            modifier = Modifier.size(12.dp)
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = speakerAccent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Icon(
+                                imageVector = Icons.Default.Edit,
+                                contentDescription = "Rename speaker",
+                                tint = speakerAccent,
+                                modifier = Modifier.size(12.dp)
+                            )
+                        }
+                    }
+                    if (turn.isOverlappingSpeech) {
+                        StatusPill(label = "Overlap", dotColor = SecondMindColors.AmberHighlight, containerColor = SecondMindColors.AmberContainer)
                     }
                 }
-                if (turn.isOverlappingSpeech) {
-                    StatusPill(label = "Overlap", dotColor = SecondMindColors.AmberHighlight, containerColor = SecondMindColors.AmberContainer)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "${formatRelativeMmSs(turn.relativeStartMs)} • $stateBadge",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = stateColor
+                    )
+                    if (onEditTranscriptText != null) {
+                        IconButton(onClick = onEditTranscriptText, modifier = Modifier.size(26.dp)) {
+                            Icon(Icons.Default.Edit, contentDescription = "Fix text", tint = SecondMindColors.MutedText, modifier = Modifier.size(14.dp))
+                        }
+                    }
                 }
             }
-            Text(
-                text = "${formatRelativeMmSs(turn.relativeStartMs)} • $stateBadge",
-                style = MaterialTheme.typography.labelSmall,
-                color = SecondMindColors.MutedText
-            )
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "↳ ${formatRelativeMmSs(turn.relativeStartMs)} • $label",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = speakerAccent
+                )
+                if (onEditTranscriptText != null) {
+                    IconButton(onClick = onEditTranscriptText, modifier = Modifier.size(24.dp)) {
+                        Icon(Icons.Default.Edit, contentDescription = "Fix text", tint = SecondMindColors.MutedText, modifier = Modifier.size(14.dp))
+                    }
+                }
+            }
         }
         Text(
             text = turn.text.ifBlank { "[Speech segment]" },
@@ -748,6 +851,13 @@ private fun CorrectSpeakerDialog(
                         "Apply to all turns by ${turn.clusterSpeakerId}",
                         style = MaterialTheme.typography.bodySmall,
                         color = SecondMindColors.PrimaryInk
+                    )
+                }
+                if (applyToCluster) {
+                    Text(
+                        "Renaming updates all turns, summary mentions, and action item owners in this meeting.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SecondMindColors.CyanAccent
                     )
                 }
             }

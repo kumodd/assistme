@@ -125,6 +125,7 @@ public enum ProtocolErrorCode: String, Codable, Sendable, Equatable {
     case invalidArgument = "INVALID_ARGUMENT"
     case unsupportedVersion = "UNSUPPORTED_VERSION"
     case internalError = "INTERNAL_ERROR"
+    case audioAlreadyShredded = "AUDIO_ALREADY_SHREDDED"
 }
 
 public enum SyncTransportMode: String, Codable, Sendable, Equatable {

@@ -1,6 +1,7 @@
 package com.personalai.primary.sovereign
 
 import com.personalai.primary.data.db.CaptureMode
+import com.personalai.protocol.RemotePipelineQueueItemDto
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -65,7 +66,11 @@ data class SovereignPipelineSnapshot(
     val streamingTranscriptText: String = "",
     val lastProviderUsed: String? = null,
     val backoffMessage: String? = null,
-    val lastError: String? = null
+    val lastError: String? = null,
+    val currentStageName: String = "IDLE",
+    val estimatedSecondsRemaining: Int = 0,
+    val thermalPaused: Boolean = false,
+    val queueItems: List<RemotePipelineQueueItemDto> = emptyList()
 )
 
 sealed interface SovereignCaptureEvent {

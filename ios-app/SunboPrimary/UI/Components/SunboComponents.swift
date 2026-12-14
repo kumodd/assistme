@@ -237,17 +237,21 @@ public struct MetricTile: View {
     }
 }
 
-/// Renders structured Markdown headings, bullets, and inline styling cleanly in SwiftUI.
+/// Renders structured Markdown headings, bullets, and inline styling cleanly in SwiftUI,
+/// plus optional clickable `[MM:SS]` / `[S#]` source citation pills.
 public struct MarkdownBlockText: View {
     public let text: String
     public var font: Font = .body
+    public var onCitationTap: ((String) -> Void)? = nil
 
-    public init(_ text: String, font: Font = .body) {
+    public init(_ text: String, font: Font = .body, onCitationTap: ((String) -> Void)? = nil) {
         self.text = text
         self.font = font
+        self.onCitationTap = onCitationTap
     }
 
     public var body: some View {
+        let citations = onCitationTap == nil ? [] : extractCitationTokens(from: text)
         VStack(alignment: .leading, spacing: 6) {
             ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -285,6 +289,26 @@ public struct MarkdownBlockText: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            if let onCitationTap, !citations.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(citations, id: \.self) { token in
+                            Button {
+                                onCitationTap(token)
+                            } label: {
+                                Label(token, systemImage: "quote.opening")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(SunboPalette.linkBlue)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(SunboPalette.linkBlueSoft, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(.top, 2)
+            }
         }
         .textSelection(.enabled)
     }
@@ -298,6 +322,118 @@ public struct MarkdownBlockText: View {
             markdown: raw,
             options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         )) ?? AttributedString(raw)
+    }
+
+    private func extractCitationTokens(from raw: String) -> [String] {
+        let pattern = #"\[(S\d+|\d{1,2}:\d{2}(?::\d{2})?)\]"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let ns = raw as NSString
+        var seen = Set<String>()
+        var out: [String] = []
+        for match in regex.matches(in: raw, range: NSRange(location: 0, length: ns.length)) {
+            let token = ns.substring(with: match.range(at: 1))
+            if seen.insert(token).inserted {
+                out.append(token)
+            }
+            if out.count >= 8 { break }
+        }
+        return out
+    }
+}
+
+/// Non-blocking animated skeleton shimmer bar used instead of blocking full-screen spinners.
+public struct SkeletonBlock: View {
+    public var height: CGFloat = 14
+    public var widthFraction: CGFloat = 1.0
+    @State private var shimmerOpacity: Double = 0.35
+
+    public init(height: CGFloat = 14, widthFraction: CGFloat = 1.0) {
+        self.height = height
+        self.widthFraction = widthFraction
+    }
+
+    public var body: some View {
+        GeometryReader { geo in
+            RoundedRectangle(cornerRadius: height / 2, style: .continuous)
+                .fill(SunboPalette.inkMuted.opacity(shimmerOpacity))
+                .frame(width: max(24, geo.size.width * widthFraction), height: height)
+        }
+        .frame(height: height)
+        .onAppear {
+            withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+                shimmerOpacity = 0.72
+            }
+        }
+    }
+}
+
+public struct SkeletonCardPlaceholder: View {
+    public var lineCount: Int = 3
+    public init(lineCount: Int = 3) { self.lineCount = lineCount }
+
+    public var body: some View {
+        MindSurfaceCard {
+            SkeletonBlock(height: 15, widthFraction: 0.48)
+            ForEach(0..<lineCount, id: \.self) { idx in
+                SkeletonBlock(height: 12, widthFraction: idx == lineCount - 1 ? 0.65 : 0.94)
+            }
+        }
+    }
+}
+
+/// Graceful inline explanation banner for Vault-only features when the Sovereign Vault is out of BLE range.
+public struct InlineOfflineGateBanner: View {
+    public let featureName: String
+    public let detail: String
+
+    public init(
+        featureName: String,
+        detail: String = "Offline cached reading & export remain available. Move within Bluetooth range of Sovereign Vault to run on-device AI."
+    ) {
+        self.featureName = featureName
+        self.detail = detail
+    }
+
+    public var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "wave.3.left.circle.fill")
+                .font(.title3)
+                .foregroundStyle(SunboPalette.amber)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("\(featureName) paused — Sovereign Vault out of range")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(SunboPalette.inkPrimary)
+                Text(detail)
+                    .font(.caption2)
+                    .foregroundStyle(SunboPalette.inkSecondary)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(SunboPalette.amberSoft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(SunboPalette.amber.opacity(0.28), lineWidth: 1)
+        )
+    }
+}
+
+/// Subtle zero-raw-audio trust badge shown everywhere raw audio has been cryptographically wiped after ASR.
+public struct AudioShreddedBadge: View {
+    public var compact: Bool = true
+    public init(compact: Bool = true) { self.compact = compact }
+
+    public var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "checkmark.shield.fill")
+                .font(.caption2.weight(.bold))
+            Text(compact ? "Audio Shredded" : "Raw Audio Shredded on Vault · Transcript Preserved")
+                .font(.caption2.weight(.semibold))
+        }
+        .foregroundStyle(SunboPalette.emerald)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(SunboPalette.emeraldSoft, in: Capsule())
     }
 }
 

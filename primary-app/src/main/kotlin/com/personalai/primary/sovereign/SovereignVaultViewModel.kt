@@ -3,10 +3,13 @@ package com.personalai.primary.sovereign
 import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
+import android.os.StatFs
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
@@ -36,6 +39,8 @@ import com.personalai.primary.data.db.MemoryCategory
 import com.personalai.primary.data.db.MemoryDao
 import com.personalai.primary.data.db.MemoryItemEntity
 import com.personalai.primary.data.db.SegmentWithTranscript
+import com.personalai.primary.data.db.SessionBookmarkDao
+import com.personalai.primary.data.db.SessionBookmarkEntity
 import com.personalai.primary.data.db.SpeakerMeetingDao
 import com.personalai.primary.data.db.SummaryEntity
 import com.personalai.primary.data.db.SummaryType
@@ -131,6 +136,11 @@ data class SovereignVaultUiState(
     val decisionsCount: Int = 0,
     val opportunitiesCount: Int = 0,
     val activeRisksCount: Int = 0,
+    val batteryPct: Int = -1,
+    val isBatteryCharging: Boolean = false,
+    val freeStorageBytes: Long = 0L,
+    val totalStorageBytes: Long = 0L,
+    val thermalStatus: Int = 0,
     // Clean read-only adapter so Sovereign Vault reuses AskAiTab & MemoryHubTab with zero duplicated UI!
     val sharedMemoryUiState: PrimaryUiState = PrimaryUiState(
         permissions = PrimaryPermissionsSnapshot(canUseBle = true, items = emptyList())
@@ -161,7 +171,8 @@ class SovereignVaultViewModel @Inject constructor(
     private val localModelRegistry: LocalModelRegistry,
     private val bleHostManager: SovereignBleHostManager,
     private val syncExporter: SovereignVaultSyncExporter,
-    private val sessionManager: AndroidRecordingSessionManager
+    private val sessionManager: AndroidRecordingSessionManager,
+    private val sessionBookmarkDao: SessionBookmarkDao
 ) : ViewModel() {
 
     val liveMeterFlow: StateFlow<SovereignLiveMeter> = stateMachine.liveMeter
@@ -518,6 +529,8 @@ class SovereignVaultViewModel @Inject constructor(
             streamingAskText = memB.streamingAsk
         )
 
+        val hw = readHardwareTelemetry()
+
         SovereignVaultUiState(
             permissions = capB.permissions,
             capture = capB.capture,
@@ -560,6 +573,11 @@ class SovereignVaultViewModel @Inject constructor(
             decisionsCount = modeBundle.execCounts.decisions,
             opportunitiesCount = modeBundle.execCounts.opportunities,
             activeRisksCount = modeBundle.execCounts.risks,
+            batteryPct = hw.batteryPct,
+            isBatteryCharging = hw.isCharging,
+            freeStorageBytes = hw.freeBytes,
+            totalStorageBytes = hw.totalBytes,
+            thermalStatus = hw.thermalStatus,
             sharedMemoryUiState = sharedPrimaryAdapter
         )
     }.stateIn(
@@ -1138,6 +1156,54 @@ class SovereignVaultViewModel @Inject constructor(
             _aiBrief.value = null
             _storageNotice.value = "All local audio, transcripts, and memories wiped."
         }
+    }
+
+    fun addActiveBookmark(label: String = "Highlight") {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cap = stateMachine.captureSnapshot.value
+            val sid = cap.sessionId ?: return@launch
+            val now = System.currentTimeMillis()
+            val conv = runCatching { executiveDao.getConversationSession(sid) }.getOrNull()
+            val startMs = conv?.startTimestampMs?.takeIf { it > 0L } ?: cap.startedAtMs.takeIf { it > 0L } ?: now
+            val bm = SessionBookmarkEntity(
+                bookmarkId = java.util.UUID.randomUUID().toString(),
+                sessionId = sid,
+                timestampMs = now,
+                relativeMs = (now - startMs).coerceAtLeast(0L),
+                label = label.ifBlank { "Highlight" },
+                note = "",
+                createdAtMs = now
+            )
+            sessionBookmarkDao.insertBookmark(bm)
+            syncExporter.notifyVaultMutated("bookmark_added")
+            _storageNotice.value = "Bookmarked moment in active session."
+        }
+    }
+
+    private data class HardwareTelemetry(
+        val batteryPct: Int,
+        val isCharging: Boolean,
+        val freeBytes: Long,
+        val totalBytes: Long,
+        val thermalStatus: Int
+    )
+
+    private fun readHardwareTelemetry(): HardwareTelemetry {
+        val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = (intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100).coerceAtLeast(1)
+        val pct = if (level >= 0) (level * 100) / scale else -1
+        val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+        val stat = runCatching { StatFs(context.filesDir.absolutePath) }.getOrNull()
+        val thermal = deviceTierManager.readThermalStatus()
+        return HardwareTelemetry(
+            batteryPct = pct,
+            isCharging = charging,
+            freeBytes = stat?.availableBytes ?: 0L,
+            totalBytes = stat?.totalBytes ?: 0L,
+            thermalStatus = thermal
+        )
     }
 
     fun prepareForRoleSwitch() {

@@ -50,6 +50,26 @@ public struct RemoteSyncStatus: Sendable, Equatable {
     public var wasDuplicateSkipped: Bool = false
 }
 
+public enum VaultLinkHealth: Equatable, Sendable {
+    case readyEncrypted
+    case connecting
+    case reconnecting
+    case staleLink
+    case disconnected
+    case unpaired
+
+    public var label: String {
+        switch self {
+        case .readyEncrypted: return "AES-256 Vault Ready"
+        case .connecting: return "Linking Vault…"
+        case .reconnecting: return "Reconnecting…"
+        case .staleLink: return "Link Stale — Verifying"
+        case .disconnected: return "Vault Disconnected"
+        case .unpaired: return "Not Paired"
+        }
+    }
+}
+
 public enum MemoryVaultFilter: String, CaseIterable, Sendable {
     case active = "Active"
     case pinned = "Pinned"
@@ -113,9 +133,17 @@ public final class RemoteSovereignController {
     // Remote Ask Sunbo
     public var streamingAskText: String = ""
     public var isAskingRemote: Bool = false
+    public var askStageLabel: String?
+    public var askPartialInterrupted: Bool = false
     public var latestAskAnswer: AskAnswerState?
     public var askSessionTurns: [AskAnswerState] = []
     public var prefillAskQuestion: String?
+
+    // Progressive Sync & Resilience
+    public var isSyncingTier2Transcripts: Bool = false
+    public var interruptedSyncMessage: String?
+    public var isLinkStale: Bool = false
+    public var isOutboxNearLimit: Bool = false
 
     // Remote AI Reports (Digests & Productivity Brief)
     public var aiBrief: String?
@@ -147,7 +175,7 @@ public final class RemoteSovereignController {
     private var bannerDismissTask: Task<Void, Never>?
 
     private let credentialsStore: KeychainCredentialsStore
-    private let mirrorStore: SovereignMirrorStore
+    private var mirrorStore: SovereignMirrorStore
     private let bleManager: SovereignBleCentralManager
     private var activeAskQueryId: String?
     private var activeAskQuestion: String = ""
@@ -158,6 +186,7 @@ public final class RemoteSovereignController {
     private var consecutiveWatchdogMisses = 0
     private var hasHydratedStatelessSession = false
     private var hasRequestedNotificationPermission = false
+    private var interruptedDeltaBuffer: (cacheKey: String, data: Data)?
 
     public init(
         credentialsStore: KeychainCredentialsStore,
@@ -201,7 +230,29 @@ public final class RemoteSovereignController {
     }
 
     public var isPaired: Bool { keyBundle.isPaired }
-    public var isReady: Bool { bleState == .ready }
+    public var isReady: Bool { bleState == .ready && !isLinkStale }
+
+    public var linkHealth: VaultLinkHealth {
+        if !isPaired { return .unpaired }
+        if isLinkStale { return .staleLink }
+        switch bleState {
+        case .ready, .synchronizing:
+            return .readyEncrypted
+        case .connecting, .connected, .authenticating:
+            return .connecting
+        case .syncError, .disconnected:
+            return .disconnected
+        }
+    }
+
+    public func replaceMirrorStore(_ newStore: SovereignMirrorStore) async {
+        self.mirrorStore = newStore
+        await rehydrateStatelessKeychainOutboxIfNeeded()
+        await reloadMirrorSnapshot()
+        if isReady && keyBundle.isStatelessMode && !hasHydratedStatelessSession {
+            await syncDeltaNow(forceFull: true)
+        }
+    }
 
     public var isAndroidSessionActive: Bool {
         let stateName = liveStatus?.captureStateName.uppercased() ?? ""
@@ -651,7 +702,10 @@ public final class RemoteSovereignController {
             )
             guard let jsonStr = encodeJson(payload) else { return }
             let ack = await bleManager.sendSovereignCommand(type: .svControlCapture, payloadJson: jsonStr, timeoutSeconds: 10)
-            if ack?.success != true {
+            if ack?.success == true {
+                SunboHaptics.impact(action == .stop ? .rigid : .medium)
+            } else {
+                SunboHaptics.notification(.warning)
                 showNotice(ack?.message.nilIfEmpty ?? "Android status: \(ack?.errorCode.rawValue ?? "Waiting")")
             }
             await refreshLiveStatus()
@@ -789,6 +843,10 @@ public final class RemoteSovereignController {
     // MARK: - Remote Ask Sunbo (Live Streaming Over BLE)
 
     public func askQuestion(_ rawQuestion: String) {
+        askSessionQuestion(sessionId: nil, question: rawQuestion)
+    }
+
+    public func askSessionQuestion(sessionId: String?, question rawQuestion: String) {
         let q = rawQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
         guard isReady else {
@@ -799,6 +857,8 @@ public final class RemoteSovereignController {
         activeAskQueryId = qid
         activeAskQuestion = q
         streamingAskText = ""
+        askPartialInterrupted = false
+        askStageLabel = "Searching Vault…"
         isAskingRemote = true
 
         askTimeoutTask?.cancel()
@@ -806,7 +866,9 @@ public final class RemoteSovereignController {
             try? await Task.sleep(for: .seconds(180))
             guard let self, self.activeAskQueryId == qid, self.isAskingRemote else { return }
             self.isAskingRemote = false
+            self.askStageLabel = nil
             self.activeAskQueryId = nil
+            self.askPartialInterrupted = !self.streamingAskText.isEmpty
             self.showNotice("Ask Sunbo timed out — verify Local AI runtime on Sovereign Vault.")
         }
 
@@ -814,11 +876,12 @@ public final class RemoteSovereignController {
             AskPriorTurnDto(question: $0.question, answer: $0.answer)
         }
         Task {
-            guard let payloadJson = encodeJson(SovereignAskRequestPayload(queryId: qid, question: q, priorTurns: priorTurns)) else { return }
+            guard let payloadJson = encodeJson(SovereignAskRequestPayload(queryId: qid, question: q, priorTurns: priorTurns, sessionId: sessionId)) else { return }
             let ack = await bleManager.sendSovereignCommand(type: .svAskQuestion, payloadJson: payloadJson, timeoutSeconds: 12)
             if ack?.success != true {
                 askTimeoutTask?.cancel()
                 isAskingRemote = false
+                askStageLabel = nil
                 activeAskQueryId = nil
                 showNotice(ack?.message ?? "Unable to send Ask Sunbo to Sovereign Vault.")
             }
@@ -828,7 +891,25 @@ public final class RemoteSovereignController {
     public func startNewAskSession() {
         stopAskAi()
         latestAskAnswer = nil
+        askPartialInterrupted = false
+        askStageLabel = nil
         askSessionTurns = []
+    }
+
+    public func openHistoricalAskItem(_ item: RemoteAskAuditDto) {
+        stopAskAi()
+        askPartialInterrupted = false
+        askStageLabel = nil
+        let restored = AskAnswerState(
+            queryId: item.queryId,
+            question: item.question,
+            answer: item.answer,
+            citedSources: [],
+            providerUsed: item.providerUsed,
+            grounded: true
+        )
+        askSessionTurns = [restored]
+        latestAskAnswer = restored
     }
 
     public func stopAskAi() {
@@ -837,6 +918,8 @@ public final class RemoteSovereignController {
         askTimeoutTask = nil
         activeAskQueryId = nil
         isAskingRemote = false
+        askStageLabel = nil
+        askPartialInterrupted = false
         let hadPartial = !streamingAskText.isEmpty
         streamingAskText = ""
         if hadPartial { showNotice("Generation stopped.") }
@@ -1023,6 +1106,141 @@ public final class RemoteSovereignController {
         )
     }
 
+    public func addActiveBookmark(label: String = "Highlight", note: String = "") {
+        guard let sid = liveStatus?.sessionId, !sid.isEmpty else {
+            showNotice("Start capture before bookmarking a moment.")
+            return
+        }
+        SunboHaptics.impact(.light)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        submitMutation(
+            SovereignVaultMutationPayload(
+                type: .addSessionBookmark,
+                title: label,
+                content: note,
+                sessionId: sid,
+                timestampMs: nowMs
+            )
+        )
+        showNotice("Moment bookmarked")
+    }
+
+    public func renameSpeakerCluster(sessionId: String, turnId: String?, oldLabel: String, newName: String) {
+        let clean = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        SunboHaptics.impact(.medium)
+        submitMutation(
+            SovereignVaultMutationPayload(
+                type: .renameSpeakerCluster,
+                sessionId: sessionId,
+                turnId: turnId,
+                speakerLabel: oldLabel,
+                ownerName: clean
+            )
+        )
+        showNotice("Renamed \(oldLabel) -> \(clean)")
+    }
+
+    public func editTranscriptText(transcriptId: String, segmentId: String?, newText: String) {
+        let clean = newText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        submitMutation(
+            SovereignVaultMutationPayload(
+                type: .editTranscriptText,
+                content: clean,
+                segmentId: segmentId,
+                transcriptId: transcriptId
+            )
+        )
+        showNotice("Transcript updated & synced")
+    }
+
+    public func reassignCommitmentOwner(commitmentId: String, newOwner: String, isSelf: Bool? = nil) {
+        let clean = newOwner.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        let roleName: String = if let isSelf {
+            isSelf ? "PRINCIPAL" : "OTHER"
+        } else if clean.caseInsensitiveCompare("Self") == .orderedSame
+            || clean.caseInsensitiveCompare("Principal") == .orderedSame
+            || clean.caseInsensitiveCompare("Me") == .orderedSame {
+            "PRINCIPAL"
+        } else {
+            "OTHER"
+        }
+        SunboHaptics.impact(.light)
+        submitMutation(
+            SovereignVaultMutationPayload(
+                type: .updateCommitmentOwner,
+                entityId: commitmentId,
+                statusName: roleName,
+                ownerName: clean
+            )
+        )
+    }
+
+    public func generateSessionView(sessionId: String, templateKey: String) {
+        guard !isGeneratingReport else { return }
+        guard isReady else {
+            showNotice("Connect to Sovereign Vault over Bluetooth to generate a \(templateKey.replacingOccurrences(of: "_", with: " ").lowercased()) view.")
+            return
+        }
+        isGeneratingReport = true
+        Task {
+            defer { isGeneratingReport = false }
+            let req = SovereignReportRequestPayload(reportType: .meetingDigest, sessionId: sessionId, templateKey: templateKey)
+            guard let payloadJson = encodeJson(req) else { return }
+            let ack = await bleManager.sendSovereignCommand(
+                type: .svGenerateAiReport,
+                payloadJson: payloadJson,
+                timeoutSeconds: 120,
+                retries: 1
+            )
+            if ack?.success == true {
+                showNotice("Generated \(SunboFormatters.formatHumanEnum(templateKey)) view.")
+                await syncDeltaNow(forceFull: false)
+            } else {
+                showNotice(ack?.message ?? "Failed generating alternate summary view.")
+            }
+        }
+    }
+
+    public func transcriptEvidenceWindow(transcriptId: String, timestampMs: Int64? = nil, windowRadius: Int = 2) async -> [RemoteTranscriptDto] {
+        (try? await mirrorStore.transcriptSnippet(transcriptId: transcriptId, timestampMs: timestampMs, windowRadius: windowRadius)) ?? []
+    }
+
+    public func triggerPanicWipe(includeVaultUnpair: Bool = true) {
+        SunboHaptics.notification(.warning)
+        audioPlayer.stop()
+        RemoteAudioPlayer.shredLegacyDiskCache()
+        AppEnvironment.shredOnDiskMirrorFiles()
+        clearAllLocalTaskReminders()
+        latestAskAnswer = nil
+        askSessionTurns = []
+        streamingAskText = ""
+        aiBrief = nil
+        Task {
+            try? await mirrorStore.wipeAll()
+            if includeVaultUnpair {
+                bleManager.unpair()
+            } else {
+                credentialsStore.resetVaultRevision()
+            }
+            keyBundle = credentialsStore.getOrCreateIdentity()
+            syncStatus = RemoteSyncStatus()
+            await reloadMirrorSnapshot()
+            showNotice("Companion cache and credentials wiped cleanly.")
+        }
+    }
+
+    public func updatePrivacyPreferences(stealthDark: Bool? = nil, faceIdLock: Bool? = nil, autoLockSeconds: Int? = nil) {
+        keyBundle = credentialsStore.setPrivacyPreferences(
+            stealthDark: stealthDark,
+            faceIdLock: faceIdLock,
+            autoLockTimeoutSeconds: autoLockSeconds
+        )
+        AppEnvironment.shared.privacyLockManager.refreshPreferenceLockState()
+    }
+
     public func requestExecutiveBackfill() {
         submitMutation(SovereignVaultMutationPayload(type: .backfillExecutiveRecords))
         showNotice("Scanning transcripts for executive intelligence on Sovereign Vault…")
@@ -1065,109 +1283,197 @@ public final class RemoteSovereignController {
         }
     }
 
-    // MARK: - Incremental Delta Sync & On-Demand Audio Fetch
+    // MARK: - Progressive 2-Tier Delta Sync & On-Demand Audio Fetch
 
     public func syncDeltaNow(forceFull: Bool = false) async {
         guard isReady, !syncInFlight else { return }
         syncInFlight = true
         syncStatus.isSyncing = true
         syncStatus.lastSyncError = nil
+        interruptedSyncMessage = nil
         defer {
             syncInFlight = false
             syncStatus.isSyncing = false
+            isSyncingTier2Transcripts = false
         }
 
         let sinceRev: Int64 = forceFull ? 0 : keyBundle.lastVaultRevision
         let sinceTs: Int64 = forceFull ? 0 : (keyBundle.lastSyncTimestampMs ?? 0)
-        guard let reqJson = encodeJson(SovereignSyncDeltaRequestPayload(sinceRevision: sinceRev, sinceTimestampMs: sinceTs, preferL2cap: true)) else {
-            return
-        }
 
         do {
-            guard let ack = await bleManager.sendSovereignCommand(type: .svSyncDelta, payloadJson: reqJson, timeoutSeconds: 15),
-                  ack.success, let dataJson = ack.dataJson else {
-                syncStatus.lastSyncError = "Vault delta sync timed out"
-                return
-            }
-            let resp = try JSONDecoder().decode(SovereignSyncDeltaResponsePayload.self, from: Data(dataJson.utf8))
-            let gzipData: Data
-            let transport: String
+            // Tier 1: Executive Briefs, Decisions, Commitments, Metadata (<2s render)
+            let tier1Outcome = try await executeSyncRequest(
+                sinceRev: sinceRev,
+                sinceTs: sinceTs,
+                syncTier: .tier1Exec,
+                targetSessionId: nil
+            )
+            await reloadMirrorSnapshot()
 
-            if let inlineB64 = resp.inlineGzipBase64, !inlineB64.isEmpty, let decoded = Data(base64Encoded: inlineB64) {
-                gzipData = decoded
-                transport = "BLE Inline"
-            } else if resp.transportMode == .l2capCoc,
-                      let psm = resp.l2capPsm,
-                      let encKey = bleManager.getSessionEncryptionKey(),
-                      let hmacKey = bleManager.getSessionHmacKey() {
-                let partialAccumulator = ByteAccumulator()
-                let sessCtx = bleManager.getSessionContext()
-                do {
-                    let chBox = try await bleManager.openL2capChannel(psm: psm)
-                    gzipData = try await SovereignL2capClient.fetchVaultDelta(
-                        channel: chBox.channel,
-                        sinceRevision: sinceRev,
-                        sinceTimestampMs: sinceTs,
-                        resumeOffsetBytes: 0,
-                        sessionEncryptionKey: encKey,
-                        sessionHmacKey: hmacKey,
-                        sessionContext: sessCtx
-                    ) { chunk in
-                        partialAccumulator.append(chunk)
-                    }
-                    transport = "L2CAP CoC"
-                } catch {
-                    let partialPrefix = partialAccumulator.snapshot()
-                    if !partialPrefix.isEmpty {
+            // Tier 2: Background Transcripts & Speaker Turns (non-blocking)
+            if tier1Outcome.hasMoreTranscripts || forceFull {
+                isSyncingTier2Transcripts = true
+                let tier2Outcome = try await executeSyncRequest(
+                    sinceRev: sinceRev,
+                    sinceTs: sinceTs,
+                    syncTier: .tier2Transcripts,
+                    targetSessionId: nil
+                )
+                let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                credentialsStore.updateVaultRevision(tier2Outcome.latestRevision, syncedAtMs: nowMs)
+                keyBundle = credentialsStore.getOrCreateIdentity()
+                syncStatus.lastSyncedRevision = tier2Outcome.latestRevision
+                syncStatus.lastSyncedAt = Date()
+                await reloadMirrorSnapshot()
+            } else {
+                let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                credentialsStore.updateVaultRevision(tier1Outcome.latestRevision, syncedAtMs: nowMs)
+                keyBundle = credentialsStore.getOrCreateIdentity()
+                syncStatus.lastSyncedRevision = tier1Outcome.latestRevision
+                syncStatus.lastSyncedAt = Date()
+            }
+        } catch {
+            syncStatus.lastSyncError = error.localizedDescription
+            interruptedSyncMessage = "Sync interrupted — tap to resume"
+        }
+    }
+
+    public func fetchSessionTranscriptTier2(sessionId: String) async {
+        guard isReady else { return }
+        isSyncingTier2Transcripts = true
+        defer { isSyncingTier2Transcripts = false }
+        do {
+            _ = try await executeSyncRequest(
+                sinceRev: 0,
+                sinceTs: 0,
+                syncTier: .tier2Transcripts,
+                targetSessionId: sessionId
+            )
+            await reloadMirrorSnapshot()
+        } catch {
+            showNotice("Transcript sync interrupted — tap Retry.")
+        }
+    }
+
+    private func executeSyncRequest(
+        sinceRev: Int64,
+        sinceTs: Int64,
+        syncTier: SovereignSyncTier,
+        targetSessionId: String?
+    ) async throws -> (latestRevision: Int64, hasMoreTranscripts: Bool) {
+        let reqPayload = SovereignSyncDeltaRequestPayload(
+            sinceRevision: sinceRev,
+            sinceTimestampMs: sinceTs,
+            preferL2cap: true,
+            syncTier: syncTier,
+            targetSessionId: targetSessionId
+        )
+        guard let reqJson = encodeJson(reqPayload) else {
+            throw MirrorStoreError.sqlError("Failed encoding sync request")
+        }
+        guard let ack = await bleManager.sendSovereignCommand(type: .svSyncDelta, payloadJson: reqJson, timeoutSeconds: 18),
+              ack.success, let dataJson = ack.dataJson else {
+            throw MirrorStoreError.sqlError("Vault delta sync timed out")
+        }
+        let resp = try JSONDecoder().decode(SovereignSyncDeltaResponsePayload.self, from: Data(dataJson.utf8))
+        let cacheKey = "delta:\(sinceRev):\(syncTier.rawValue):\(targetSessionId ?? "")"
+        let gzipData: Data
+        let transport: String
+
+        if let inlineB64 = resp.inlineGzipBase64, !inlineB64.isEmpty, let decoded = Data(base64Encoded: inlineB64) {
+            gzipData = decoded
+            transport = "BLE Inline"
+            interruptedDeltaBuffer = nil
+        } else if resp.transportMode == .l2capCoc,
+                  let psm = resp.l2capPsm,
+                  let encKey = bleManager.getSessionEncryptionKey(),
+                  let hmacKey = bleManager.getSessionHmacKey() {
+            let partialAccumulator = ByteAccumulator()
+            let sessCtx = bleManager.getSessionContext()
+            do {
+                let chBox = try await bleManager.openL2capChannel(psm: psm)
+                gzipData = try await SovereignL2capClient.fetchVaultDelta(
+                    channel: chBox.channel,
+                    sinceRevision: sinceRev,
+                    sinceTimestampMs: sinceTs,
+                    resumeOffsetBytes: 0,
+                    sessionEncryptionKey: encKey,
+                    sessionHmacKey: hmacKey,
+                    sessionContext: sessCtx
+                ) { chunk in
+                    partialAccumulator.append(chunk)
+                }
+                transport = "L2CAP CoC"
+                interruptedDeltaBuffer = nil
+            } catch {
+                let partialPrefix = partialAccumulator.snapshot()
+                if !partialPrefix.isEmpty {
+                    do {
                         let tail = try await fetchGattFallbackPayload(
-                            cacheKey: "delta:\(sinceRev)",
+                            cacheKey: cacheKey,
                             startingAtOffset: Int64(partialPrefix.count)
                         )
                         gzipData = partialPrefix + tail
-                        transport = "L2CAP → GATT Resume"
-                    } else {
-                        gzipData = try await fetchGattFallbackPayload(cacheKey: "delta:\(sinceRev)")
-                        transport = "GATT Fallback"
+                        transport = "L2CAP -> GATT Resume"
+                        interruptedDeltaBuffer = nil
+                    } catch {
+                        interruptedDeltaBuffer = (cacheKey: cacheKey, data: partialPrefix)
+                        throw error
+                    }
+                } else {
+                    gzipData = try await fetchGattFallbackPayloadResumable(cacheKey: cacheKey)
+                    transport = "GATT Fallback"
+                }
+            }
+        } else {
+            gzipData = try await fetchGattFallbackPayloadResumable(cacheKey: cacheKey)
+            transport = "GATT Chunked"
+        }
+
+        let rawJson = try SovereignL2capFraming.gzipDecompress(gzipData)
+        if let expectedSha = resp.payloadSha256, !expectedSha.isEmpty {
+            guard SovereignL2capFraming.verifyDeltaBundleSha256(plainJsonData: rawJson, expectedSha256Hex: expectedSha) else {
+                syncStatus.lastIntegrityVerified = false
+                throw MirrorStoreError.sqlError("Delta bundle SHA-256 integrity check failed")
+            }
+        }
+        let bundle = try JSONDecoder().decode(SovereignSyncDeltaBundle.self, from: rawJson)
+        let applyOutcome = try await mirrorStore.applyDeltaBundle(bundle, payloadSha256: resp.payloadSha256)
+        if bundle.fullSnapshot && syncTier != .tier2Transcripts {
+            hasHydratedStatelessSession = true
+            if let pending = try? await mirrorStore.pendingOutbox() {
+                for item in pending {
+                    if let mut = try? JSONDecoder().decode(SovereignVaultMutationPayload.self, from: Data(item.payloadJson.utf8)) {
+                        try? await mirrorStore.applyOptimisticMutation(mut)
                     }
                 }
-            } else {
-                gzipData = try await fetchGattFallbackPayload(cacheKey: "delta:\(sinceRev)")
-                transport = "GATT Chunked"
             }
+        }
+        syncStatus.lastTransportLabel = transport
+        syncStatus.lastIntegrityVerified = true
+        syncStatus.protocolVersion = bundle.protocolVersion
+        syncStatus.wasDuplicateSkipped = (applyOutcome == .skippedDuplicate)
+        return (bundle.latestRevision, resp.hasMoreTranscripts || bundle.hasMoreTranscripts)
+    }
 
-            let rawJson = try SovereignL2capFraming.gzipDecompress(gzipData)
-            if let expectedSha = resp.payloadSha256, !expectedSha.isEmpty {
-                guard SovereignL2capFraming.verifyDeltaBundleSha256(plainJsonData: rawJson, expectedSha256Hex: expectedSha) else {
-                    syncStatus.lastIntegrityVerified = false
-                    throw MirrorStoreError.sqlError("Delta bundle SHA-256 integrity check failed")
-                }
+    private func fetchGattFallbackPayloadResumable(cacheKey: String) async throws -> Data {
+        let resumePrefix: Data
+        let startOffset: Int64
+        if let saved = interruptedDeltaBuffer, saved.cacheKey == cacheKey {
+            resumePrefix = saved.data
+            startOffset = Int64(saved.data.count)
+        } else {
+            resumePrefix = Data()
+            startOffset = 0
+        }
+        do {
+            let tail = try await fetchGattFallbackPayload(cacheKey: cacheKey, startingAtOffset: startOffset) { [weak self] partial in
+                self?.interruptedDeltaBuffer = (cacheKey: cacheKey, data: resumePrefix + partial)
             }
-            let bundle = try JSONDecoder().decode(SovereignSyncDeltaBundle.self, from: rawJson)
-            let applyOutcome = try await mirrorStore.applyDeltaBundle(bundle, payloadSha256: resp.payloadSha256)
-            if bundle.fullSnapshot {
-                hasHydratedStatelessSession = true
-                // Re-apply any still-pending offline mutations optimistically on top of fresh snapshot
-                if let pending = try? await mirrorStore.pendingOutbox() {
-                    for item in pending {
-                        if let mut = try? JSONDecoder().decode(SovereignVaultMutationPayload.self, from: Data(item.payloadJson.utf8)) {
-                            try? await mirrorStore.applyOptimisticMutation(mut)
-                        }
-                    }
-                }
-            }
-            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-            credentialsStore.updateVaultRevision(bundle.latestRevision, syncedAtMs: nowMs)
-            keyBundle = credentialsStore.getOrCreateIdentity()
-
-            syncStatus.lastSyncedRevision = bundle.latestRevision
-            syncStatus.lastSyncedAt = Date()
-            syncStatus.lastTransportLabel = transport
-            syncStatus.lastIntegrityVerified = true
-            syncStatus.protocolVersion = bundle.protocolVersion
-            syncStatus.wasDuplicateSkipped = (applyOutcome == .skippedDuplicate)
-            await reloadMirrorSnapshot()
+            interruptedDeltaBuffer = nil
+            return resumePrefix + tail
         } catch {
-            syncStatus.lastSyncError = error.localizedDescription
+            throw error
         }
     }
 
@@ -1195,8 +1501,20 @@ public final class RemoteSovereignController {
             }
             guard let reqJson = encodeJson(SovereignFetchAudioRequestPayload(segmentId: segment.segmentId, preferL2cap: true)) else { return }
             do {
-                guard let ack = await bleManager.sendSovereignCommand(type: .svFetchAudioClip, payloadJson: reqJson, timeoutSeconds: 15),
-                      ack.success, let dataJson = ack.dataJson else {
+                guard let ack = await bleManager.sendSovereignCommand(type: .svFetchAudioClip, payloadJson: reqJson, timeoutSeconds: 15) else {
+                    showNotice("Could not fetch audio clip from Sovereign Vault.")
+                    return
+                }
+                if !ack.success {
+                    if ack.errorCode == .audioAlreadyShredded {
+                        showNotice("Raw audio for clip #\(segment.sequenceNumber) was already shredded on Sovereign Vault.")
+                        await syncDeltaNow(forceFull: false)
+                    } else {
+                        showNotice(ack.message.nilIfEmpty ?? "Could not fetch audio clip from Sovereign Vault.")
+                    }
+                    return
+                }
+                guard let dataJson = ack.dataJson else {
                     showNotice("Could not fetch audio clip from Sovereign Vault.")
                     return
                 }
@@ -1226,21 +1544,28 @@ public final class RemoteSovereignController {
                         if !partialPrefix.isEmpty {
                             let tail = try await fetchGattFallbackPayload(
                                 cacheKey: "audio:\(segment.segmentId)",
-                                startingAtOffset: Int64(partialPrefix.count)
-                            ) { [weak self] prog in
-                                Task { @MainActor in self?.fetchingAudioProgress = prog }
-                            }
+                                startingAtOffset: Int64(partialPrefix.count),
+                                onProgress: { [weak self] prog in
+                                    Task { @MainActor in self?.fetchingAudioProgress = prog }
+                                }
+                            )
                             wavBytes = partialPrefix + tail
                         } else {
-                            wavBytes = try await fetchGattFallbackPayload(cacheKey: "audio:\(segment.segmentId)") { [weak self] prog in
-                                Task { @MainActor in self?.fetchingAudioProgress = prog }
-                            }
+                            wavBytes = try await fetchGattFallbackPayload(
+                                cacheKey: "audio:\(segment.segmentId)",
+                                onProgress: { [weak self] prog in
+                                    Task { @MainActor in self?.fetchingAudioProgress = prog }
+                                }
+                            )
                         }
                     }
                 } else {
-                    wavBytes = try await fetchGattFallbackPayload(cacheKey: "audio:\(segment.segmentId)") { [weak self] prog in
-                        Task { @MainActor in self?.fetchingAudioProgress = prog }
-                    }
+                    wavBytes = try await fetchGattFallbackPayload(
+                        cacheKey: "audio:\(segment.segmentId)",
+                        onProgress: { [weak self] prog in
+                            Task { @MainActor in self?.fetchingAudioProgress = prog }
+                        }
+                    )
                 }
 
                 // Play directly from RAM — zero temporary WAV bytes ever touch iPhone flash.
@@ -1254,11 +1579,15 @@ public final class RemoteSovereignController {
     public func setStatelessMode(_ enabled: Bool) {
         keyBundle = credentialsStore.setStatelessMode(enabled)
         if enabled {
-            AppEnvironment.shredOnDiskMirrorFiles()
             audioPlayer.clearCache()
-            showNotice("Stateless RAM-only mode active — local mirror files shredded. Takes full effect on next relaunch.")
-        } else {
-            showNotice("Offline mirror (zero-iCloud, FileProtectionComplete) enabled for next relaunch.")
+        }
+        Task {
+            await AppEnvironment.shared.hotSwapMirrorStore(stateless: enabled)
+            showNotice(
+                enabled
+                    ? "RAM-Only Burn Mode active — on-disk mirror shredded live."
+                    : "Encrypted Local Cache active (zero-iCloud, FileProtectionComplete)."
+            )
         }
     }
 
@@ -1287,6 +1616,7 @@ public final class RemoteSovereignController {
                 let ack = await bleManager.sendSovereignCommand(type: .svMutateVault, payloadJson: jsonStr, timeoutSeconds: 12)
                 if ack?.success == true {
                     credentialsStore.removeStatelessOutbox(mutationId: payload.mutationId)
+                    try? await mirrorStore.purgeLocalOptimisticRecords(mutationId: payload.mutationId)
                     keyBundle = credentialsStore.getOrCreateIdentity()
                     if payload.type == .captureManualMemory || payload.type == .promoteMemoryToTask {
                         showNotice(ack?.message.nilIfEmpty ?? "Saved on Sovereign Vault")
@@ -1296,13 +1626,14 @@ public final class RemoteSovereignController {
                 }
             }
             // Persist pending mutation in hardware Keychain so Stateless RAM-only mode never loses offline thoughts on app close!
-            credentialsStore.enqueueStatelessOutbox(
+            let queueMeta = credentialsStore.enqueueStatelessOutbox(
                 KeychainOutboxRecord(
                     mutationId: payload.mutationId,
                     payloadJson: jsonStr,
                     createdAtMs: nowMs
                 )
             )
+            isOutboxNearLimit = queueMeta.isNearLimit
             keyBundle = credentialsStore.getOrCreateIdentity()
             try? await mirrorStore.enqueueOutbox(
                 PendingRemoteMutation(
@@ -1312,7 +1643,11 @@ public final class RemoteSovereignController {
                 )
             )
             await reloadMirrorSnapshot()
-            showNotice("Saved offline — securely queued for Sovereign Vault sync.")
+            if queueMeta.evictedOldest {
+                showNotice("Offline queue full (64 max) — sync with Vault soon.")
+            } else {
+                showNotice("Saved offline — securely queued for Sovereign Vault sync.")
+            }
         }
     }
 
@@ -1361,6 +1696,7 @@ public final class RemoteSovereignController {
     private func fetchGattFallbackPayload(
         cacheKey: String,
         startingAtOffset: Int64 = 0,
+        onPartialData: (@MainActor (Data) -> Void)? = nil,
         onProgress: (@Sendable (Float) -> Void)? = nil
     ) async throws -> Data {
         var result = Data()
@@ -1378,6 +1714,7 @@ public final class RemoteSovereignController {
                 throw ProtocolCryptoError.invalidBase64
             }
             result.append(slice)
+            onPartialData?(result)
             offset += Int64(slice.count)
             if chunk.totalBytes > 0 {
                 onProgress?(min(1, max(0, Float(offset) / Float(chunk.totalBytes))))
@@ -1476,8 +1813,8 @@ public final class RemoteSovereignController {
                 let dueDate = Date(timeIntervalSince1970: Double(dueMs) / 1000.0)
                 let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: dueDate)
                 let content = UNMutableNotificationContent()
-                content.title = task.priority >= 2 ? "High Priority Commitment" : "Sunbo Commitment Reminder"
-                content.body = task.title
+                content.title = task.priority >= 2 ? "High Priority Commitment" : "Sunbo Commitment"
+                content.body = "You have an upcoming Sunbo commitment. Open Sunbo to review."
                 content.sound = .default
                 let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
                 let req = UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
@@ -1532,10 +1869,21 @@ public final class RemoteSovereignController {
                 if self.bleState != st {
                     self.bleState = st
                 }
-                self.iosTransferManager.onBleConnectionStateChanged(st)
+                if st != .ready && st != .synchronizing {
+                    self.iosTransferManager.onBleConnectionStateChanged(st)
+                }
                 if st == .disconnected && self.isAskingRemote {
                     self.isAskingRemote = false
-                    self.showNotice("Bluetooth dropped mid-answer — Sovereign Vault will sync it on reconnect.")
+                    self.askStageLabel = nil
+                    if !self.streamingAskText.isEmpty {
+                        self.askPartialInterrupted = true
+                        self.showNotice("Bluetooth dropped — partial response preserved.")
+                    } else {
+                        self.showNotice("Bluetooth dropped mid-answer — Sovereign Vault will sync it on reconnect.")
+                    }
+                }
+                if st == .ready {
+                    self.isLinkStale = false
                 }
             }
         }
@@ -1587,13 +1935,13 @@ public final class RemoteSovereignController {
             Task { @MainActor in
                 guard let self else { return }
                 self.keyBundle = self.credentialsStore.getOrCreateIdentity()
-                self.iosTransferManager.onBleConnectionStateChanged(.ready)
                 await self.flushOutboxQueue()
                 let needsFull = self.keyBundle.lastVaultRevision <= 0
                     || (self.keyBundle.isStatelessMode && !self.hasHydratedStatelessSession)
                 await self.syncDeltaNow(forceFull: needsFull)
                 await self.refreshLiveStatus()
                 await self.refreshRemoteModelsState()
+                self.iosTransferManager.onBleConnectionStateChanged(.ready)
             }
         }
     }
@@ -1601,7 +1949,11 @@ public final class RemoteSovereignController {
     private func handleAskStreamEvent(_ ev: SovereignAskStreamEventPayload) {
         if let active = activeAskQueryId, ev.queryId != active { return }
         if !ev.isFinal {
+            if let stage = ev.stageLabel, !stage.isEmpty {
+                askStageLabel = stage
+            }
             if !ev.deltaText.isEmpty {
+                askStageLabel = nil
                 streamingAskText += ev.deltaText
             }
             return
@@ -1609,6 +1961,8 @@ public final class RemoteSovereignController {
         askTimeoutTask?.cancel()
         askTimeoutTask = nil
         isAskingRemote = false
+        askStageLabel = nil
+        askPartialInterrupted = false
 
         if let err = ev.errorMessage, !err.isEmpty {
             streamingAskText = ""
@@ -1642,16 +1996,20 @@ public final class RemoteSovereignController {
         watchdogTask?.cancel()
         watchdogTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(35))
+                let intervalSeconds: Int = (self?.liveStatus?.isListening == true) ? 10 : 25
+                try? await Task.sleep(for: .seconds(intervalSeconds))
                 guard let self, self.isPaired else { continue }
                 if self.bleState == .ready {
                     let ok = await self.bleManager.watchdogPing()
                     if ok {
+                        self.isLinkStale = false
                         self.consecutiveWatchdogMisses = 0
                         await self.flushOutboxQueue()
+                        self.iosTransferManager.triggerUploadDrain()
                     } else {
                         self.consecutiveWatchdogMisses += 1
-                        if self.consecutiveWatchdogMisses >= 2 {
+                        if self.liveStatus?.isListening == true || self.consecutiveWatchdogMisses >= 2 {
+                            self.isLinkStale = true
                             self.consecutiveWatchdogMisses = 0
                             self.bleManager.connectToPairedVault(forceReset: true)
                         }

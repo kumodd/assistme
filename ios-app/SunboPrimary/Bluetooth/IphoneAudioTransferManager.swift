@@ -27,6 +27,8 @@ public final class IphoneAudioTransferManager {
     public var onTransferCompletedDeltaSyncNeeded: (() async -> Void)?
 
     private var transferTask: Task<Void, Never>?
+    private var retryTask: Task<Void, Never>?
+    private var pendingRescan: Bool = false
     private var isBleReady: Bool = false
 
     public init(
@@ -45,19 +47,28 @@ public final class IphoneAudioTransferManager {
         let readyNow = (state == .ready || state == .synchronizing)
         let becameReady = readyNow && !isBleReady
         isBleReady = readyNow
+        if !readyNow {
+            retryTask?.cancel()
+            retryTask = nil
+            return
+        }
         if becameReady || (readyNow && transferTask == nil && recordingManager.queuedUploadCount > 0) {
             triggerUploadDrain()
         }
     }
 
     public func triggerUploadDrain(force: Bool = false) {
+        retryTask?.cancel()
+        retryTask = nil
         if transferTask != nil && !force {
+            pendingRescan = true
             return
         }
         if force {
             transferTask?.cancel()
             transferTask = nil
         }
+        pendingRescan = false
         transferTask = Task { [weak self] in
             guard let self else { return }
             defer {
@@ -65,8 +76,26 @@ public final class IphoneAudioTransferManager {
                 self.activeTransferSegmentId = nil
                 self.transferTask = nil
                 self.recordingManager.refreshSnapshot()
+                if self.isBleReady && self.recordingManager.queuedUploadCount > 0 {
+                    self.scheduleRetryIfNeeded()
+                }
             }
-            await self.runDrainLoop()
+            repeat {
+                self.pendingRescan = false
+                await self.runDrainLoop()
+            } while self.pendingRescan && self.isBleReady && !Task.isCancelled
+        }
+    }
+
+    private func scheduleRetryIfNeeded() {
+        retryTask?.cancel()
+        retryTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(8))
+            guard !Task.isCancelled, let self, self.isBleReady else { return }
+            self.recordingManager.refreshSnapshot()
+            if self.recordingManager.queuedUploadCount > 0 {
+                self.triggerUploadDrain()
+            }
         }
     }
 
@@ -202,8 +231,14 @@ public final class IphoneAudioTransferManager {
                         timeoutSeconds: 240,
                         onSegmentProgress: { [weak self] segId, progress in
                             Task { @MainActor [weak self] in
-                                self?.activeTransferSegmentId = segId
-                                self?.activeProgressBySegment[segId] = progress
+                                guard let self else { return }
+                                if self.activeTransferSegmentId != segId {
+                                    self.activeTransferSegmentId = segId
+                                }
+                                let prev = self.activeProgressBySegment[segId] ?? -1
+                                if abs(prev - progress) >= 0.02 || progress >= 1.0 {
+                                    self.activeProgressBySegment[segId] = progress
+                                }
                             }
                         },
                         onSegmentCommitted: { [weak self] segId, committedBytes in

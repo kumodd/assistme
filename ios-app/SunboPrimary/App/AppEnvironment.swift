@@ -12,7 +12,8 @@ public final class AppEnvironment {
     public static let shared = AppEnvironment()
 
     public let credentialsStore: KeychainCredentialsStore
-    public let mirrorStore: SovereignMirrorStore
+    public private(set) var mirrorStore: SovereignMirrorStore
+    public let privacyLockManager: CompanionPrivacyLockManager
     public let bleManager: SovereignBleCentralManager
     public let audioPlayer: RemoteAudioPlayer
     public let iosAudioDb: IosAudioSessionDatabase
@@ -68,12 +69,32 @@ public final class AppEnvironment {
 
         self.credentialsStore = credentials
         self.mirrorStore = store
+        self.privacyLockManager = CompanionPrivacyLockManager(credentialsStore: credentials)
         self.bleManager = ble
         self.audioPlayer = player
         self.iosAudioDb = audioDb
         self.iosRecorder = recorder
         self.iosTransferManager = transferManager
         self.controller = ctrl
+    }
+
+    public func hotSwapMirrorStore(stateless: Bool) async {
+        let newStore: SovereignMirrorStore
+        if stateless {
+            Self.shredOnDiskMirrorFiles()
+            RemoteAudioPlayer.shredLegacyDiskCache()
+            credentialsStore.resetVaultRevision()
+            newStore = try! SovereignMirrorStore(path: ":memory:")
+        } else {
+            let dbPath = Self.resolveProtectedMirrorDatabasePath()
+            if let opened = try? SovereignMirrorStore(path: dbPath) {
+                newStore = opened
+            } else {
+                newStore = try! SovereignMirrorStore(path: ":memory:")
+            }
+        }
+        self.mirrorStore = newStore
+        await controller.replaceMirrorStore(newStore)
     }
 
     public static func shredOnDiskMirrorFiles() {

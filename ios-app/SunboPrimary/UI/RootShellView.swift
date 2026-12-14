@@ -3,10 +3,10 @@ import SwiftUI
 
 public enum SunboTab: Hashable {
     case live
-    case journal
+    case sessions
+    case actions
     case ask
     case secondMind
-    case audio
 }
 
 /// Top-level iOS Sunbo Primary Companion shell:
@@ -20,6 +20,7 @@ public struct RootShellView: View {
     @State private var secondMindSegment: SecondMindSegment = .vault
     @State private var showCaptureSheet = false
     @State private var showSettingsSheet = false
+    @State private var showJournalSheet = false
 
     public init(controller: RemoteSovereignController) {
         self.controller = controller
@@ -58,6 +59,29 @@ public struct RootShellView: View {
                     }
             }
         }
+        .sheet(isPresented: $showJournalSheet) {
+            JournalSpaceTab(
+                controller: controller,
+                onOpenSettings: {
+                    showJournalSheet = false
+                    showSettingsSheet = true
+                },
+                onAskAboutContext: { prompt in
+                    showJournalSheet = false
+                    selectedTab = .ask
+                    if controller.isReady && !controller.isAskingRemote {
+                        controller.askQuestion(prompt)
+                    } else {
+                        controller.prefillAskQuestion = prompt
+                    }
+                },
+                onOpenAudioSession: { tid in
+                    showJournalSheet = false
+                    controller.highlightedTranscriptId = tid
+                    selectedTab = .sessions
+                }
+            )
+        }
     }
 
     private var pairedWorkspace: some View {
@@ -74,43 +98,38 @@ public struct RootShellView: View {
                     },
                     onOpenAudio: { tid in
                         controller.highlightedTranscriptId = tid
-                        selectedTab = .audio
+                        selectedTab = .sessions
                     },
                     onOpenSettings: { showSettingsSheet = true },
                     onOpenCaptureSheet: { showCaptureSheet = true },
-                    onOpenJournal: { selectedTab = .journal }
+                    onOpenJournal: { showJournalSheet = true }
                 )
                 .tabItem {
                     Label("Live", systemImage: "waveform.circle.fill")
                 }
                 .tag(SunboTab.live)
 
-                JournalSpaceTab(
+                VaultAudioTab(
                     controller: controller,
                     onOpenSettings: { showSettingsSheet = true },
-                    onAskAboutContext: { prompt in
-                        selectedTab = .ask
-                        if controller.isReady && !controller.isAskingRemote {
-                            controller.askQuestion(prompt)
-                        } else {
-                            controller.prefillAskQuestion = prompt
-                        }
-                    },
-                    onOpenAudioSession: { tid in
-                        controller.highlightedTranscriptId = tid
-                        selectedTab = .audio
-                    }
+                    onOpenJournal: { showJournalSheet = true }
                 )
                 .tabItem {
-                    Label("Journal", systemImage: "book.closed.fill")
+                    Label("Sessions", systemImage: "text.bubble.fill")
                 }
-                .tag(SunboTab.journal)
+                .tag(SunboTab.sessions)
+
+                ActionsTriageTab(controller: controller)
+                    .tabItem {
+                        Label("Actions", systemImage: "checklist")
+                    }
+                    .tag(SunboTab.actions)
 
                 AskSunboTab(
                     controller: controller,
                     onOpenTranscript: { tid in
                         controller.highlightedTranscriptId = tid
-                        selectedTab = .audio
+                        selectedTab = .sessions
                     },
                     onOpenMemoryInVault: { memId in
                         controller.memoryVaultFilter = .active
@@ -132,7 +151,7 @@ public struct RootShellView: View {
                     selectedSegment: $secondMindSegment,
                     onOpenTranscript: { tid in
                         controller.highlightedTranscriptId = tid
-                        selectedTab = .audio
+                        selectedTab = .sessions
                     },
                     onOpenCaptureSheet: { showCaptureSheet = true },
                     onAskAboutContext: { prompt in
@@ -149,15 +168,6 @@ public struct RootShellView: View {
                     Label("2nd Mind", systemImage: "brain.head.profile")
                 }
                 .tag(SunboTab.secondMind)
-
-                VaultAudioTab(
-                    controller: controller,
-                    onOpenSettings: { showSettingsSheet = true }
-                )
-                .tabItem {
-                    Label("Audio", systemImage: "text.bubble")
-                }
-                .tag(SunboTab.audio)
             }
             .tint(SunboPalette.heroCoral)
         }
@@ -224,24 +234,44 @@ private struct CompactTopMicBarHost: View {
     }
 
     private var androidActive: Bool {
-        controller.liveStatus?.isListening == true || controller.liveStatus?.isStandby == true || controller.isAndroidWaitingForArm
+        guard controller.isReady else { return false }
+        return controller.liveStatus?.isListening == true || controller.liveStatus?.isStandby == true || controller.isAndroidWaitingForArm
     }
 
     private var shouldShowTopStatusBar: Bool {
         if selectedTab == .live { return false }
+        if !controller.isReady { return true }
         if iosRecordingActive || androidActive { return true }
         return pendingOutboxTotal > 0 || controller.iosRecorder.queuedUploadCount > 0
     }
 
     var body: some View {
         if shouldShowTopStatusBar {
-            let isListening = controller.liveStatus?.isListening == true
-            let isStandby = controller.liveStatus?.isStandby == true
+            let isListening = controller.isReady && controller.liveStatus?.isListening == true
+            let isStandby = controller.isReady && controller.liveStatus?.isStandby == true
             let iosActive = iosRecordingActive
             let iosPaused = controller.iosRecorder.recordingState == .paused
 
             VStack(spacing: 4) {
-                if androidActive {
+                if !controller.isReady {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(SunboPalette.amber)
+                            .frame(width: 8, height: 8)
+                        Text(controller.linkHealth.label)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(SunboPalette.inkPrimary)
+                        Spacer()
+                        Button {
+                            AppEnvironment.shared.privacyLockManager.lockNow()
+                        } label: {
+                            Image(systemName: "lock.fill")
+                                .font(.caption)
+                                .foregroundStyle(SunboPalette.inkMuted)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } else if androidActive {
                     HStack(spacing: 8) {
                         Circle()
                             .fill(isListening ? SunboPalette.emerald : SunboPalette.amber)
@@ -249,13 +279,13 @@ private struct CompactTopMicBarHost: View {
                         Text(
                             controller.isAndroidWaitingForArm
                                 ? "Android Awaiting Tap"
-                                : "Android \((controller.liveStatus?.activeCaptureModeName ?? "AMBIENT") == "MEETING" ? "Meeting" : "Ambient") \(isListening ? "Live" : "Paused")"
+                                : "Vault \((controller.liveStatus?.activeCaptureModeName ?? "AMBIENT") == "MEETING" ? "Meeting" : "Ambient") \(isListening ? "Live" : "Paused")"
                         )
                         .font(.caption.weight(.bold))
                         .foregroundStyle(SunboPalette.inkPrimary)
                         .lineLimit(1)
                         Spacer()
-                        if controller.isReady && (isListening || isStandby) {
+                        if isListening || isStandby {
                             Button(isListening ? "Pause" : "Resume") {
                                 controller.controlCapture(isListening ? .pauseStandby : .resumeStandby)
                             }
@@ -265,11 +295,15 @@ private struct CompactTopMicBarHost: View {
                             .padding(.vertical, 3)
                             .background(isListening ? SunboPalette.amberSoft : SunboPalette.emeraldSoft)
                             .clipShape(Capsule())
-                        } else {
-                            Button("Live") { selectedTab = .live }
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(SunboPalette.linkBlue)
                         }
+                        Button {
+                            AppEnvironment.shared.privacyLockManager.lockNow()
+                        } label: {
+                            Image(systemName: "lock.fill")
+                                .font(.caption)
+                                .foregroundStyle(SunboPalette.inkMuted)
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
 
@@ -309,8 +343,8 @@ private struct CompactTopMicBarHost: View {
                             .foregroundStyle(SunboPalette.inkPrimary)
                             .lineLimit(1)
                         Spacer()
-                        Button(controller.iosRecorder.queuedUploadCount > 0 ? "Journal" : "Live") {
-                            selectedTab = controller.iosRecorder.queuedUploadCount > 0 ? .journal : .live
+                        Button(controller.iosRecorder.queuedUploadCount > 0 ? "Sessions" : "Live") {
+                            selectedTab = controller.iosRecorder.queuedUploadCount > 0 ? .sessions : .live
                         }
                         .font(.caption.weight(.bold))
                         .foregroundStyle(SunboPalette.linkBlue)

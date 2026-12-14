@@ -45,15 +45,18 @@ class CommandReplayGuard(
     private val dedupeStore: CommandDedupeStore,
     private val clockSkewGraceMs: Long = 5_000L
 ) {
+    private val stateLock = Any()
+    @Volatile
     private var lastAcceptedSequence: Long = -1L
+    @Volatile
     private var estimatedClientMinusServerSkewMs: Long = 0L
 
-    fun resetSessionSequence() {
+    fun resetSessionSequence() = synchronized(stateLock) {
         lastAcceptedSequence = -1L
         estimatedClientMinusServerSkewMs = 0L
     }
 
-    fun calibrateClockSkew(clientTimeMs: Long, serverTimeMs: Long) {
+    fun calibrateClockSkew(clientTimeMs: Long, serverTimeMs: Long) = synchronized(stateLock) {
         estimatedClientMinusServerSkewMs = clientTimeMs - serverTimeMs
     }
 
@@ -97,23 +100,25 @@ class CommandReplayGuard(
         }
 
         if (!isPreAuthCommand) {
-            val ttl = envelope.ttlMs.toLong().coerceAtLeast(1_000L)
-            val adjustedClientTimeMs = envelope.timestampMs - estimatedClientMinusServerSkewMs
-            val ageMs = abs(nowMs - adjustedClientTimeMs)
-            if (ageMs > ttl + clockSkewGraceMs) {
-                return CommandValidationResult.Rejected(
-                    ProtocolErrorCode.EXPIRED,
-                    "Command expired (age=${ageMs}ms, ttl=${ttl}ms)"
-                )
-            }
+            synchronized(stateLock) {
+                val ttl = envelope.ttlMs.toLong().coerceAtLeast(1_000L)
+                val adjustedClientTimeMs = envelope.timestampMs - estimatedClientMinusServerSkewMs
+                val ageMs = abs(nowMs - adjustedClientTimeMs)
+                if (ageMs > ttl + clockSkewGraceMs) {
+                    return CommandValidationResult.Rejected(
+                        ProtocolErrorCode.EXPIRED,
+                        "Command expired (age=${ageMs}ms, ttl=${ttl}ms)"
+                    )
+                }
 
-            if (envelope.sequenceNumber <= lastAcceptedSequence) {
-                return CommandValidationResult.Rejected(
-                    ProtocolErrorCode.REPLAY_DETECTED,
-                    "Stale sequenceNumber=${envelope.sequenceNumber} <= last=$lastAcceptedSequence"
-                )
+                if (envelope.sequenceNumber <= lastAcceptedSequence) {
+                    return CommandValidationResult.Rejected(
+                        ProtocolErrorCode.REPLAY_DETECTED,
+                        "Stale sequenceNumber=${envelope.sequenceNumber} <= last=$lastAcceptedSequence"
+                    )
+                }
+                lastAcceptedSequence = envelope.sequenceNumber
             }
-            lastAcceptedSequence = envelope.sequenceNumber
         }
 
         return CommandValidationResult.Execute(envelope, commandType)

@@ -523,6 +523,30 @@ interface ExecutiveIntelligenceDao {
 
     @Query(
         """
+        UPDATE commitments
+        SET ownerName = :ownerName,
+            ownerRole = :ownerRole,
+            verificationStatus = :verificationStatus,
+            updatedAtMs = :updatedAtMs
+        WHERE commitmentId = :commitmentId
+        """
+    )
+    suspend fun updateCommitmentOwner(
+        commitmentId: String,
+        ownerName: String,
+        ownerRole: CommitmentOwnerRole,
+        verificationStatus: VerificationStatus,
+        updatedAtMs: Long
+    )
+
+    @Query("UPDATE commitments SET ownerName = :newOwner, updatedAtMs = :updatedAtMs WHERE sessionId = :sessionId AND ownerName = :oldOwner")
+    suspend fun renameCommitmentOwnerForSession(sessionId: String, oldOwner: String, newOwner: String, updatedAtMs: Long)
+
+    @Query("UPDATE decisions SET ownerName = :newOwner, updatedAtMs = :updatedAtMs WHERE sessionId = :sessionId AND ownerName = :oldOwner")
+    suspend fun renameDecisionOwnerForSession(sessionId: String, oldOwner: String, newOwner: String, updatedAtMs: Long)
+
+    @Query(
+        """
         SELECT * FROM commitments
         WHERE ownerName LIKE '%' || :name || '%' OR COALESCE(recipientName, '') LIKE '%' || :name || '%'
         ORDER BY COALESCE(dueAtMs, 9223372036854775807) ASC, createdAtMs DESC

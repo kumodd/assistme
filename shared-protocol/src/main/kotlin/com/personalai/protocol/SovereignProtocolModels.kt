@@ -124,6 +124,50 @@ enum class SovereignPipelineAction {
 }
 
 @Serializable
+data class RemotePipelineQueueItemDto(
+    val sessionId: String,
+    val sessionTitle: String = "",
+    val stageName: String = "CAPTURED",
+    val queuePosition: Int = 1,
+    val estimatedSecondsRemaining: Int = 0,
+    val progressFraction: Float = 0f
+)
+
+@Serializable
+data class RemoteSpeakerTurnDto(
+    val turnId: String,
+    val sessionId: String,
+    val segmentId: String? = null,
+    val speakerLabel: String,
+    val speakerDisplayName: String = "",
+    val speakerProfileId: String? = null,
+    val text: String = "",
+    val startTimeMs: Long = 0L,
+    val endTimeMs: Long = 0L,
+    val confidence: Float = 0.8f,
+    val sequenceIndex: Int = 0,
+    val isUserCorrected: Boolean = false
+)
+
+@Serializable
+data class RemoteSessionBookmarkDto(
+    val bookmarkId: String,
+    val sessionId: String,
+    val timestampMs: Long = 0L,
+    val relativeMs: Long = 0L,
+    val label: String = "Highlight",
+    val note: String = "",
+    val createdAtMs: Long = 0L
+)
+
+@Serializable
+enum class SovereignSyncTier {
+    FULL,
+    TIER1_EXEC,
+    TIER2_TRANSCRIPTS
+}
+
+@Serializable
 data class SovereignPipelineTriggerPayload(
     val action: SovereignPipelineAction,
     val segmentId: String? = null
@@ -183,7 +227,12 @@ data class SovereignLiveStatusPayload(
     val micPermissionGranted: Boolean = true,
     val standbyReadyAfterStop: Boolean = false,
     val lastFinalizedSessionId: String? = null,
-    val importedIphonePendingCount: Int = 0
+    val importedIphonePendingCount: Int = 0,
+    val pipelineStageName: String? = null,
+    val estimatedQueueSecondsRemaining: Int = 0,
+    val thermalPaused: Boolean = false,
+    val activeSessionBookmarkCount: Int = 0,
+    val pipelineQueueItems: List<RemotePipelineQueueItemDto> = emptyList()
 )
 
 @Serializable
@@ -222,7 +271,8 @@ data class AskPriorTurnDto(
 data class SovereignAskRequestPayload(
     val queryId: String,
     val question: String,
-    val priorTurns: List<AskPriorTurnDto> = emptyList()
+    val priorTurns: List<AskPriorTurnDto> = emptyList(),
+    val sessionId: String? = null
 )
 
 @Serializable
@@ -263,7 +313,8 @@ data class SovereignAskStreamEventPayload(
     val errorMessage: String? = null,
     val vaultRevision: Long = 0L,
     val detectedIntentLabel: String? = null,
-    val retrievalChannelsUsed: List<String> = emptyList()
+    val retrievalChannelsUsed: List<String> = emptyList(),
+    val stageLabel: String? = null
 )
 
 @Serializable
@@ -293,7 +344,11 @@ enum class SovereignMutationType {
     UPDATE_DECISION_STATUS,
     UPDATE_OPPORTUNITY_STAGE,
     MARK_QUESTION_ANSWERED,
-    BACKFILL_EXECUTIVE_RECORDS
+    BACKFILL_EXECUTIVE_RECORDS,
+    ADD_SESSION_BOOKMARK,
+    RENAME_SPEAKER_CLUSTER,
+    EDIT_TRANSCRIPT_TEXT,
+    UPDATE_COMMITMENT_OWNER
 }
 
 @Serializable
@@ -319,7 +374,14 @@ data class SovereignVaultMutationPayload(
     val attributionName: String? = null,
     val stageName: String? = null,
     val verificationStatusName: String? = null,
-    val nextStep: String? = null
+    val nextStep: String? = null,
+    val sessionId: String? = null,
+    val segmentId: String? = null,
+    val transcriptId: String? = null,
+    val turnId: String? = null,
+    val timestampMs: Long? = null,
+    val speakerLabel: String? = null,
+    val ownerName: String? = null
 )
 
 @Serializable
@@ -341,7 +403,9 @@ enum class SovereignReportType {
 
 @Serializable
 data class SovereignReportRequestPayload(
-    val reportType: SovereignReportType
+    val reportType: SovereignReportType,
+    val sessionId: String? = null,
+    val templateKey: String? = null
 )
 
 @Serializable
@@ -356,7 +420,9 @@ data class SovereignReportResponsePayload(
 data class SovereignSyncDeltaRequestPayload(
     val sinceRevision: Long = 0L,
     val sinceTimestampMs: Long = 0L,
-    val preferL2cap: Boolean = true
+    val preferL2cap: Boolean = true,
+    val syncTier: SovereignSyncTier = SovereignSyncTier.FULL,
+    val targetSessionId: String? = null
 )
 
 @Serializable
@@ -368,7 +434,9 @@ data class SovereignSyncDeltaResponsePayload(
     val totalItemCount: Int = 0,
     val message: String = "OK",
     val protocolVersion: Int = 2,
-    val payloadSha256: String? = null
+    val payloadSha256: String? = null,
+    val syncTier: SovereignSyncTier = SovereignSyncTier.FULL,
+    val hasMoreTranscripts: Boolean = false
 )
 
 @Serializable
@@ -494,7 +562,9 @@ data class RemoteSummaryDto(
     val pendingTasksJson: String = "[]",
     val followUpsJson: String = "[]",
     val sourceTranscriptIdsJson: String = "[]",
-    val createdAtMs: Long
+    val createdAtMs: Long,
+    val tldr: String = "",
+    val templateKey: String = "EXECUTIVE_BRIEF"
 )
 
 @Serializable
@@ -813,7 +883,11 @@ data class SovereignSyncDeltaBundle(
     val people: List<RemotePersonDto> = emptyList(),
     val companies: List<RemoteCompanyDto> = emptyList(),
     val relationships: List<RemoteRelationshipDto> = emptyList(),
-    val dailyBriefing: RemoteDailyBriefingDto? = null
+    val dailyBriefing: RemoteDailyBriefingDto? = null,
+    val syncTier: SovereignSyncTier = SovereignSyncTier.FULL,
+    val hasMoreTranscripts: Boolean = false,
+    val speakerTurns: List<RemoteSpeakerTurnDto> = emptyList(),
+    val bookmarks: List<RemoteSessionBookmarkDto> = emptyList()
 )
 
 @Serializable

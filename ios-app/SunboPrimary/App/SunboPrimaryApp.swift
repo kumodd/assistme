@@ -30,19 +30,99 @@ struct SunboPrimaryApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootShellView(controller: env.controller)
-                .preferredColorScheme(.light)
-                .tint(SunboPalette.heroCoral)
-                .onChange(of: scenePhase) { _, newPhase in
-                    switch newPhase {
-                    case .active:
-                        env.controller.onAppBecameActive()
-                    case .background:
-                        env.controller.onAppEnteredBackground()
-                    default:
-                        break
-                    }
+            ZStack {
+                RootShellView(controller: env.controller)
+                if env.privacyLockManager.isLocked {
+                    CompanionBiometricLockScreen(lockManager: env.privacyLockManager)
+                        .transition(.opacity)
                 }
+                if env.privacyLockManager.isPrivacyVeilVisible {
+                    CompanionPrivacyVeilView()
+                        .transition(.opacity)
+                }
+            }
+            .preferredColorScheme(env.controller.keyBundle.isStealthDark ? .dark : .light)
+            .tint(SunboPalette.heroCoral)
+            .onChange(of: scenePhase) { _, newPhase in
+                env.privacyLockManager.handleScenePhaseChange(newPhase)
+                switch newPhase {
+                case .active:
+                    env.controller.onAppBecameActive()
+                case .background:
+                    env.controller.onAppEnteredBackground()
+                default:
+                    break
+                }
+            }
+        }
+    }
+}
+
+private struct CompanionBiometricLockScreen: View {
+    let lockManager: CompanionPrivacyLockManager
+
+    var body: some View {
+        ZStack {
+            SunboPalette.canvas.ignoresSafeArea()
+            VStack(spacing: 18) {
+                Circle()
+                    .fill(SunboPalette.emeraldSoft)
+                    .frame(width: 76, height: 76)
+                    .overlay(
+                        Image(systemName: "faceid")
+                            .font(.system(size: 32, weight: .semibold))
+                            .foregroundStyle(SunboPalette.emerald)
+                    )
+                Text("Sunbo Vault Locked")
+                    .font(.title2.bold())
+                    .foregroundStyle(SunboPalette.inkPrimary)
+                Text("Zero iCloud Sync · Local Keychain & Hardware Biometric Protection")
+                    .font(.caption)
+                    .foregroundStyle(SunboPalette.inkMuted)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+                if let err = lockManager.lastAuthError {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(SunboPalette.heroCoral)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                }
+                Button {
+                    lockManager.unlockWithBiometrics()
+                } label: {
+                    Label(lockManager.isAuthenticating ? "Verifying…" : "Unlock with Face ID", systemImage: "lock.open.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 12)
+                        .background(SunboPalette.emerald, in: Capsule())
+                        .foregroundStyle(.white)
+                }
+                .disabled(lockManager.isAuthenticating)
+            }
+        }
+        .onAppear {
+            lockManager.unlockWithBiometrics()
+        }
+    }
+}
+
+private struct CompanionPrivacyVeilView: View {
+    var body: some View {
+        ZStack {
+            Rectangle().fill(.ultraThinMaterial).ignoresSafeArea()
+            SunboPalette.canvas.opacity(0.92).ignoresSafeArea()
+            VStack(spacing: 10) {
+                Image(systemName: "shield.lefthalf.filled")
+                    .font(.system(size: 36, weight: .semibold))
+                    .foregroundStyle(SunboPalette.emerald)
+                Text("Sunbo Companion")
+                    .font(.headline)
+                    .foregroundStyle(SunboPalette.inkPrimary)
+                Text("Encrypted Boardroom Privacy Shield")
+                    .font(.caption)
+                    .foregroundStyle(SunboPalette.inkMuted)
+            }
         }
     }
 }

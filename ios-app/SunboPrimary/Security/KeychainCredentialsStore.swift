@@ -28,14 +28,30 @@ public struct SunboIosKeyBundle: Codable, Sendable, Equatable {
     public var statelessModeEnabled: Bool?
     public var statelessOutboxQueue: [KeychainOutboxRecord]?
     public var cachedProductivityBrief: String?
+    public var stealthDarkEnabled: Bool?
+    public var faceIdLockEnabled: Bool?
+    public var autoLockTimeoutSeconds: Int?
 
     public var isPaired: Bool {
         !(pairedServerDeviceId ?? "").isEmpty && !(masterKeyBase64 ?? "").isEmpty
     }
 
-    /// True by default: zero transcripts, memories, tasks, or raw audio written to iPhone flash.
+    /// Encrypted local cache is enabled by default so cached notes remain readable out of BLE range;
+    /// toggling RAM-Only Burn Mode switches to pure `:memory:` volatility.
     public var isStatelessMode: Bool {
-        statelessModeEnabled ?? true
+        statelessModeEnabled ?? false
+    }
+
+    public var isStealthDark: Bool {
+        stealthDarkEnabled ?? true
+    }
+
+    public var isFaceIdLockEnabled: Bool {
+        faceIdLockEnabled ?? true
+    }
+
+    public var effectiveAutoLockTimeoutSeconds: Int {
+        autoLockTimeoutSeconds ?? 60
     }
 }
 
@@ -153,20 +169,48 @@ public final class KeychainCredentialsStore: @unchecked Sendable {
         return cur
     }
 
-    public func enqueueStatelessOutbox(_ record: KeychainOutboxRecord) {
+    @discardableResult
+    public func setPrivacyPreferences(
+        stealthDark: Bool? = nil,
+        faceIdLock: Bool? = nil,
+        autoLockTimeoutSeconds: Int? = nil
+    ) -> SunboIosKeyBundle {
         lock.lock()
         defer { lock.unlock() }
-        guard var cur = cached ?? loadFromKeychainLocked() else { return }
+        var cur = cached ?? loadFromKeychainLocked() ?? SunboIosKeyBundle(
+            clientDeviceId: UUID().uuidString.lowercased(),
+            clientDeviceName: "iPhone",
+            lastVaultRevision: 0
+        )
+        if let stealthDark { cur.stealthDarkEnabled = stealthDark }
+        if let faceIdLock { cur.faceIdLockEnabled = faceIdLock }
+        if let autoLockTimeoutSeconds { cur.autoLockTimeoutSeconds = max(0, autoLockTimeoutSeconds) }
+        saveToKeychainLocked(cur)
+        cached = cur
+        return cur
+    }
+
+    public static let maxOutboxCapacity = 64
+    public static let outboxWarningThreshold = 48
+
+    @discardableResult
+    public func enqueueStatelessOutbox(_ record: KeychainOutboxRecord) -> (count: Int, evictedOldest: Bool, isNearLimit: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var cur = cached ?? loadFromKeychainLocked() else { return (0, false, false) }
         var queue = cur.statelessOutboxQueue ?? []
         queue.removeAll { $0.mutationId == record.mutationId }
         queue.append(record)
+        var evicted = false
         // Bound queue to 64 offline mutations so Keychain item stays tiny (< 16 KB)
-        if queue.count > 64 {
-            queue = Array(queue.suffix(64))
+        if queue.count > Self.maxOutboxCapacity {
+            queue = Array(queue.suffix(Self.maxOutboxCapacity))
+            evicted = true
         }
         cur.statelessOutboxQueue = queue
         saveToKeychainLocked(cur)
         cached = cur
+        return (queue.count, evicted, queue.count >= Self.outboxWarningThreshold)
     }
 
     public func removeStatelessOutbox(mutationId: String) {

@@ -139,7 +139,13 @@ import com.personalai.primary.ui.screens.formatHumanEnum
 import com.personalai.primary.ui.screens.formatStorageBytes
 import com.personalai.primary.ui.screens.galleryFilterChipColors
 import com.personalai.primary.ui.screens.galleryTextFieldColors
+import android.os.PowerManager
+import androidx.fragment.app.FragmentActivity
+import androidx.compose.ui.platform.LocalContext
+import com.personalai.primary.security.BiometricAppLockManager
 import com.personalai.primary.ui.theme.SecondMindColors
+import com.personalai.primary.ui.theme.SovereignApplianceTheme
+import com.personalai.primary.ui.theme.SovereignDarkColors
 import com.personalai.protocol.AudioSourcePreset
 import com.personalai.protocol.BleConnectionState
 import kotlinx.coroutines.flow.StateFlow
@@ -246,530 +252,767 @@ fun SovereignVaultShell(
     onSetBlePairingWindow: (Boolean) -> Unit = {},
     onApproveBlePairing: () -> Unit = {},
     onRejectBlePairing: () -> Unit = {},
-    onUnpairRemotePrimary: () -> Unit = {}
+    onUnpairRemotePrimary: () -> Unit = {},
+    onBookmarkActiveMoment: () -> Unit = {}
 ) {
-    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
-    var previousTabBeforeSettings by rememberSaveable { mutableIntStateOf(0) }
-    var memoryHubSubTab by rememberSaveable { mutableIntStateOf(0) }
-    var showQuickCapture by remember { mutableStateOf(false) }
-    var confirmStopCapture by remember { mutableStateOf(false) }
-    var highlightedVaultMemoryId by remember { mutableStateOf<String?>(null) }
-    var prefillAskQuestion by remember { mutableStateOf<String?>(null) }
+    SovereignApplianceTheme {
+        var selectedTab by rememberSaveable { mutableIntStateOf(0) } // 0 = Appliance Dashboard, 1 = Settings, 2 = Emergency Read-Only Vault
+        var emergencyUnlocked by remember { mutableStateOf(false) }
+        var emergencyError by remember { mutableStateOf<String?>(null) }
+        var confirmStopCapture by remember { mutableStateOf(false) }
+        var confirmPanicWipe by remember { mutableStateOf(false) }
 
-    val openSettingsTab: () -> Unit = {
-        if (selectedTab != 4) {
-            previousTabBeforeSettings = selectedTab
+        val context = LocalContext.current
+        val activity = context as? FragmentActivity
+        val audioListState = rememberLazyListState()
+        val snackbarHostState = remember { SnackbarHostState() }
+
+        BackHandler(enabled = selectedTab != 0) {
+            selectedTab = 0
+            emergencyUnlocked = false
         }
-        selectedTab = 4
-    }
 
-    val askListState = rememberLazyListState()
-    val vaultListState = rememberLazyListState()
-    val audioListState = rememberLazyListState()
-
-    val snackbarHostState = remember { SnackbarHostState() }
-    val uiScope = rememberCoroutineScope()
-
-    BackHandler(enabled = selectedTab != 0) {
-        selectedTab = if (selectedTab == 4) previousTabBeforeSettings else 0
-    }
-
-    LaunchedEffect(externalAskPrefill) {
-        val ext = externalAskPrefill?.trim().orEmpty()
-        if (ext.isNotEmpty()) {
-            onConsumeExternalAskPrefill()
-            prefillAskQuestion = ext
-            selectedTab = 1
-        }
-    }
-
-    LaunchedEffect(uiState.storageNotice, uiState.lastExportedAudio) {
-        val notice = uiState.storageNotice ?: return@LaunchedEffect
-        val exported = uiState.lastExportedAudio
-        val result = snackbarHostState.showSnackbar(
-            message = notice,
-            actionLabel = if (exported != null) "Share" else null,
-            withDismissAction = true,
-            duration = if (exported != null) SnackbarDuration.Long else SnackbarDuration.Short
-        )
-        if (result == SnackbarResult.ActionPerformed && exported != null) {
-            onShareExportedAudio(exported)
-        }
-        onClearStorageNotice()
-        onClearExportFeedback()
-    }
-
-    val showUndoSnackbar: (String, () -> Unit) -> Unit = { message, onUndo ->
-        uiScope.launch {
-            snackbarHostState.currentSnackbarData?.dismiss()
-            val res = snackbarHostState.showSnackbar(
-                message = message,
-                actionLabel = "Undo",
+        LaunchedEffect(uiState.storageNotice, uiState.lastExportedAudio) {
+            val notice = uiState.storageNotice ?: return@LaunchedEffect
+            val exported = uiState.lastExportedAudio
+            val result = snackbarHostState.showSnackbar(
+                message = notice,
+                actionLabel = if (exported != null) "Share" else null,
                 withDismissAction = true,
-                duration = SnackbarDuration.Short
+                duration = if (exported != null) SnackbarDuration.Long else SnackbarDuration.Short
             )
-            if (res == SnackbarResult.ActionPerformed) {
-                onUndo()
+            if (result == SnackbarResult.ActionPerformed && exported != null) {
+                onShareExportedAudio(exported)
+            }
+            onClearStorageNotice()
+            onClearExportFeedback()
+        }
+
+        val triggerEmergencyUnlock = {
+            if (activity == null) {
+                emergencyUnlocked = true
+            } else {
+                emergencyError = null
+                BiometricAppLockManager.authenticate(
+                    activity = activity,
+                    onSuccess = {
+                        emergencyUnlocked = true
+                        emergencyError = null
+                        selectedTab = 2
+                    },
+                    onError = { msg -> emergencyError = msg }
+                )
             }
         }
-    }
 
-    val openTranscriptSource: (String) -> Unit = { transcriptId ->
-        onHighlightTranscript(transcriptId)
-        selectedTab = 3
-    }
-
-    val navItemColors = NavigationBarItemDefaults.colors(
-        selectedIconColor = SecondMindColors.HeroCoral,
-        selectedTextColor = SecondMindColors.PrimaryInk,
-        indicatorColor = SecondMindColors.HeroCoralSoft,
-        unselectedIconColor = SecondMindColors.MutedText,
-        unselectedTextColor = SecondMindColors.MutedText
-    )
-
-    Scaffold(
-        containerColor = SecondMindColors.Canvas,
-        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-        topBar = {
-            when (selectedTab) {
-                0 -> GalleryTopBar(
-                    title = "Sunbo",
-                    centered = false,
-                    trailing = {
-                        val res = uiState.residencySnapshot
-                        val hasModels = uiState.localModels.any { it.isPresent }
-                        val ready = res.llmResident || res.asrResident || hasModels
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            StatusPill(
-                                label = when {
-                                    res.activeLlmModelId != null -> res.activeLlmModelId.take(12)
-                                    hasModels -> uiState.primarySettings.preferredLlmModelId.take(12)
-                                    else -> "Models Needed"
-                                },
-                                dotColor = if (ready) SecondMindColors.EmeraldPrivacy else SecondMindColors.AmberHighlight,
-                                containerColor = if (ready) SecondMindColors.EmeraldContainer else SecondMindColors.AmberContainer,
-                                onClick = openSettingsTab
-                            )
-                            IconButton(onClick = openSettingsTab) {
-                                Icon(Icons.Default.Settings, contentDescription = "Settings", tint = SecondMindColors.PrimaryInk)
-                            }
-                        }
-                    }
-                )
-                5 -> GalleryTopBar(
-                    title = "Journals & Captures",
-                    centered = false,
-                    trailing = {
-                        IconButton(onClick = openSettingsTab) {
-                            Icon(Icons.Default.Settings, contentDescription = "Settings", tint = SecondMindColors.PrimaryInk)
-                        }
-                    }
-                )
-                1 -> GalleryTopBar(
-                    title = "Ask Sunbo",
-                    centered = false,
-                    trailing = {
-                        val res = uiState.residencySnapshot
-                        val hasLlm = res.llmResident || uiState.localModels.any { it.spec.category == AiModelCategory.LLM && it.isPresent }
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            if (hasLlm) {
-                                StatusPill(
-                                    label = (res.activeLlmModelId ?: uiState.primarySettings.preferredLlmModelId).take(12),
-                                    dotColor = SecondMindColors.EmeraldPrivacy,
-                                    containerColor = SecondMindColors.EmeraldContainer
-                                )
-                            }
-                            IconButton(onClick = openSettingsTab) {
-                                Icon(Icons.Default.Settings, contentDescription = "Settings", tint = SecondMindColors.PrimaryInk)
-                            }
-                        }
-                    }
-                )
-                2 -> GalleryTopBar(
-                    title = "Your 2nd Mind",
-                    centered = false,
-                    trailing = {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            SoftPillButton(
-                                text = "Capture",
-                                icon = Icons.Default.Add,
-                                compact = true,
-                                containerColor = SecondMindColors.PrimaryInk,
-                                contentColor = Color.White,
-                                onClick = { showQuickCapture = true }
-                            )
-                            IconButton(onClick = openSettingsTab) {
-                                Icon(Icons.Default.Settings, contentDescription = "Settings", tint = SecondMindColors.PrimaryInk)
-                            }
-                        }
-                    }
-                )
-                3 -> GalleryTopBar(
-                    title = "Audio & Transcripts",
-                    centered = false,
-                    trailing = {
-                        IconButton(onClick = openSettingsTab) {
-                            Icon(Icons.Default.Settings, contentDescription = "Settings", tint = SecondMindColors.PrimaryInk)
-                        }
-                    }
-                )
-                else -> GalleryTopBar(
-                    title = "Vault Settings",
-                    centered = false,
-                    leading = {
-                        IconButton(onClick = { selectedTab = previousTabBeforeSettings }) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = SecondMindColors.PrimaryInk)
-                        }
-                    }
-                )
-            }
-        },
-        bottomBar = {
-            Column {
-                HorizontalDivider(thickness = 0.75.dp, color = SecondMindColors.HairlineBorder)
-                NavigationBar(
-                    containerColor = SecondMindColors.TopBarSurface,
-                    tonalElevation = 0.dp
-                ) {
-                    NavigationBarItem(
-                        selected = selectedTab == 0,
-                        onClick = { selectedTab = 0 },
-                        colors = navItemColors,
-                        icon = { Icon(Icons.Default.Mic, contentDescription = null) },
-                        label = { Text("Live") }
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 5,
-                        onClick = { selectedTab = 5 },
-                        colors = navItemColors,
-                        icon = { Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null) },
-                        label = { Text("Journals") }
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 1,
-                        onClick = { selectedTab = 1 },
-                        colors = navItemColors,
-                        icon = { Icon(Icons.Default.AutoAwesome, contentDescription = null) },
-                        label = { Text("Ask") }
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 2,
-                        onClick = { selectedTab = 2 },
-                        colors = navItemColors,
-                        icon = { Icon(Icons.Default.Psychology, contentDescription = null) },
-                        label = { Text("2nd Mind") }
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 3,
-                        onClick = { selectedTab = 3 },
-                        colors = navItemColors,
-                        icon = { Icon(Icons.Default.GraphicEq, contentDescription = null) },
-                        label = { Text("Audio") }
-                    )
-                }
-            }
-        }
-    ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-        ) {
-            // Surface incoming 6-digit SAS pairing request immediately on any Sovereign tab!
-            uiState.blePairingState.pendingPairing?.let { pending ->
-                MindSurfaceCard(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-                    containerColor = SecondMindColors.BlueSoftContainer,
-                    borderColor = SecondMindColors.CyanAccent
-                ) {
-                    Text(
-                        "Primary Phone Pairing Request",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = SecondMindColors.PrimaryInk
-                    )
-                    Text(
-                        "${pending.clientDeviceName} wants remote control access. Confirm matching 6-digit code:",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = SecondMindColors.SecondaryInk
-                    )
-                    Text(
-                        pending.sasCode,
-                        style = MaterialTheme.typography.headlineMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = SecondMindColors.CyanAccent
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SoftPillButton(
-                            text = "Approve Pairing",
-                            compact = true,
-                            containerColor = SecondMindColors.EmeraldPrivacy,
-                            contentColor = Color.White,
-                            onClick = onApproveBlePairing
-                        )
-                        SoftPillButton(
-                            text = "Reject",
-                            compact = true,
-                            containerColor = SecondMindColors.HeroCoralSoft,
-                            contentColor = SecondMindColors.CoralAlert,
-                            onClick = onRejectBlePairing
-                        )
-                    }
-                }
-            }
-
-            // Persistent compact red recording banner visible across all tabs whenever listening is active
-            if (uiState.capture.state.isActiveSession && selectedTab != 0) {
-                Surface(
-                    color = SecondMindColors.HeroCoralSoft,
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, SecondMindColors.HeroCoral.copy(alpha = 0.35f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp)
-                ) {
+        Scaffold(
+            containerColor = SovereignDarkColors.Obsidian,
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            topBar = {
+                Surface(color = SovereignDarkColors.Surface) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(9.dp)
-                                .clip(CircleShape)
-                                .background(SecondMindColors.HeroCoral)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            if (selectedTab != 0) {
+                                IconButton(
+                                    onClick = {
+                                        selectedTab = 0
+                                        emergencyUnlocked = false
+                                    },
+                                    modifier = Modifier.size(36.dp)
+                                ) {
+                                    Icon(
+                                        Icons.AutoMirrored.Filled.ArrowBack,
+                                        contentDescription = "Back",
+                                        tint = SovereignDarkColors.Ink
+                                    )
+                                }
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(SovereignDarkColors.EncryptedGreenBg),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Default.Shield,
+                                        contentDescription = null,
+                                        tint = SovereignDarkColors.EncryptedGreen,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            Column {
+                                Text(
+                                    text = when (selectedTab) {
+                                        1 -> "Vault Appliance Settings"
+                                        2 -> "Emergency Read-Only Vault"
+                                        else -> "Sovereign Vault"
+                                    },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = SovereignDarkColors.Ink
+                                )
+                                Text(
+                                    text = "AIR-GAPPED · NO SIM / NO WI-FI",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SovereignDarkColors.EncryptedGreen
+                                )
+                            }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            val bleHost = uiState.bleHostState
+                            val bleReady = bleHost.bleState == BleConnectionState.READY
+                            val pillLabel = when {
+                                bleReady -> "BLE Sync"
+                                bleHost.isAdvertising -> "Advertising"
+                                !bleHost.lastHostError.isNullOrBlank() -> "BLE Off"
+                                else -> "Standby"
+                            }
+                            val pillDot = when {
+                                bleReady -> SovereignDarkColors.EncryptedGreen
+                                bleHost.isAdvertising -> SovereignDarkColors.ThermalAmber
+                                !bleHost.lastHostError.isNullOrBlank() -> SovereignDarkColors.AlertRed
+                                else -> SovereignDarkColors.ThermalAmber
+                            }
+                            val pillBg = when {
+                                bleReady -> SovereignDarkColors.EncryptedGreenBg
+                                bleHost.isAdvertising -> SovereignDarkColors.ThermalAmberBg
+                                !bleHost.lastHostError.isNullOrBlank() -> SovereignDarkColors.AlertRedBg
+                                else -> SovereignDarkColors.ThermalAmberBg
+                            }
+                            StatusPill(
+                                label = pillLabel,
+                                dotColor = pillDot,
+                                containerColor = pillBg
+                            )
+                            IconButton(
+                                onClick = {
+                                    if (selectedTab == 2) {
+                                        selectedTab = 0
+                                        emergencyUnlocked = false
+                                    } else {
+                                        triggerEmergencyUnlock()
+                                    }
+                                }
+                            ) {
+                                Icon(
+                                    Icons.Default.Lock,
+                                    contentDescription = "Emergency Read-Only Vault",
+                                    tint = if (selectedTab == 2) SovereignDarkColors.EncryptedGreen else SovereignDarkColors.Muted
+                                )
+                            }
+                            IconButton(
+                                onClick = { selectedTab = if (selectedTab == 1) 0 else 1 }
+                            ) {
+                                Icon(
+                                    Icons.Default.Settings,
+                                    contentDescription = "Settings",
+                                    tint = if (selectedTab == 1) SovereignDarkColors.InfoBlue else SovereignDarkColors.Ink
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        ) { padding ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+            ) {
+                uiState.blePairingState.pendingPairing?.let { pending ->
+                    Surface(
+                        color = SovereignDarkColors.InfoBlueBg,
+                        shape = RoundedCornerShape(20.dp),
+                        border = BorderStroke(1.dp, SovereignDarkColors.InfoBlue),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                "Companion Pairing Request · ${pending.clientDeviceName}",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = SovereignDarkColors.Ink
+                            )
+                            Text(
+                                pending.sasCode,
+                                style = MaterialTheme.typography.headlineMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = SovereignDarkColors.InfoBlue
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                SoftPillButton(
+                                    text = "Approve",
+                                    compact = true,
+                                    containerColor = SovereignDarkColors.EncryptedGreen,
+                                    contentColor = Color.Black,
+                                    onClick = onApproveBlePairing
+                                )
+                                SoftPillButton(
+                                    text = "Reject",
+                                    compact = true,
+                                    containerColor = SovereignDarkColors.AlertRedBg,
+                                    contentColor = SovereignDarkColors.AlertRed,
+                                    onClick = onRejectBlePairing
+                                )
+                            }
+                        }
+                    }
+                }
+
+                emergencyError?.let { err ->
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SovereignDarkColors.AlertRed,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                    )
+                }
+
+                when (selectedTab) {
+                    0 -> SovereignApplianceDashboard(
+                        uiState = uiState,
+                        liveMeterFlow = liveMeterFlow,
+                        onRequestPermissions = onRequestPermissions,
+                        onOpenModelManager = onOpenModelManager,
+                        onStartListening = onStartListening,
+                        onPauseStandby = onPauseStandby,
+                        onResumeStandby = onResumeStandby,
+                        onRequestStopListening = { confirmStopCapture = true },
+                        onBookmarkActiveMoment = onBookmarkActiveMoment,
+                        onRunPendingAsrNow = onRunPendingAsrNow,
+                        onRetryAllFailedAsr = onRetryAllFailedAsr,
+                        onPurgeExpiredAudioNow = onPurgeExpiredAudioNow,
+                        onSetPrivacyKillSwitch = onSetPrivacyKillSwitch,
+                        onOpenEmergencyVault = triggerEmergencyUnlock,
+                        onRequestPanicWipe = { confirmPanicWipe = true },
+                        onOpenSettings = { selectedTab = 1 }
+                    )
+                    2 -> {
+                        if (emergencyUnlocked) {
+                            EmergencyReadOnlyVaultView(
+                                uiState = uiState,
+                                listState = audioListState,
+                                playbackProgressFlow = playbackProgressFlow,
+                                onOpenMeetingDetail = onOpenMeetingDetail,
+                                onOpenJournalDetail = onOpenJournalDetail,
+                                onSearchQueryChange = onSearchQueryChange,
+                                onLanguageFilterChange = onLanguageFilterChange,
+                                onModeFilterChange = onModeFilterChange,
+                                onToggleAudioPlayback = onToggleAudioPlayback,
+                                onDownloadSpecificChunk = onDownloadSpecificChunk,
+                                onDeleteSpecificChunkAudio = onDeleteSpecificChunkAudio,
+                                onSetAudioRetentionPolicy = onSetAudioRetentionPolicy,
+                                onPurgeExpiredAudioNow = onPurgeExpiredAudioNow,
+                                onRetrySegmentAsr = onRetrySegmentAsr,
+                                onRetryAllFailedAsr = onRetryAllFailedAsr,
+                                onRunPendingAsrNow = onRunPendingAsrNow,
+                                onClearHighlight = { onHighlightTranscript(null) },
+                                onOpenSettings = { selectedTab = 1 }
+                            )
+                        } else {
+                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                SoftPillButton(
+                                    text = "Unlock Emergency Read-Only Vault",
+                                    icon = Icons.Default.Lock,
+                                    containerColor = SovereignDarkColors.Card,
+                                    contentColor = SovereignDarkColors.Ink,
+                                    onClick = triggerEmergencyUnlock
+                                )
+                            }
+                        }
+                    }
+                    else -> SovereignSettingsTab(
+                        uiState = uiState,
+                        onOpenBatterySettings = onOpenBatterySettings,
+                        onOpenAppSettings = onOpenAppSettings,
+                        onRefreshLocalAiRuntime = onRefreshLocalAiRuntime,
+                        onReleaseTransientAiModels = onReleaseTransientAiModels,
+                        onRunNightDeepBriefNow = onRunNightDeepBriefNow,
+                        onOpenModelManager = onOpenModelManager,
+                        onOpenBenchmarkLab = onOpenBenchmarkLab,
+                        onOpenVoiceProfiles = onOpenVoiceProfiles,
+                        onOpenExecutiveDirectory = onOpenExecutiveDirectory,
+                        onOpenPrivacySecurity = onOpenPrivacySecurity,
+                        onSetVadThreshold = onSetVadThreshold,
+                        onSetSilenceTimeoutMs = onSetSilenceTimeoutMs,
+                        onSetMaxSegmentDurationMs = onSetMaxSegmentDurationMs,
+                        onSetAudioSource = onSetAudioSource,
+                        onSetUseStreamingAsr = onSetUseStreamingAsr,
+                        onSetPrivacyKillSwitch = onSetPrivacyKillSwitch,
+                        onSetAsrBackendId = onSetAsrBackendId,
+                        onSetAsrLanguage = onSetAsrLanguage,
+                        onSetAsrScriptMode = onSetAsrScriptMode,
+                        onSetPreferredLlmModelId = onSetPreferredLlmModelId,
+                        onSetEmbeddingBackendId = onSetEmbeddingBackendId,
+                        onSetDeviceTierOverride = onSetDeviceTierOverride,
+                        onSetEnableMtp = onSetEnableMtp,
+                        onSetEodThinkingBudget = onSetEodThinkingBudget,
+                        onSetLlmProvider = onSetLlmProvider,
+                        onSetAutoTranscribe = onSetAutoTranscribe,
+                        onSetAutoExtractMemory = onSetAutoExtractMemory,
+                        onSetAudioRetentionPolicy = onSetAudioRetentionPolicy,
+                        onPurgeExpiredAudioNow = onPurgeExpiredAudioNow,
+                        onWipeAllLocalData = onWipeAllLocalData,
+                        onOpenRolePicker = onOpenRolePicker,
+                        onRequestBleHostPermissions = onRequestBleHostPermissions,
+                        onStartRemoteBleHost = onStartRemoteBleHost,
+                        onStopRemoteBleHost = onStopRemoteBleHost,
+                        onSetBlePairingWindow = onSetBlePairingWindow,
+                        onApproveBlePairing = onApproveBlePairing,
+                        onRejectBlePairing = onRejectBlePairing,
+                        onUnpairRemotePrimary = onUnpairRemotePrimary
+                    )
+                }
+            }
+        }
+
+        if (confirmStopCapture) {
+            AlertDialog(
+                onDismissRequest = { confirmStopCapture = false },
+                containerColor = SovereignDarkColors.Card,
+                title = { Text("Stop Sovereign Vault listening?", color = SovereignDarkColors.Ink) },
+                text = {
+                    Text(
+                        "Microphone capture will stop and any queued speech will finish local ASR, diarization, and shred.",
+                        color = SovereignDarkColors.Muted
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        confirmStopCapture = false
+                        onStopListening()
+                    }) { Text("Stop Capture", color = SovereignDarkColors.AlertRed, fontWeight = FontWeight.Bold) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmStopCapture = false }) { Text("Keep Listening") }
+                }
+            )
+        }
+
+        if (confirmPanicWipe) {
+            AlertDialog(
+                onDismissRequest = { confirmPanicWipe = false },
+                containerColor = SovereignDarkColors.Card,
+                title = { Text("Panic InfoSec Wipe?", color = SovereignDarkColors.AlertRed) },
+                text = {
+                    Text(
+                        "This permanently shreds all encrypted audio, local transcripts, executive notes, and BLE pairings on this Vault.",
+                        color = SovereignDarkColors.Muted
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        confirmPanicWipe = false
+                        onWipeAllLocalData()
+                    }) { Text("Shred Everything", color = SovereignDarkColors.AlertRed, fontWeight = FontWeight.Bold) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmPanicWipe = false }) { Text("Cancel") }
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun SovereignApplianceDashboard(
+    uiState: SovereignVaultUiState,
+    liveMeterFlow: StateFlow<SovereignLiveMeter>,
+    onRequestPermissions: () -> Unit,
+    onOpenModelManager: () -> Unit,
+    onStartListening: () -> Unit,
+    onPauseStandby: () -> Unit,
+    onResumeStandby: () -> Unit,
+    onRequestStopListening: () -> Unit,
+    onBookmarkActiveMoment: () -> Unit,
+    onRunPendingAsrNow: () -> Unit,
+    onRetryAllFailedAsr: () -> Unit,
+    onPurgeExpiredAudioNow: () -> Unit,
+    onSetPrivacyKillSwitch: (Boolean) -> Unit,
+    onOpenEmergencyVault: () -> Unit,
+    onRequestPanicWipe: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    val cap = uiState.capture
+    val pipe = uiState.pipeline
+    val meter by liveMeterFlow.collectAsStateWithLifecycle()
+    val isActive = cap.state.isActiveSession
+    val isPaused = cap.state == SovereignCaptureState.PAUSED_STANDBY
+    val bleConnected = uiState.bleHostState.bleState == BleConnectionState.READY
+    val hasMic = uiState.permissions.hasMicPermission
+    val hasModels = uiState.residencySnapshot.asrResident || uiState.residencySnapshot.llmResident || uiState.localModels.any { it.isPresent }
+    val thermalSevere = uiState.thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE || pipe.thermalPaused
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp),
+        contentPadding = PaddingValues(top = 12.dp, bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        if (!hasMic || !hasModels) {
+            item {
+                Surface(
+                    color = SovereignDarkColors.ThermalAmberBg,
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.dp, SovereignDarkColors.ThermalAmber.copy(alpha = 0.5f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Appliance Pre-Flight Check", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = SovereignDarkColors.ThermalAmber)
+                        if (!hasMic) {
+                            SoftPillButton(text = "Grant Microphone Permission", compact = true, containerColor = SovereignDarkColors.Card, contentColor = SovereignDarkColors.Ink, onClick = onRequestPermissions)
+                        }
+                        if (!hasModels) {
+                            SoftPillButton(text = "Sideload Local AI Models", compact = true, containerColor = SovereignDarkColors.Card, contentColor = SovereignDarkColors.Ink, onClick = onOpenModelManager)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Card 1: Companion BLE Link & Capture Control
+        item {
+            Surface(
+                color = SovereignDarkColors.Card,
+                shape = RoundedCornerShape(22.dp),
+                border = BorderStroke(1.dp, SovereignDarkColors.Hairline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    val bleHost = uiState.bleHostState
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Icon(Icons.Default.Bluetooth, contentDescription = null, tint = if (bleConnected) SovereignDarkColors.EncryptedGreen else SovereignDarkColors.InfoBlue, modifier = Modifier.size(18.dp))
+                            Text("Companion Link & Capture", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = SovereignDarkColors.Ink)
+                        }
+                        val (linkLabel, linkDot, linkBg) = when {
+                            bleConnected -> Triple("AES-256 Tunnel Live", SovereignDarkColors.EncryptedGreen, SovereignDarkColors.EncryptedGreenBg)
+                            bleHost.isAdvertising -> Triple("Advertising BLE", SovereignDarkColors.ThermalAmber, SovereignDarkColors.ThermalAmberBg)
+                            !bleHost.lastHostError.isNullOrBlank() && bleHost.lastHostError.contains("Bluetooth", ignoreCase = true) ->
+                                Triple("Bluetooth Off", SovereignDarkColors.AlertRed, SovereignDarkColors.AlertRedBg)
+                            !bleHost.lastHostError.isNullOrBlank() ->
+                                Triple("BLE Host Error", SovereignDarkColors.AlertRed, SovereignDarkColors.AlertRedBg)
+                            else -> Triple("BLE Standby", SovereignDarkColors.Muted, SovereignDarkColors.Surface)
+                        }
+                        StatusPill(
+                            label = linkLabel,
+                            dotColor = linkDot,
+                            containerColor = linkBg
                         )
+                    }
+                    if (!bleConnected && !bleHost.lastHostError.isNullOrBlank()) {
                         Text(
-                            text = "Sovereign Vault • ${formatHumanEnum(uiState.capture.state.name)}",
-                            modifier = Modifier.weight(1f),
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color(0xFF6E1A14),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            text = bleHost.lastHostError,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SovereignDarkColors.AlertRed
                         )
-                        SoftPillButton(
-                            text = "Stop",
-                            icon = Icons.Default.Stop,
-                            compact = true,
-                            containerColor = SecondMindColors.HeroCoral,
-                            contentColor = Color.White,
-                            onClick = { confirmStopCapture = true }
+                    }
+                    Text(
+                        text = if (isActive) {
+                            "${formatHumanEnum(cap.state.name)} · ${cap.captureTitle.ifBlank { cap.captureMode.displayName }} · ${cap.sessionClipsCount} clip(s)"
+                        } else {
+                            "Idle · Awaiting capture trigger from Companion or hardware switch"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SovereignDarkColors.Muted
+                    )
+                    if (isActive) {
+                        LinearProgressIndicator(
+                            progress = { meter.vadProbability.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp)),
+                            color = SovereignDarkColors.EncryptedGreen,
+                            trackColor = SovereignDarkColors.Obsidian
+                        )
+                    }
+                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (!isActive) {
+                            SoftPillButton(
+                                text = "Start Mic",
+                                icon = Icons.Default.Mic,
+                                compact = true,
+                                containerColor = SovereignDarkColors.EncryptedGreen,
+                                contentColor = Color.Black,
+                                onClick = onStartListening
+                            )
+                        } else {
+                            if (isPaused) {
+                                SoftPillButton(text = "Resume", icon = Icons.Default.PlayArrow, compact = true, containerColor = SovereignDarkColors.EncryptedGreen, contentColor = Color.Black, onClick = onResumeStandby)
+                            } else {
+                                SoftPillButton(text = "Pause", icon = Icons.Default.Pause, compact = true, containerColor = SovereignDarkColors.Surface, contentColor = SovereignDarkColors.Ink, onClick = onPauseStandby)
+                            }
+                            SoftPillButton(text = "Bookmark", icon = Icons.Default.Add, compact = true, containerColor = SovereignDarkColors.InfoBlueBg, contentColor = SovereignDarkColors.InfoBlue, onClick = onBookmarkActiveMoment)
+                            SoftPillButton(text = "End & Process", icon = Icons.Default.Stop, compact = true, containerColor = SovereignDarkColors.AlertRedBg, contentColor = SovereignDarkColors.AlertRed, onClick = onRequestStopListening)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Card 2: Hardware & Thermal Health
+        item {
+            Surface(
+                color = SovereignDarkColors.Card,
+                shape = RoundedCornerShape(22.dp),
+                border = BorderStroke(1.dp, if (thermalSevere) SovereignDarkColors.ThermalAmber else SovereignDarkColors.Hairline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Icon(Icons.Default.BatteryChargingFull, contentDescription = null, tint = SovereignDarkColors.EncryptedGreen, modifier = Modifier.size(18.dp))
+                            Text("Hardware & Thermal Health", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = SovereignDarkColors.Ink)
+                        }
+                        StatusPill(
+                            label = if (thermalSevere) "Thermal Cooldown" else "Nominal",
+                            dotColor = if (thermalSevere) SovereignDarkColors.ThermalAmber else SovereignDarkColors.EncryptedGreen,
+                            containerColor = if (thermalSevere) SovereignDarkColors.ThermalAmberBg else SovereignDarkColors.EncryptedGreenBg
+                        )
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        ApplianceStatTile(
+                            value = if (uiState.batteryPct >= 0) "${uiState.batteryPct}%${if (uiState.isBatteryCharging) " ⚡" else ""}" else "—",
+                            label = "Battery",
+                            modifier = Modifier.weight(1f)
+                        )
+                        ApplianceStatTile(
+                            value = formatStorageBytes(uiState.freeStorageBytes),
+                            label = "Free Storage",
+                            modifier = Modifier.weight(1f)
+                        )
+                        ApplianceStatTile(
+                            value = "${uiState.residencySnapshot.totalPssMb} MB",
+                            label = "Model RAM",
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    if (thermalSevere) {
+                        Text(
+                            "Device thermal limit reached — inference temporarily paused while encrypted audio stays safe in queue.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SovereignDarkColors.ThermalAmber
                         )
                     }
                 }
             }
+        }
 
-            when (selectedTab) {
-                0 -> SovereignLiveTab(
-                    uiState = uiState,
-                    liveMeterFlow = liveMeterFlow,
-                    onRequestPermissions = onRequestPermissions,
-                    onSelectCaptureMode = onSelectCaptureMode,
-                    onStartListening = onStartListeningWithMode,
-                    onSwitchCaptureMode = onSwitchCaptureMode,
-                    onArmPendingCapture = onArmPendingCapture,
-                    onDismissCompletedMeeting = onDismissCompletedMeeting,
-                    onOpenMeetingDetail = onOpenMeetingDetail,
-                    onOpenJournalHub = { selectedTab = 5 },
-                    onOpenJournalDetail = onOpenJournalDetail,
-                    onOpenVoiceProfiles = onOpenVoiceProfiles,
-                    onOpenExecutiveDirectory = onOpenExecutiveDirectory,
-                    onOpenExecutiveHub = onOpenExecutiveHub,
-                    onOpenDailyBriefing = onOpenDailyBriefing,
-                    onPauseStandby = onPauseStandby,
-                    onResumeStandby = onResumeStandby,
-                    onRequestStopListening = { confirmStopCapture = true },
-                    onClearCaptureError = onClearCaptureError,
-                    onOpenModelManager = onOpenModelManager,
-                    onToggleAudioPlayback = onToggleAudioPlayback,
-                    onToggleTaskDone = { id, done ->
-                        onUpdateTaskStatus(id, if (done) TaskReminderStatus.DONE else TaskReminderStatus.OPEN)
-                        if (done) {
-                            showUndoSnackbar("Task marked complete") {
-                                onUpdateTaskStatus(id, TaskReminderStatus.OPEN)
-                            }
-                        }
-                    },
-                    onCaptureThoughtClick = { showQuickCapture = true },
-                    onGenerateDailyDigest = {
-                        onGenerateSummary(SummaryType.DAILY)
-                        memoryHubSubTab = 2
-                        selectedTab = 2
-                    },
-                    onOpenAskAi = { selectedTab = 1 },
-                    onOpenVault = { memoryHubSubTab = 0; selectedTab = 2 },
-                    onOpenInsights = { memoryHubSubTab = 1; selectedTab = 2 },
-                    onOpenTasks = { memoryHubSubTab = 3; selectedTab = 2 },
-                    onOpenAudio = { selectedTab = 3 },
-                    onOpenSettings = openSettingsTab
-                )
-                5 -> JournalHubScreen(
-                    showTopBar = false,
-                    onBack = { selectedTab = 0 },
-                    onOpenDetail = onOpenJournalDetail,
-                    onAskAboutContext = { prompt ->
-                        prefillAskQuestion = prompt
-                        selectedTab = 1
+        // Card 3: Local AI Pipeline & FIFO Queue
+        item {
+            Surface(
+                color = SovereignDarkColors.Card,
+                shape = RoundedCornerShape(22.dp),
+                border = BorderStroke(1.dp, SovereignDarkColors.Hairline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Local AI Pipeline & FIFO Queue", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = SovereignDarkColors.Ink)
+                        Text(
+                            text = if (pipe.estimatedSecondsRemaining > 0) "~${pipe.estimatedSecondsRemaining}s left" else formatHumanEnum(pipe.currentStageName),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SovereignDarkColors.InfoBlue,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
-                )
-                1 -> AskAiTab(
-                    uiState = uiState.sharedMemoryUiState,
-                    listState = askListState,
-                    onAskQuestion = onAskQuestion,
-                    onStopAskAi = onStopAskAi,
-                    onRefreshRuntime = onRefreshLocalAiRuntime,
-                    onOpenModelManager = onOpenModelManager,
-                    onInspectSourceTranscript = openTranscriptSource,
-                    onInspectMemoryInVault = { memId ->
-                        onMemoryVaultFilterChange(MemoryVaultFilter.ACTIVE)
-                        onMemoryCategoryChange(null)
-                        onEntityFilterChange(null)
-                        highlightedVaultMemoryId = memId
-                        memoryHubSubTab = 0
-                        selectedTab = 2
-                    },
-                    onStartNewAskSession = onStartNewAskSession,
-                    onSaveAnswerToVault = { title, content ->
-                        onCaptureManualMemory(title, content, MemoryCategory.FACT, true, false)
-                    },
-                    onCreateTaskFromAnswer = { title, notes ->
-                        onCreateManualTask(title, notes, null, 1)
-                    },
-                    onDeleteAskHistoryItem = onDeleteAskHistoryItem,
-                    onClearAskHistory = onClearAskHistory,
-                    prefillQuestion = prefillAskQuestion,
-                    onConsumePrefillQuestion = { prefillAskQuestion = null },
-                    onOpenMeetingDetail = onOpenMeetingDetail
-                )
-                2 -> MemoryHubTab(
-                    uiState = uiState.sharedMemoryUiState,
-                    selectedSubTab = memoryHubSubTab,
-                    onSelectSubTab = { memoryHubSubTab = it },
-                    vaultListState = vaultListState,
-                    onMemorySearchChange = onMemorySearchChange,
-                    onMemoryCategoryChange = onMemoryCategoryChange,
-                    onMemoryVaultFilterChange = onMemoryVaultFilterChange,
-                    onEntityFilterChange = onEntityFilterChange,
-                    onExtractPending = onExtractPendingMemories,
-                    onRetryFailedExtraction = onRetryFailedMemoryExtraction,
-                    onTogglePinMemory = onTogglePinMemory,
-                    onEditMemory = onEditMemory,
-                    onArchiveMemory = onArchiveMemory,
-                    onRestoreMemory = onRestoreMemory,
-                    onDeleteMemoryPermanently = onDeleteMemoryPermanently,
-                    onPromoteMemoryToTask = onPromoteMemoryToTask,
-                    onCaptureManualMemory = onCaptureManualMemory,
-                    onGenerateSummary = onGenerateSummary,
-                    onGenerateProductivityBrief = onGenerateProductivityBrief,
-                    onUpdateTaskStatus = onUpdateTaskStatus,
-                    onUpdateTaskPriority = onUpdateTaskPriority,
-                    onCreateManualTask = onCreateManualTask,
-                    onEditTask = onEditTask,
-                    onShowUndoSnackbar = showUndoSnackbar,
-                    onInspectSourceTranscript = openTranscriptSource,
-                    onOpenAudioStorage = { selectedTab = 3 },
-                    onDeleteSummary = onDeleteSummary,
-                    onAskAboutContext = { prompt ->
-                        prefillAskQuestion = prompt
-                        selectedTab = 1
-                    },
-                    highlightedMemoryId = highlightedVaultMemoryId,
-                    onClearHighlightedMemory = { highlightedVaultMemoryId = null }
-                )
-                3 -> SovereignAudioTab(
-                    uiState = uiState,
-                    listState = audioListState,
-                    playbackProgressFlow = playbackProgressFlow,
-                    onSearchQueryChange = onSearchQueryChange,
-                    onLanguageFilterChange = onLanguageFilterChange,
-                    onModeFilterChange = onModeFilterChange,
-                    onToggleAudioPlayback = onToggleAudioPlayback,
-                    onDownloadSpecificChunk = onDownloadSpecificChunk,
-                    onDeleteSpecificChunkAudio = onDeleteSpecificChunkAudio,
-                    onSetAudioRetentionPolicy = onSetAudioRetentionPolicy,
-                    onPurgeExpiredAudioNow = onPurgeExpiredAudioNow,
-                    onRetrySegmentAsr = onRetrySegmentAsr,
-                    onRetryAllFailedAsr = onRetryAllFailedAsr,
-                    onRunPendingAsrNow = onRunPendingAsrNow,
-                    onClearHighlight = { onHighlightTranscript(null) },
-                    onOpenSettings = { selectedTab = 4 }
-                )
-                4 -> SovereignSettingsTab(
-                    uiState = uiState,
-                    onOpenBatterySettings = onOpenBatterySettings,
-                    onOpenAppSettings = onOpenAppSettings,
-                    onRefreshLocalAiRuntime = onRefreshLocalAiRuntime,
-                    onReleaseTransientAiModels = onReleaseTransientAiModels,
-                    onRunNightDeepBriefNow = onRunNightDeepBriefNow,
-                    onOpenModelManager = onOpenModelManager,
-                    onOpenBenchmarkLab = onOpenBenchmarkLab,
-                    onOpenVoiceProfiles = onOpenVoiceProfiles,
-                    onOpenExecutiveDirectory = onOpenExecutiveDirectory,
-                    onOpenPrivacySecurity = onOpenPrivacySecurity,
-                    onSetVadThreshold = onSetVadThreshold,
-                    onSetSilenceTimeoutMs = onSetSilenceTimeoutMs,
-                    onSetMaxSegmentDurationMs = onSetMaxSegmentDurationMs,
-                    onSetAudioSource = onSetAudioSource,
-                    onSetUseStreamingAsr = onSetUseStreamingAsr,
-                    onSetPrivacyKillSwitch = onSetPrivacyKillSwitch,
-                    onSetAsrBackendId = onSetAsrBackendId,
-                    onSetAsrLanguage = onSetAsrLanguage,
-                    onSetAsrScriptMode = onSetAsrScriptMode,
-                    onSetPreferredLlmModelId = onSetPreferredLlmModelId,
-                    onSetEmbeddingBackendId = onSetEmbeddingBackendId,
-                    onSetDeviceTierOverride = onSetDeviceTierOverride,
-                    onSetEnableMtp = onSetEnableMtp,
-                    onSetEodThinkingBudget = onSetEodThinkingBudget,
-                    onSetLlmProvider = onSetLlmProvider,
-                    onSetAutoTranscribe = onSetAutoTranscribe,
-                    onSetAutoExtractMemory = onSetAutoExtractMemory,
-                    onSetAudioRetentionPolicy = onSetAudioRetentionPolicy,
-                    onPurgeExpiredAudioNow = onPurgeExpiredAudioNow,
-                    onWipeAllLocalData = onWipeAllLocalData,
-                    onOpenRolePicker = onOpenRolePicker,
-                    onRequestBleHostPermissions = onRequestBleHostPermissions,
-                    onStartRemoteBleHost = onStartRemoteBleHost,
-                    onStopRemoteBleHost = onStopRemoteBleHost,
-                    onSetBlePairingWindow = onSetBlePairingWindow,
-                    onApproveBlePairing = onApproveBlePairing,
-                    onRejectBlePairing = onRejectBlePairing,
-                    onUnpairRemotePrimary = onUnpairRemotePrimary
-                )
+                    val activeIdx = when (pipe.currentStageName) {
+                        "CAPTURED" -> 0
+                        "TRANSCRIBING" -> 1
+                        "DIARIZING" -> 2
+                        "SUMMARIZING" -> 3
+                        "SYNCED" -> 4
+                        "AUDIO_SHREDDED" -> 5
+                        else -> if (pipe.isTranscribing) 1 else if (pipe.isExtracting) 3 else -1
+                    }
+                    if (pipe.isTranscribing || pipe.isExtracting || uiState.pendingAsrCount > 0 || pipe.queueItems.isNotEmpty() || pipe.thermalPaused) {
+                        LinearProgressIndicator(
+                            progress = { ((activeIdx + 1).coerceAtLeast(1).toFloat() / 6f).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp)),
+                            color = if (pipe.thermalPaused) SovereignDarkColors.ThermalAmber else SovereignDarkColors.InfoBlue,
+                            trackColor = SovereignDarkColors.Obsidian
+                        )
+                    }
+                    if (pipe.queueItems.isNotEmpty()) {
+                        pipe.queueItems.take(2).forEach { q ->
+                            Text(
+                                "#${q.queuePosition} · ${q.sessionTitle} — ${formatHumanEnum(q.stageName)} (~${q.estimatedSecondsRemaining}s)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SovereignDarkColors.Ink
+                            )
+                        }
+                    } else {
+                        Text(
+                            "${uiState.pendingAsrCount} pending · ${uiState.failedAsrCount} failed · ${uiState.totalSyncedCount} clips processed",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SovereignDarkColors.Muted
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SoftPillButton(text = "Process Queue", icon = Icons.Default.Refresh, compact = true, containerColor = SovereignDarkColors.Surface, contentColor = SovereignDarkColors.Ink, onClick = onRunPendingAsrNow)
+                        if (uiState.failedAsrCount > 0) {
+                            SoftPillButton(text = "Retry Failed (${uiState.failedAsrCount})", compact = true, containerColor = SovereignDarkColors.ThermalAmberBg, contentColor = SovereignDarkColors.ThermalAmber, onClick = onRetryAllFailedAsr)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Card 4: InfoSec & Emergency Controls
+        item {
+            Surface(
+                color = SovereignDarkColors.Card,
+                shape = RoundedCornerShape(22.dp),
+                border = BorderStroke(1.dp, SovereignDarkColors.Hairline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("InfoSec & Emergency Fallback", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = SovereignDarkColors.Ink)
+                    val shreddedCount = uiState.segmentsWithTranscripts.count { it.segment.audioDeleted }
+                    Text(
+                        "Auto-Shred Policy: ${formatHumanEnum(uiState.primarySettings.audioRetentionPolicy.name)} · $shreddedCount audio clip(s) verified shredded · ${uiState.activeAudioChunkCount} awaiting shred (${formatStorageBytes(uiState.activeAudioBytes)})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SovereignDarkColors.Muted
+                    )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Hardware Mic Kill Switch", style = MaterialTheme.typography.bodySmall, color = SovereignDarkColors.Ink)
+                        Switch(checked = uiState.sovereignSettings.privacyKillSwitch, onCheckedChange = onSetPrivacyKillSwitch)
+                    }
+                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SoftPillButton(text = "Shred Eligible Now", icon = Icons.Default.DeleteOutline, compact = true, containerColor = SovereignDarkColors.Surface, contentColor = SovereignDarkColors.Ink, onClick = onPurgeExpiredAudioNow)
+                        SoftPillButton(text = "Emergency Read-Only Vault", icon = Icons.Default.Lock, compact = true, containerColor = SovereignDarkColors.InfoBlueBg, contentColor = SovereignDarkColors.InfoBlue, onClick = onOpenEmergencyVault)
+                        SoftPillButton(text = "Settings", icon = Icons.Default.Settings, compact = true, containerColor = SovereignDarkColors.Surface, contentColor = SovereignDarkColors.Ink, onClick = onOpenSettings)
+                        SoftPillButton(text = "Panic Wipe", icon = Icons.Default.DeleteForever, compact = true, containerColor = SovereignDarkColors.AlertRedBg, contentColor = SovereignDarkColors.AlertRed, onClick = onRequestPanicWipe)
+                    }
+                }
             }
         }
     }
+}
 
-    if (showQuickCapture) {
-        QuickCaptureThoughtDialog(
-            onDismiss = { showQuickCapture = false },
-            onSave = { title, content, cat, pin, createTask ->
-                showQuickCapture = false
-                onCaptureManualMemory(title, content, cat, pin, createTask)
-            }
-        )
-    }
-
-    if (confirmStopCapture) {
-        AlertDialog(
-            onDismissRequest = { confirmStopCapture = false },
-            containerColor = SecondMindColors.CardSurface,
-            title = { Text("Stop Sovereign Vault listening?") },
-            text = { Text("Microphone capture will stop cleanly and any in-progress speech will be encrypted and transcribed locally.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmStopCapture = false
-                    onStopListening()
-                }) { Text("Stop Listening", color = SecondMindColors.CoralAlert, fontWeight = FontWeight.Bold) }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmStopCapture = false }) { Text("Keep Listening") }
-            }
-        )
+@Composable
+private fun ApplianceStatTile(
+    value: String,
+    label: String,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = SovereignDarkColors.Surface,
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(value, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = SovereignDarkColors.Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(label, style = MaterialTheme.typography.labelSmall, color = SovereignDarkColors.Muted, maxLines = 1)
+        }
     }
 }
+
+@Composable
+private fun EmergencyReadOnlyVaultView(
+    uiState: SovereignVaultUiState,
+    listState: LazyListState,
+    playbackProgressFlow: StateFlow<Float>,
+    onOpenMeetingDetail: (String) -> Unit,
+    onOpenJournalDetail: (String) -> Unit,
+    onSearchQueryChange: (String) -> Unit,
+    onLanguageFilterChange: (String) -> Unit,
+    onModeFilterChange: (String) -> Unit,
+    onToggleAudioPlayback: (SyncedSegmentEntity) -> Unit,
+    onDownloadSpecificChunk: (SyncedSegmentEntity) -> Unit,
+    onDeleteSpecificChunkAudio: (SyncedSegmentEntity) -> Unit,
+    onSetAudioRetentionPolicy: (AudioRetentionPolicy) -> Unit,
+    onPurgeExpiredAudioNow: () -> Unit,
+    onRetrySegmentAsr: (String) -> Unit,
+    onRetryAllFailedAsr: () -> Unit,
+    onRunPendingAsrNow: () -> Unit,
+    onClearHighlight: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    var modeIdx by rememberSaveable { mutableIntStateOf(0) } // 0 = Sessions, 1 = Raw Transcripts
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilterChip(
+                selected = modeIdx == 0,
+                onClick = { modeIdx = 0 },
+                label = { Text("Sessions (${uiState.recentMeetings.size + uiState.recentJournalAndQuickSessions.size})") }
+            )
+            FilterChip(
+                selected = modeIdx == 1,
+                onClick = { modeIdx = 1 },
+                label = { Text("Transcripts (${uiState.segmentsWithTranscripts.size})") }
+            )
+        }
+        if (modeIdx == 0) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(bottom = 24.dp)
+            ) {
+                val combined = (uiState.recentMeetings + uiState.recentJournalAndQuickSessions).sortedByDescending { it.updatedAtMs }
+                if (combined.isEmpty()) {
+                    item {
+                        Text("No sessions stored on the Sovereign Vault yet.", style = MaterialTheme.typography.bodySmall, color = SovereignDarkColors.Muted)
+                    }
+                } else {
+                    items(combined, key = { it.sessionId }) { session ->
+                        Surface(
+                            color = SovereignDarkColors.Card,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                if (session.captureMode == CaptureMode.MEETING) onOpenMeetingDetail(session.sessionId)
+                                else onOpenJournalDetail(session.sessionId)
+                            }
+                        ) {
+                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(session.title.ifBlank { session.captureMode.displayName }, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = SovereignDarkColors.Ink)
+                                Text("${session.captureMode.displayName} · ${formatHumanEnum(session.processingState)}", style = MaterialTheme.typography.labelSmall, color = SovereignDarkColors.Muted)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            SovereignAudioTab(
+                uiState = uiState,
+                listState = listState,
+                playbackProgressFlow = playbackProgressFlow,
+                onSearchQueryChange = onSearchQueryChange,
+                onLanguageFilterChange = onLanguageFilterChange,
+                onModeFilterChange = onModeFilterChange,
+                onToggleAudioPlayback = onToggleAudioPlayback,
+                onDownloadSpecificChunk = onDownloadSpecificChunk,
+                onDeleteSpecificChunkAudio = onDeleteSpecificChunkAudio,
+                onSetAudioRetentionPolicy = onSetAudioRetentionPolicy,
+                onPurgeExpiredAudioNow = onPurgeExpiredAudioNow,
+                onRetrySegmentAsr = onRetrySegmentAsr,
+                onRetryAllFailedAsr = onRetryAllFailedAsr,
+                onRunPendingAsrNow = onRunPendingAsrNow,
+                onClearHighlight = onClearHighlight,
+                onOpenSettings = onOpenSettings
+            )
+        }
+    }
+}
+
+@Suppress("unused")
+private suspend fun unusedLegacySuppressor() {}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable

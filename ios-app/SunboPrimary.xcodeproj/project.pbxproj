@@ -30,6 +30,11 @@
 		79C649BAC574B45BCA44D33D /* VaultAudioTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECF58C12DF124B924724FBCD /* VaultAudioTab.swift */; };
 		D34521FC22FCDCF59D5A4371 /* VaultSettingsTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D93167850D03C771D14AFA2 /* VaultSettingsTab.swift */; };
 		20EA315DF7DAFCFCCCBFF4F6 /* SunboTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51D31CB9E54F0E89052EBEB0 /* SunboTheme.swift */; };
+		A1B2C3D4E5F6010100000001 /* CompanionPrivacyLockManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000001 /* CompanionPrivacyLockManager.swift */; };
+		A1B2C3D4E5F6010100000002 /* TranscriptEvidenceSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000002 /* TranscriptEvidenceSheet.swift */; };
+		A1B2C3D4E5F6010100000003 /* SessionExportHelper.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000003 /* SessionExportHelper.swift */; };
+		A1B2C3D4E5F6010100000004 /* SessionDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000004 /* SessionDetailView.swift */; };
+		A1B2C3D4E5F6010100000005 /* ActionsTriageTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000005 /* ActionsTriageTab.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -57,6 +62,11 @@
 		ECF58C12DF124B924724FBCD /* VaultAudioTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultAudioTab.swift; sourceTree = "<group>"; };
 		7D93167850D03C771D14AFA2 /* VaultSettingsTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultSettingsTab.swift; sourceTree = "<group>"; };
 		51D31CB9E54F0E89052EBEB0 /* SunboTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SunboTheme.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6010200000001 /* CompanionPrivacyLockManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanionPrivacyLockManager.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6010200000002 /* TranscriptEvidenceSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptEvidenceSheet.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6010200000003 /* SessionExportHelper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionExportHelper.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6010200000004 /* SessionDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionDetailView.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6010200000005 /* ActionsTriageTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActionsTriageTab.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -135,6 +145,7 @@
 			isa = PBXGroup;
 			children = (
 				28A80055E9283182CAFD5812 /* KeychainCredentialsStore.swift */,
+				A1B2C3D4E5F6010200000001 /* CompanionPrivacyLockManager.swift */,
 			);
 			path = Security;
 			sourceTree = "<group>";
@@ -155,6 +166,8 @@
 			isa = PBXGroup;
 			children = (
 				C05155AD18664703E3F81E35 /* SunboComponents.swift */,
+				A1B2C3D4E5F6010200000002 /* TranscriptEvidenceSheet.swift */,
+				A1B2C3D4E5F6010200000003 /* SessionExportHelper.swift */,
 			);
 			path = Components;
 			sourceTree = "<group>";
@@ -177,6 +190,8 @@
 				63D91987886552ADF992ECF2 /* SecondMindHubTab.swift */,
 				ECF58C12DF124B924724FBCD /* VaultAudioTab.swift */,
 				7D93167850D03C771D14AFA2 /* VaultSettingsTab.swift */,
+				A1B2C3D4E5F6010200000004 /* SessionDetailView.swift */,
+				A1B2C3D4E5F6010200000005 /* ActionsTriageTab.swift */,
 			);
 			path = Tabs;
 			sourceTree = "<group>";
@@ -285,6 +300,11 @@
 				79C649BAC574B45BCA44D33D /* VaultAudioTab.swift in Sources */,
 				D34521FC22FCDCF59D5A4371 /* VaultSettingsTab.swift in Sources */,
 				20EA315DF7DAFCFCCCBFF4F6 /* SunboTheme.swift in Sources */,
+				A1B2C3D4E5F6010100000001 /* CompanionPrivacyLockManager.swift in Sources */,
+				A1B2C3D4E5F6010100000002 /* TranscriptEvidenceSheet.swift in Sources */,
+				A1B2C3D4E5F6010100000003 /* SessionExportHelper.swift in Sources */,
+				A1B2C3D4E5F6010100000004 /* SessionDetailView.swift in Sources */,
+				A1B2C3D4E5F6010100000005 /* ActionsTriageTab.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -328,6 +328,25 @@ data class SummaryEntity(
     val pendingTasksJson: String = "[]",
     val followUpsJson: String = "[]",
     val sourceTranscriptIdsJson: String = "[]",
+    val createdAtMs: Long,
+    @ColumnInfo(defaultValue = "''") val tldr: String = "",
+    @ColumnInfo(defaultValue = "'EXECUTIVE_BRIEF'") val templateKey: String = "EXECUTIVE_BRIEF"
+)
+
+@Entity(
+    tableName = "session_bookmarks",
+    indices = [
+        Index(value = ["sessionId", "timestampMs"]),
+        Index(value = ["createdAtMs"])
+    ]
+)
+data class SessionBookmarkEntity(
+    @PrimaryKey val bookmarkId: String,
+    val sessionId: String,
+    val timestampMs: Long,
+    val relativeMs: Long,
+    @ColumnInfo(defaultValue = "'Highlight'") val label: String = "Highlight",
+    @ColumnInfo(defaultValue = "''") val note: String = "",
     val createdAtMs: Long
 )
 
@@ -633,7 +652,7 @@ interface SyncedContentDao {
         """
         SELECT * FROM synced_segments
         WHERE audioDeleted = 0
-          AND asrStatus NOT IN ('PENDING', 'PROCESSING')
+          AND asrStatus = 'COMPLETED'
           AND MAX(syncedAtMs, startTimestampMs) <= :cutoffMs
         ORDER BY syncedAtMs ASC
         """
@@ -758,6 +777,12 @@ interface TranscriptDao {
 
     @Query("UPDATE transcripts SET speakerLabel = :speakerLabel WHERE transcriptId = :transcriptId")
     suspend fun updateSpeakerLabel(transcriptId: String, speakerLabel: String?)
+
+    @Query("UPDATE transcripts SET text = :text WHERE transcriptId = :transcriptId")
+    suspend fun updateText(transcriptId: String, text: String)
+
+    @Query("UPDATE transcripts SET speakerLabel = :newLabel WHERE sessionId = :sessionId AND speakerLabel = :oldLabel")
+    suspend fun renameSpeakerInSession(sessionId: String, oldLabel: String, newLabel: String)
 
     @Query("SELECT * FROM transcripts WHERE memoryExtractionStatus = 'PENDING' ORDER BY startTimeMs ASC")
     suspend fun getPendingMemoryExtraction(): List<TranscriptEntity>
@@ -903,6 +928,12 @@ interface MemoryDao {
     @Query("SELECT * FROM summaries WHERE sessionId = :sessionId ORDER BY createdAtMs DESC LIMIT 1")
     fun observeSummaryBySession(sessionId: String): Flow<SummaryEntity?>
 
+    @Query("SELECT * FROM summaries WHERE sessionId = :sessionId ORDER BY createdAtMs DESC")
+    suspend fun getSummariesForSession(sessionId: String): List<SummaryEntity>
+
+    @Query("SELECT * FROM summaries WHERE sessionId = :sessionId ORDER BY createdAtMs DESC")
+    fun observeSummariesForSession(sessionId: String): Flow<List<SummaryEntity>>
+
     @Query("SELECT * FROM summaries WHERE summaryType = :type AND periodStartMs >= :sinceStartMs ORDER BY createdAtMs DESC LIMIT 1")
     suspend fun findRecentSummaryByType(type: SummaryType, sinceStartMs: Long): SummaryEntity?
 
@@ -1004,6 +1035,33 @@ interface SovereignSyncDao {
 }
 
 @Dao
+interface SessionBookmarkDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertBookmark(bookmark: SessionBookmarkEntity)
+
+    @Query("SELECT * FROM session_bookmarks WHERE sessionId = :sessionId ORDER BY timestampMs ASC")
+    fun observeBookmarksForSession(sessionId: String): Flow<List<SessionBookmarkEntity>>
+
+    @Query("SELECT * FROM session_bookmarks WHERE sessionId = :sessionId ORDER BY timestampMs ASC")
+    suspend fun getBookmarksForSession(sessionId: String): List<SessionBookmarkEntity>
+
+    @Query("SELECT COUNT(*) FROM session_bookmarks WHERE sessionId = :sessionId")
+    suspend fun countForSession(sessionId: String): Int
+
+    @Query("SELECT * FROM session_bookmarks ORDER BY timestampMs DESC LIMIT :limit")
+    suspend fun getAllBookmarks(limit: Int = 300): List<SessionBookmarkEntity>
+
+    @Query("SELECT * FROM session_bookmarks WHERE createdAtMs >= :sinceMs ORDER BY timestampMs DESC LIMIT :limit")
+    suspend fun getBookmarksSince(sinceMs: Long, limit: Int = 200): List<SessionBookmarkEntity>
+
+    @Query("DELETE FROM session_bookmarks WHERE bookmarkId = :bookmarkId")
+    suspend fun deleteBookmark(bookmarkId: String)
+
+    @Query("DELETE FROM session_bookmarks WHERE sessionId = :sessionId")
+    suspend fun deleteBookmarksForSession(sessionId: String)
+}
+
+@Dao
 interface TranscriptChunkDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(chunk: TranscriptChunkEntity)
@@ -1064,9 +1122,10 @@ interface TranscriptChunkDao {
         CompanyEntity::class,
         RelationshipEntity::class,
         EntityAliasEntity::class,
-        ConversationEntityLinkEntity::class
+        ConversationEntityLinkEntity::class,
+        SessionBookmarkEntity::class
     ],
-    version = 11,
+    version = 12,
     exportSchema = true
 )
 @TypeConverters(PrimaryTypeConverters::class)
@@ -1081,6 +1140,7 @@ abstract class PrimaryDatabase : RoomDatabase() {
     abstract fun executiveIntelligenceDao(): ExecutiveIntelligenceDao
     abstract fun speakerMeetingDao(): SpeakerMeetingDao
     abstract fun executiveGraphDao(): ExecutiveGraphDao
+    abstract fun sessionBookmarkDao(): SessionBookmarkDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -1831,6 +1891,29 @@ abstract class PrimaryDatabase : RoomDatabase() {
                     )
                     """.trimIndent()
                 )
+            }
+        }
+
+        val MIGRATION_11_12 = object : Migration(11, 12) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `summaries` ADD COLUMN `tldr` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `summaries` ADD COLUMN `templateKey` TEXT NOT NULL DEFAULT 'EXECUTIVE_BRIEF'")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `session_bookmarks` (
+                        `bookmarkId` TEXT NOT NULL,
+                        `sessionId` TEXT NOT NULL,
+                        `timestampMs` INTEGER NOT NULL,
+                        `relativeMs` INTEGER NOT NULL,
+                        `label` TEXT NOT NULL DEFAULT 'Highlight',
+                        `note` TEXT NOT NULL DEFAULT '',
+                        `createdAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`bookmarkId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_session_bookmarks_sessionId_timestampMs` ON `session_bookmarks` (`sessionId`, `timestampMs`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_session_bookmarks_createdAtMs` ON `session_bookmarks` (`createdAtMs`)")
             }
         }
     }

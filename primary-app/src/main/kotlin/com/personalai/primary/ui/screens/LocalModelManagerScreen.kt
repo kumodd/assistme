@@ -75,6 +75,7 @@ import com.personalai.primary.ai.models.ModelSlotSpec
 import com.personalai.primary.ai.models.RecommendedPackPlan
 import com.personalai.primary.ai.models.RecommendedPackResolver
 import com.personalai.primary.ai.runtime.RuntimeResidencySnapshot
+import com.personalai.primary.ui.components.AiRuntimePackCard
 import com.personalai.primary.ui.theme.SecondMindColors
 import kotlinx.coroutines.launch
 
@@ -253,6 +254,15 @@ fun LocalModelManagerScreen(
                 onCancelDownloads = viewModel::cancelAllDownloads,
                 onReleaseRam = viewModel::unloadTransientModels,
                 onOpenStarterPack = { showRecommendedPackDialog = true }
+            )
+
+            AiRuntimePackCard(
+                state = uiState.aiRuntimeState,
+                isDarkVault = false,
+                onInstall = viewModel::installAiRuntime,
+                onCancel = viewModel::cancelAiRuntimeInstall,
+                onConfirmIntent = viewModel::launchAiRuntimeConfirmation,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
             )
 
             ModelCategoryTabs(

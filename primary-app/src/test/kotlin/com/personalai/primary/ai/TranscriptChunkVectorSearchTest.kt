@@ -183,6 +183,9 @@ class TranscriptChunkVectorSearchTest {
         override suspend fun getLatestForSession(sessionId: String): TranscriptChunkEntity? =
             chunks.filter { it.sessionId == sessionId }.maxByOrNull { it.endTimeMs }
 
+        override suspend fun getBySession(sessionId: String): List<TranscriptChunkEntity> =
+            chunks.filter { it.sessionId == sessionId }.sortedBy { it.startTimeMs }
+
         override suspend fun getByDateRange(startMs: Long, endMs: Long): List<TranscriptChunkEntity> =
             chunks.filter { it.startTimeMs in startMs..endMs }.sortedBy { it.startTimeMs }
 
@@ -239,6 +242,7 @@ class TranscriptChunkVectorSearchTest {
         override suspend fun getById(memoryId: String): MemoryItemEntity? = null
         override suspend fun getByIds(ids: List<String>) = emptyList<MemoryItemEntity>()
         override suspend fun getByDateRange(startMs: Long, endMs: Long) = emptyList<MemoryItemEntity>()
+        override suspend fun getBySession(sessionId: String) = emptyList<MemoryItemEntity>()
         override suspend fun deleteBySourceTranscript(transcriptId: String) {}
         override suspend fun archiveMemory(memoryId: String, updatedAtMs: Long) {}
         override suspend fun restoreMemory(memoryId: String, updatedAtMs: Long) {}

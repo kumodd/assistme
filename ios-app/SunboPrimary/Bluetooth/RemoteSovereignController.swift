@@ -138,6 +138,7 @@ public final class RemoteSovereignController {
     public var latestAskAnswer: AskAnswerState?
     public var askSessionTurns: [AskAnswerState] = []
     public var prefillAskQuestion: String?
+    public var activeChatSessionId: String?
 
     // Progressive Sync & Resilience
     public var isSyncingTier2Transcripts: Bool = false
@@ -842,11 +843,11 @@ public final class RemoteSovereignController {
 
     // MARK: - Remote Ask Sunbo (Live Streaming Over BLE)
 
-    public func askQuestion(_ rawQuestion: String) {
-        askSessionQuestion(sessionId: nil, question: rawQuestion)
+    public func askQuestion(_ rawQuestion: String, extraInstruction: String? = nil) {
+        askSessionQuestion(sessionId: activeChatSessionId, question: rawQuestion, extraInstruction: extraInstruction)
     }
 
-    public func askSessionQuestion(sessionId: String?, question rawQuestion: String) {
+    public func askSessionQuestion(sessionId: String?, question rawQuestion: String, extraInstruction: String? = nil) {
         let q = rawQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
         guard isReady else {
@@ -872,11 +873,32 @@ public final class RemoteSovereignController {
             self.showNotice("Ask Sunbo timed out — verify Local AI runtime on Sovereign Vault.")
         }
 
-        let priorTurns = askSessionTurns.suffix(3).map {
-            AskPriorTurnDto(question: $0.question, answer: $0.answer)
+        let priorTurns = askSessionTurns.suffix(5).map { turn in
+            AskPriorTurnDto(
+                question: turn.question,
+                answer: turn.answer,
+                citedTranscriptIds: Array(Set(turn.citedSources.map(\.transcriptId))),
+                citedSessionIds: Array(Set(turn.citedSources.compactMap(\.sessionId)))
+            )
         }
+        let mergedInstructionParts = [
+            keyBundle.effectiveCustomPromptInstructions.trimmingCharacters(in: .whitespacesAndNewlines),
+            extraInstruction?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        ].filter { !$0.isEmpty }
+        let mergedCustomPrompt = mergedInstructionParts.isEmpty ? nil : mergedInstructionParts.joined(separator: "\n")
+        let toolPolicy = keyBundle.effectiveAskToolPolicyMode
+
         Task {
-            guard let payloadJson = encodeJson(SovereignAskRequestPayload(queryId: qid, question: q, priorTurns: priorTurns, sessionId: sessionId)) else { return }
+            guard let payloadJson = encodeJson(
+                SovereignAskRequestPayload(
+                    queryId: qid,
+                    question: q,
+                    priorTurns: priorTurns,
+                    sessionId: sessionId,
+                    customSystemPrompt: mergedCustomPrompt,
+                    toolPolicyMode: toolPolicy
+                )
+            ) else { return }
             let ack = await bleManager.sendSovereignCommand(type: .svAskQuestion, payloadJson: payloadJson, timeoutSeconds: 12)
             if ack?.success != true {
                 askTimeoutTask?.cancel()
@@ -900,11 +922,95 @@ public final class RemoteSovereignController {
         stopAskAi()
         askPartialInterrupted = false
         askStageLabel = nil
+        let citedTranscriptIds: [String] = (try? JSONDecoder().decode([String].self, from: Data(item.citedTranscriptIdsJson.utf8))) ?? []
+        let citedMemoryIds: [String] = (try? JSONDecoder().decode([String].self, from: Data(item.citedMemoryIdsJson.utf8))) ?? []
+        let sessionsById = Dictionary(uniqueKeysWithValues: snapshot.conversationSessions.map { ($0.sessionId, $0) })
+        let transcriptsById = Dictionary(
+            uniqueKeysWithValues: snapshot.segmentsWithTranscripts.compactMap { row in
+                row.transcript.map { ($0.transcriptId, $0) }
+            }
+        )
+        let memoriesById = Dictionary(uniqueKeysWithValues: snapshot.activeMemories.map { ($0.memoryId, $0) })
+
+        var restoredCitations: [SovereignCitedSourceDto] = []
+        var idx = 1
+        for trId in citedTranscriptIds {
+            if let tr = transcriptsById[trId] {
+                let sess = sessionsById[tr.sessionId]
+                restoredCitations.append(
+                    SovereignCitedSourceDto(
+                        sourceIndex: idx,
+                        ownerType: sess?.captureModeName ?? "TRANSCRIPT",
+                        transcriptId: tr.transcriptId,
+                        memoryId: nil,
+                        title: "S\(idx)",
+                        snippet: String(tr.text.prefix(220)),
+                        timestampMs: tr.startTimeMs,
+                        certainty: "EXPLICIT",
+                        sessionId: tr.sessionId,
+                        sourceLabel: sess?.title.nilIfEmpty ?? sess?.captureModeName,
+                        speakerLabel: tr.speakerLabel,
+                        relativeTimestampLabel: nil,
+                        recordType: sess?.captureModeName ?? "Transcript",
+                        verificationLabel: nil,
+                        sourceCaptureMode: sess?.captureModeName
+                    )
+                )
+                idx += 1
+            } else if let sess = sessionsById[trId] {
+                restoredCitations.append(
+                    SovereignCitedSourceDto(
+                        sourceIndex: idx,
+                        ownerType: sess.captureModeName,
+                        transcriptId: sess.sessionId,
+                        memoryId: nil,
+                        title: "S\(idx)",
+                        snippet: sess.title.nilIfEmpty ?? sess.userContext.nilIfEmpty ?? sess.captureModeName,
+                        timestampMs: sess.updatedAtMs,
+                        certainty: "EXPLICIT",
+                        sessionId: sess.sessionId,
+                        sourceLabel: sess.title.nilIfEmpty ?? sess.captureModeName,
+                        speakerLabel: nil,
+                        relativeTimestampLabel: nil,
+                        recordType: sess.captureModeName,
+                        verificationLabel: nil,
+                        sourceCaptureMode: sess.captureModeName
+                    )
+                )
+                idx += 1
+            }
+        }
+        for memId in citedMemoryIds {
+            if let mem = memoriesById[memId] {
+                let sess = sessionsById[mem.sessionId]
+                restoredCitations.append(
+                    SovereignCitedSourceDto(
+                        sourceIndex: idx,
+                        ownerType: mem.categoryName,
+                        transcriptId: mem.sourceTranscriptId,
+                        memoryId: mem.memoryId,
+                        title: "M\(idx)",
+                        snippet: String("\(mem.title): \(mem.content)".prefix(220)),
+                        timestampMs: mem.sourceTimestampMs,
+                        certainty: mem.certaintyLevelName,
+                        sessionId: mem.sessionId,
+                        sourceLabel: sess?.title.nilIfEmpty ?? mem.categoryName,
+                        speakerLabel: nil,
+                        relativeTimestampLabel: nil,
+                        recordType: mem.categoryName,
+                        verificationLabel: nil,
+                        sourceCaptureMode: sess?.captureModeName
+                    )
+                )
+                idx += 1
+            }
+        }
+
         let restored = AskAnswerState(
             queryId: item.queryId,
             question: item.question,
             answer: item.answer,
-            citedSources: [],
+            citedSources: restoredCitations,
             providerUsed: item.providerUsed,
             grounded: true
         )
@@ -1239,6 +1345,44 @@ public final class RemoteSovereignController {
             autoLockTimeoutSeconds: autoLockSeconds
         )
         AppEnvironment.shared.privacyLockManager.refreshPreferenceLockState()
+    }
+
+    public func setChatScopeSession(_ sessionId: String?) {
+        activeChatSessionId = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+    }
+
+    public func runCustomToolPrompt(_ preset: SunboCustomToolPrompt) {
+        let extra = preset.systemHint.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        askQuestion(preset.prompt, extraInstruction: extra)
+    }
+
+    public func updateAiCustomization(customInstructions: String? = nil, toolPolicyMode: String? = nil) {
+        keyBundle = credentialsStore.setAiCustomization(
+            customPromptInstructions: customInstructions,
+            askToolPolicyMode: toolPolicyMode
+        )
+    }
+
+    public func upsertCustomToolPrompt(_ preset: SunboCustomToolPrompt) {
+        var list = keyBundle.effectiveCustomToolPrompts
+        if let idx = list.firstIndex(where: { $0.id == preset.id }) {
+            list[idx] = preset
+        } else {
+            list.append(preset)
+        }
+        keyBundle = credentialsStore.setAiCustomization(customToolPrompts: list)
+    }
+
+    public func deleteCustomToolPrompt(id: String) {
+        var list = keyBundle.effectiveCustomToolPrompts
+        list.removeAll { $0.id == id }
+        keyBundle = credentialsStore.setAiCustomization(customToolPrompts: list)
+    }
+
+    public func resetCustomToolPrompts() {
+        keyBundle = credentialsStore.setAiCustomization(
+            customToolPrompts: SunboCustomToolPrompt.defaultPresets
+        )
     }
 
     public func requestExecutiveBackfill() {

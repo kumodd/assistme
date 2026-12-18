@@ -405,9 +405,9 @@ class DeviceTierManager @Inject constructor(
         }
 
         val ctxTokens = if (profile.isModeA || isNightDeepBrief) {
-            spec.defaultContextTokens.coerceAtLeast(4_096)
+            spec.defaultContextTokens.coerceAtLeast(8_192)
         } else {
-            minOf(spec.defaultContextTokens, 4_096)
+            minOf(maxOf(spec.defaultContextTokens, 6_144), 8_192)
         }
 
         return llmEngine.loadModel(

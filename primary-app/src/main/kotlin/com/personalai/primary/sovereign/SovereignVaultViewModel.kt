@@ -19,7 +19,9 @@ import com.personalai.primary.ai.contracts.AsrScriptMode
 import com.personalai.primary.ai.contracts.EmbeddingBackendId
 import com.personalai.primary.ai.models.LocalModelRegistry
 import com.personalai.primary.ai.models.LocalModelStatus
+import com.personalai.primary.ai.runtime.AiRuntimeInstallState
 import com.personalai.primary.ai.runtime.DeviceTierManager
+import com.personalai.primary.ai.runtime.DynamicAiRuntimeManager
 import com.personalai.primary.ai.runtime.RuntimeResidencySnapshot
 import com.personalai.primary.asr.AsrLanguageMode
 import com.personalai.primary.data.prefs.DeviceTierOverride
@@ -119,6 +121,7 @@ data class SovereignVaultUiState(
     val storageNotice: String? = null,
     val highlightedTranscriptId: String? = null,
     val residencySnapshot: RuntimeResidencySnapshot = RuntimeResidencySnapshot(),
+    val aiRuntimeState: AiRuntimeInstallState = AiRuntimeInstallState.Checking,
     val localModels: List<LocalModelStatus> = emptyList(),
     val localAiNotice: String? = null,
     val insights: SecondMindInsightsSnapshot = SecondMindInsightsSnapshot(),
@@ -168,6 +171,7 @@ class SovereignVaultViewModel @Inject constructor(
     private val audioExportManager: AudioExportManager,
     private val memoryCoordinator: MemoryCoordinator,
     private val deviceTierManager: DeviceTierManager,
+    private val aiRuntimeManager: DynamicAiRuntimeManager,
     private val localModelRegistry: LocalModelRegistry,
     private val bleHostManager: SovereignBleHostManager,
     private val syncExporter: SovereignVaultSyncExporter,
@@ -410,10 +414,11 @@ class SovereignVaultViewModel @Inject constructor(
 
     private val runtimeBundleFlow = combine(
         deviceTierManager.snapshot,
+        aiRuntimeManager.state,
         localModelRegistry.models,
         _localAiNotice
-    ) { snap, models, notice ->
-        RuntimeBundle(snap, models, notice)
+    ) { snap, runtimeState, models, notice ->
+        RuntimeBundle(snap, runtimeState, models, notice)
     }
 
     private val executiveSummaryCountsFlow = combine(
@@ -556,6 +561,7 @@ class SovereignVaultViewModel @Inject constructor(
             storageNotice = audB.storageNotice,
             highlightedTranscriptId = audB.highlightedTrId,
             residencySnapshot = rtB.snapshot,
+            aiRuntimeState = rtB.aiRuntimeState,
             localModels = rtB.models,
             localAiNotice = rtB.notice,
             insights = memB.insights,
@@ -807,6 +813,13 @@ class SovereignVaultViewModel @Inject constructor(
             _isGeneratingBrief.value = false
         }
     }
+
+    fun installAiRuntime() = aiRuntimeManager.installOnDemand()
+    fun cancelAiRuntimeInstall() = aiRuntimeManager.cancelDownload()
+    fun launchAiRuntimeConfirmation(
+        activity: android.app.Activity?,
+        launcher: androidx.activity.result.ActivityResultLauncher<androidx.activity.result.IntentSenderRequest>
+    ) = aiRuntimeManager.launchConfirmation(activity, launcher)
 
     fun runPendingAsrNow() = pipelineCoordinator.triggerDrainAsync()
     fun retrySegmentAsr(segmentId: String) = pipelineCoordinator.retrySegment(segmentId)
@@ -1266,6 +1279,7 @@ class SovereignVaultViewModel @Inject constructor(
 
     private data class RuntimeBundle(
         val snapshot: RuntimeResidencySnapshot,
+        val aiRuntimeState: AiRuntimeInstallState,
         val models: List<LocalModelStatus>,
         val notice: String?
     )

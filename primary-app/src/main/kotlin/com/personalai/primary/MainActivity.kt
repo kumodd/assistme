@@ -1,9 +1,11 @@
 package com.personalai.primary
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import android.view.WindowManager
+import com.google.android.play.core.splitcompat.SplitCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -80,6 +82,11 @@ class MainActivity : FragmentActivity() {
 
     private val roleViewModel: AppRoleViewModel by viewModels()
     private var pendingArmSovereignMic by mutableStateOf(false)
+
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(newBase)
+        SplitCompat.installActivity(this)
+    }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -837,7 +844,10 @@ private fun SovereignVaultHost(
         onApproveBlePairing = viewModel::approvePendingBlePairing,
         onRejectBlePairing = viewModel::rejectPendingBlePairing,
         onUnpairRemotePrimary = viewModel::unpairRemotePrimary,
-        onBookmarkActiveMoment = viewModel::addActiveBookmark
+        onBookmarkActiveMoment = viewModel::addActiveBookmark,
+        onInstallAiRuntime = viewModel::installAiRuntime,
+        onCancelAiRuntimeInstall = viewModel::cancelAiRuntimeInstall,
+        onConfirmAiRuntimeInstall = viewModel::launchAiRuntimeConfirmation
     )
 }
 

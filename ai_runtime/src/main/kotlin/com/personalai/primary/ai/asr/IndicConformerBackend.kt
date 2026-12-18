@@ -20,15 +20,12 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
-import javax.inject.Inject
-import javax.inject.Singleton
 
 /**
  * Ultra-low battery ASR backend powered by AI4Bharat IndicConformer (120M Hindi / 600M Multilingual)
  * running via `sherpa-onnx` on CPU (4 threads) or QNN.
  */
-@Singleton
-class IndicConformerBackend @Inject constructor() : AsrBackend {
+class IndicConformerBackend : AsrBackend {
 
     override val id: AsrBackendId = AsrBackendId.INDIC_CONFORMER
     override val displayName: String = "IndicConformer (AI4Bharat)"

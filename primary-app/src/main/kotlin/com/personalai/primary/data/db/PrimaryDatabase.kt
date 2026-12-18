@@ -833,6 +833,9 @@ interface MemoryDao {
     @Query("SELECT * FROM memory_items WHERE sourceTimestampMs BETWEEN :startMs AND :endMs AND isArchived = 0 ORDER BY isPinned DESC, sourceTimestampMs DESC")
     suspend fun getByDateRange(startMs: Long, endMs: Long): List<MemoryItemEntity>
 
+    @Query("SELECT * FROM memory_items WHERE sessionId = :sessionId AND isArchived = 0 ORDER BY isPinned DESC, sourceTimestampMs ASC")
+    suspend fun getBySession(sessionId: String): List<MemoryItemEntity>
+
     @Query("DELETE FROM memory_items WHERE sourceTranscriptId = :transcriptId")
     suspend fun deleteBySourceTranscript(transcriptId: String)
 
@@ -1068,6 +1071,9 @@ interface TranscriptChunkDao {
 
     @Query("SELECT * FROM transcript_chunks WHERE sessionId = :sessionId ORDER BY endTimeMs DESC LIMIT 1")
     suspend fun getLatestForSession(sessionId: String): TranscriptChunkEntity?
+
+    @Query("SELECT * FROM transcript_chunks WHERE sessionId = :sessionId ORDER BY startTimeMs ASC")
+    suspend fun getBySession(sessionId: String): List<TranscriptChunkEntity>
 
     @Query("SELECT * FROM transcript_chunks WHERE startTimeMs BETWEEN :startMs AND :endMs ORDER BY startTimeMs ASC")
     suspend fun getByDateRange(startMs: Long, endMs: Long): List<TranscriptChunkEntity>

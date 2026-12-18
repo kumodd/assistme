@@ -32,6 +32,18 @@
     public static ** valueOf(java.lang.String);
 }
 
+# Keep dynamic feature AI runtime bridge and factory entrypoint
+-keep @androidx.annotation.Keep class * { *; }
+-keep class * implements com.personalai.primary.ai.contracts.DynamicAiRuntimeFactory {
+    public <init>();
+    *;
+}
+-keep class com.personalai.ai_runtime.** { *; }
+-keep class com.personalai.recorder.audio.SileroOnnxVadEngine {
+    public <init>(byte[], int, int);
+    *;
+}
+
 # Keep in-app local AI runtimes (LiteRT-LM, ONNX Runtime, sherpa-onnx, whisper)
 -keep class com.google.ai.edge.litertlm.** { *; }
 -keep class ai.onnxruntime.** { *; }
@@ -44,3 +56,14 @@
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
+
+# Keep Gson classes used internally by LiteRT-LM OpenApiTool JSON parsing
+-keep class com.google.gson.** { *; }
+-dontwarn com.google.gson.**
+
+# Strip verbose/debug logging in release builds (privacy + DEX size)
+-assumenosideeffects class android.util.Log {
+    public static boolean isLoggable(java.lang.String, int);
+    public static int v(...);
+    public static int d(...);
+}

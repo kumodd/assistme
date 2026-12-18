@@ -54,7 +54,10 @@ data class GroundedSourceSnippet(
 
 data class AskConversationTurn(
     val question: String,
-    val answer: String
+    val answer: String,
+    val citedTranscriptIds: List<String> = emptyList(),
+    val citedSessionIds: List<String> = emptyList(),
+    val temporalLabel: String? = null
 )
 
 data class AskAiAnswer(
@@ -66,7 +69,8 @@ data class AskAiAnswer(
     val grounded: Boolean,
     val followUpSuggestions: List<String> = emptyList(),
     val detectedIntentLabel: String? = null,
-    val retrievalChannelsUsed: List<String> = emptyList()
+    val retrievalChannelsUsed: List<String> = emptyList(),
+    val vaultMutated: Boolean = false
 )
 
 interface LlmProvider {

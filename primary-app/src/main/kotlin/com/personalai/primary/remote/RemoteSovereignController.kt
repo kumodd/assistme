@@ -458,8 +458,13 @@ class RemoteSovereignController @Inject constructor(
             }
         }
 
-        val priorDtos = _askSessionTurns.value.takeLast(3).map {
-            com.personalai.protocol.AskPriorTurnDto(it.question, it.answer)
+        val priorDtos = _askSessionTurns.value.takeLast(5).map { turn ->
+            com.personalai.protocol.AskPriorTurnDto(
+                question = turn.question,
+                answer = turn.answer,
+                citedTranscriptIds = turn.citedSources.map { it.transcriptId }.distinct(),
+                citedSessionIds = turn.citedSources.mapNotNull { it.sessionId }.distinct()
+            )
         }
         scope.launch {
             bleClient.setConnectionPriorityHigh(true)

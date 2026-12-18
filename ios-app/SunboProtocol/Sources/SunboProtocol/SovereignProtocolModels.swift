@@ -672,10 +672,31 @@ public struct SovereignConfigUpdatePayload: Codable, Sendable, Equatable {
 public struct AskPriorTurnDto: Codable, Sendable, Equatable {
     public let question: String
     public let answer: String
+    public let citedTranscriptIds: [String]
+    public let citedSessionIds: [String]
+    public let temporalLabel: String?
 
-    public init(question: String, answer: String) {
+    public init(
+        question: String,
+        answer: String,
+        citedTranscriptIds: [String] = [],
+        citedSessionIds: [String] = [],
+        temporalLabel: String? = nil
+    ) {
         self.question = question
         self.answer = answer
+        self.citedTranscriptIds = citedTranscriptIds
+        self.citedSessionIds = citedSessionIds
+        self.temporalLabel = temporalLabel
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.question = try c.decode(String.self, forKey: .question)
+        self.answer = try c.decode(String.self, forKey: .answer)
+        self.citedTranscriptIds = try c.decodeIfPresent([String].self, forKey: .citedTranscriptIds) ?? []
+        self.citedSessionIds = try c.decodeIfPresent([String].self, forKey: .citedSessionIds) ?? []
+        self.temporalLabel = try c.decodeIfPresent(String.self, forKey: .temporalLabel)
     }
 }
 
@@ -684,12 +705,23 @@ public struct SovereignAskRequestPayload: Codable, Sendable, Equatable {
     public let question: String
     public let priorTurns: [AskPriorTurnDto]
     public let sessionId: String?
+    public let customSystemPrompt: String?
+    public let toolPolicyMode: String?
 
-    public init(queryId: String, question: String, priorTurns: [AskPriorTurnDto] = [], sessionId: String? = nil) {
+    public init(
+        queryId: String,
+        question: String,
+        priorTurns: [AskPriorTurnDto] = [],
+        sessionId: String? = nil,
+        customSystemPrompt: String? = nil,
+        toolPolicyMode: String? = nil
+    ) {
         self.queryId = queryId
         self.question = question
         self.priorTurns = priorTurns
         self.sessionId = sessionId
+        self.customSystemPrompt = customSystemPrompt
+        self.toolPolicyMode = toolPolicyMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -698,6 +730,8 @@ public struct SovereignAskRequestPayload: Codable, Sendable, Equatable {
         self.question = try c.decode(String.self, forKey: .question)
         self.priorTurns = try c.decodeIfPresent([AskPriorTurnDto].self, forKey: .priorTurns) ?? []
         self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
+        self.customSystemPrompt = try c.decodeIfPresent(String.self, forKey: .customSystemPrompt)
+        self.toolPolicyMode = try c.decodeIfPresent(String.self, forKey: .toolPolicyMode)
     }
 }
 

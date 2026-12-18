@@ -29,6 +29,9 @@ import com.personalai.primary.data.db.RiskSeverity
 import com.personalai.primary.data.db.StatementKind
 import com.personalai.primary.data.db.SummaryEntity
 import com.personalai.primary.data.db.SummaryType
+import com.personalai.primary.data.db.SpeakerMatchState
+import com.personalai.primary.data.db.SpeakerTurnEntity
+import com.personalai.primary.data.db.TranscriptChunkEntity
 import com.personalai.primary.data.db.TranscriptEntity
 import com.personalai.primary.data.db.VerificationStatus
 import com.personalai.primary.data.db.CertaintyLevel
@@ -510,5 +513,84 @@ class HybridRetrievalRouterTest {
         val unknownNum = ExecutiveQueryClassifier.classify("Which company raised ₹999 crore?", baseNowMs)
         val emptyNumRes = ExecutiveHybridRetrievalLogic.retrieveAndFuse(unknownNum, corpus)
         assertTrue(emptyNumRes.sources.isEmpty())
+    }
+
+    @Test
+    fun `pinned session enforces strict isolation, multi-speaker turns, userContext, and full chunk map coverage`() {
+        val sessA = ConversationSessionEntity(
+            sessionId = "sess_A",
+            captureMode = CaptureMode.MEETING,
+            title = "Q4 Pricing Review",
+            userContext = "Finalize enterprise tier pricing before Jan launch",
+            participantsCsv = "Rahul, Priya",
+            createdAtMs = baseNowMs - 3_600_000L,
+            updatedAtMs = baseNowMs - 1_800_000L
+        )
+        val sessB = ConversationSessionEntity(
+            sessionId = "sess_B",
+            captureMode = CaptureMode.MEETING,
+            title = "Secret Unrelated Hiring Call",
+            userContext = "Confidential HR",
+            createdAtMs = baseNowMs - 1_200_000L,
+            updatedAtMs = baseNowMs - 600_000L
+        )
+        val trA = TranscriptEntity(
+            transcriptId = "tr_A1",
+            segmentId = "seg_A1",
+            sessionId = "sess_A",
+            text = "We debated annual vs monthly billing.",
+            language = "en",
+            startTimeMs = sessA.createdAtMs + 60_000L,
+            endTimeMs = sessA.createdAtMs + 90_000L,
+            confidence = 0.92f,
+            asrProvider = "whisper",
+            createdAtMs = sessA.createdAtMs + 60_000L
+        )
+        val turn1 = SpeakerTurnEntity(
+            turnId = "t1", sessionId = "sess_A", segmentId = "seg_A1", transcriptId = "tr_A1",
+            clusterSpeakerId = "SPEAKER_00",
+            startTimeMs = sessA.createdAtMs + 60_000L, endTimeMs = sessA.createdAtMs + 72_000L,
+            relativeStartMs = 60_000L, relativeEndMs = 72_000L,
+            matchedDisplayName = "Rahul", matchState = SpeakerMatchState.IDENTIFIED,
+            text = "Let's lock annual tier at ₹4999.", createdAtMs = sessA.createdAtMs, updatedAtMs = sessA.createdAtMs
+        )
+        val turn2 = SpeakerTurnEntity(
+            turnId = "t2", sessionId = "sess_A", segmentId = "seg_A1", transcriptId = "tr_A1",
+            clusterSpeakerId = "SPEAKER_01",
+            startTimeMs = sessA.createdAtMs + 75_000L, endTimeMs = sessA.createdAtMs + 88_000L,
+            relativeStartMs = 75_000L, relativeEndMs = 88_000L,
+            matchedDisplayName = "Priya", matchState = SpeakerMatchState.IDENTIFIED,
+            text = "Agreed, I will update the billing page.", createdAtMs = sessA.createdAtMs, updatedAtMs = sessA.createdAtMs
+        )
+        val chunkA = TranscriptChunkEntity(
+            chunkId = "chunk_A1", sessionId = "sess_A",
+            startTimeMs = sessA.createdAtMs, endTimeMs = sessA.createdAtMs + 300_000L,
+            transcriptIdsJson = "[\"tr_A1\"]", mergedText = "Debated enterprise annual tier pricing.",
+            rollingSummary = "Pricing Alignment: Annual tier fixed at ₹4999.", createdAtMs = sessA.createdAtMs, updatedAtMs = sessA.createdAtMs
+        )
+        val unrelatedDecisionB = DecisionEntity(
+            decisionId = "dec_B", title = "Hire VP Eng", description = "Approved VP hiring budget",
+            sessionId = "sess_B", sourceTranscriptId = "tr_B1", decidedAtMs = sessB.createdAtMs,
+            confidence = 0.9f, createdAtMs = sessB.createdAtMs, updatedAtMs = sessB.createdAtMs
+        )
+
+        val corpus = ExecutiveRetrievalCorpus(
+            nowMs = baseNowMs,
+            sessions = listOf(sessA, sessB),
+            transcripts = listOf(trA),
+            speakerTurns = listOf(turn1, turn2),
+            chunks = listOf(chunkA),
+            decisions = listOf(unrelatedDecisionB),
+            pinnedSessionId = "sess_A"
+        )
+
+        val classified = ExecutiveQueryClassifier.classify("Summarize the full pricing meeting and what decisions were made", baseNowMs, sessionId = "sess_A")
+        val res = ExecutiveHybridRetrievalLogic.retrieveAndFuse(classified, corpus, maxSources = 12)
+        assertTrue(res.sources.isNotEmpty())
+        assertTrue("All sources must belong strictly to sess_A", res.sources.all { it.sessionId == "sess_A" })
+        assertFalse("Unrelated sess_B decision must never leak", res.sources.any { it.text.contains("Hire VP Eng") })
+        assertTrue("Session userContext should be surfaced", res.sources.any { it.text.contains("Finalize enterprise tier pricing") })
+        assertTrue("Chunk rolling summary must be surfaced", res.sources.any { it.text.contains("Pricing Alignment") })
+        assertTrue("Both Rahul and Priya turns should be rendered", res.sources.any { it.text.contains("Rahul") && it.text.contains("Priya") })
     }
 }

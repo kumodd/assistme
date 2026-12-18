@@ -8,22 +8,18 @@ import com.google.ai.edge.litertlm.EmbeddingEngine as SdkEmbeddingEngine
 import com.google.ai.edge.litertlm.EmbeddingEngineConfig
 import com.google.ai.edge.litertlm.EmbeddingOptions
 import com.google.ai.edge.litertlm.InputData
-import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
-import javax.inject.Inject
-import javax.inject.Singleton
 
 /**
  * Primary embedding runtime powered by `embeddinggemma-2-740m-litert-lm` via LiteRT-LM `EmbeddingEngine`.
  * Uses a single-thread executor and safe `AutoCloseable` guards matching LiteRT-LM lifecycle rules.
  */
-@Singleton
-class LiteRtEmbeddingEngine @Inject constructor(
-    @ApplicationContext private val context: Context
+class LiteRtEmbeddingEngine(
+    private val context: Context
 ) {
     private val executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "sunbo-litert-embed").apply { isDaemon = true }

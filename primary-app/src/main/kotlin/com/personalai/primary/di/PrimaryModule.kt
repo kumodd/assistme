@@ -2,12 +2,12 @@ package com.personalai.primary.di
 
 import android.content.Context
 import androidx.room.Room
-import com.personalai.primary.ai.asr.AsrRuntimeEngine
+import com.personalai.primary.ai.runtime.DynamicAsrEngine
 import com.personalai.primary.ai.contracts.AsrEngine
 import com.personalai.primary.ai.contracts.EmbeddingEngine
 import com.personalai.primary.ai.contracts.LlmEngine
-import com.personalai.primary.ai.embeddings.EmbeddingRuntimeEngine
-import com.personalai.primary.ai.llm.LiteRtLmEngine
+import com.personalai.primary.ai.runtime.DynamicEmbeddingEngine
+import com.personalai.primary.ai.runtime.DynamicLlmEngine
 import com.personalai.primary.data.db.CommandAuditDao
 import com.personalai.primary.data.db.ExecutiveGraphDao
 import com.personalai.primary.data.db.ExecutiveIntelligenceDao
@@ -138,13 +138,13 @@ abstract class LocalAiBindingsModule {
 
     @Binds
     @Singleton
-    abstract fun bindAsrEngine(impl: AsrRuntimeEngine): AsrEngine
+    abstract fun bindAsrEngine(impl: DynamicAsrEngine): AsrEngine
 
     @Binds
     @Singleton
-    abstract fun bindLlmEngine(impl: LiteRtLmEngine): LlmEngine
+    abstract fun bindLlmEngine(impl: DynamicLlmEngine): LlmEngine
 
     @Binds
     @Singleton
-    abstract fun bindEmbeddingEngine(impl: EmbeddingRuntimeEngine): EmbeddingEngine
+    abstract fun bindEmbeddingEngine(impl: DynamicEmbeddingEngine): EmbeddingEngine
 }

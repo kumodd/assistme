@@ -1582,12 +1582,20 @@ class SovereignBleHostManager @Inject constructor(
             var lastPushElapsedMs = 0L
             try {
                 val priorTurns = req.priorTurns.map {
-                    com.personalai.primary.memory.AskConversationTurn(it.question, it.answer)
+                    com.personalai.primary.memory.AskConversationTurn(
+                        question = it.question,
+                        answer = it.answer,
+                        citedTranscriptIds = it.citedTranscriptIds,
+                        citedSessionIds = it.citedSessionIds,
+                        temporalLabel = it.temporalLabel
+                    )
                 }
                 val answer = pipelineCoordinator.runInteractiveAsk(
                     question = req.question,
                     priorTurns = priorTurns,
                     sessionId = req.sessionId,
+                    customSystemPrompt = req.customSystemPrompt,
+                    toolPolicyMode = req.toolPolicyMode,
                     onStageChanged = { stage ->
                         scope.launch {
                             pushAskStreamEvent(
@@ -1619,7 +1627,11 @@ class SovereignBleHostManager @Inject constructor(
                         )
                     }
                 }
-                val rev = syncExporter.currentRevision()
+                val rev = if (answer.vaultMutated) {
+                    syncExporter.notifyVaultMutated("ask_tool_mutation")
+                } else {
+                    syncExporter.currentRevision()
+                }
                 val citedDtos = answer.citedSources.mapIndexed { idx, src ->
                     val parsedIdx = src.citationTag.removePrefix("S").removePrefix("s").toIntOrNull() ?: (idx + 1)
                     SovereignCitedSourceDto(
@@ -2020,8 +2032,8 @@ class SovereignBleHostManager @Inject constructor(
     private fun buildDeviceInfo(): DeviceInfoPayload {
         val identity = credentialsStore.getOrCreateIdentity()
         val versionName = runCatching {
-            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.1.0"
-        }.getOrDefault("1.1.0")
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.2.0"
+        }.getOrDefault("1.2.0")
         return DeviceInfoPayload(
             deviceId = identity.serverDeviceId,
             deviceName = identity.serverDeviceName,

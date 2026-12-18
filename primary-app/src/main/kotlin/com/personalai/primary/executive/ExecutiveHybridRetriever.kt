@@ -3,11 +3,14 @@ package com.personalai.primary.executive
 import com.personalai.primary.data.db.EmbeddingOwnerType
 import com.personalai.primary.data.db.ExecutiveGraphDao
 import com.personalai.primary.data.db.ExecutiveIntelligenceDao
-import com.personalai.primary.data.db.MemoryDao
+import com.personalai.primary.data.db.SessionBookmarkDao
+import com.personalai.primary.data.db.SessionBookmarkEntity
 import com.personalai.primary.data.db.SpeakerMeetingDao
 import com.personalai.primary.data.db.SpeakerTurnEntity
 import com.personalai.primary.data.db.SovereignSyncDao
 import com.personalai.primary.data.db.SummaryEntity
+import com.personalai.primary.data.db.TranscriptChunkDao
+import com.personalai.primary.data.db.TranscriptChunkEntity
 import com.personalai.primary.data.db.TranscriptDao
 import com.personalai.primary.data.db.TranscriptEntity
 import com.personalai.primary.memory.AskConversationTurn
@@ -27,7 +30,9 @@ class ExecutiveHybridRetriever @Inject constructor(
     private val sovereignSyncDao: SovereignSyncDao,
     private val executiveDao: ExecutiveIntelligenceDao,
     private val executiveGraphDao: ExecutiveGraphDao,
-    private val speakerMeetingDao: SpeakerMeetingDao
+    private val speakerMeetingDao: SpeakerMeetingDao,
+    private val transcriptChunkDao: TranscriptChunkDao,
+    private val sessionBookmarkDao: SessionBookmarkDao
 ) {
 
     suspend fun retrieve(
@@ -37,19 +42,28 @@ class ExecutiveHybridRetriever @Inject constructor(
         priorTurns: List<AskConversationTurn> = emptyList(),
         sessionId: String? = null
     ): HybridRetrievalResult {
+        val scopedSessionId = sessionId?.takeIf { it.isNotBlank() }
         val classified = ExecutiveQueryClassifier.classify(
             question = question,
             nowMs = nowMs,
-            priorTurns = priorTurns
+            priorTurns = priorTurns,
+            sessionId = scopedSessionId
         )
 
-        // 1. Existing Transcript + Memory + Chunk + Task FTS/Vector RAG foundation
+        val effectiveMaxSources = if (scopedSessionId != null || classified.summaryOverviewQuery) {
+            maxOf(maxSources, 16)
+        } else {
+            maxSources
+        }
+
+        // 1. Existing Transcript + Memory + Chunk + Task FTS/Vector RAG foundation (strictly session-scoped when active)
         val baseSnippets = runCatching {
             searchEngine.retrieveGroundedContextForQuestion(
                 question = classified.expandedQuestion,
                 nowMs = nowMs,
-                maxSources = maxSources,
-                priorTurns = priorTurns
+                maxSources = effectiveMaxSources,
+                priorTurns = priorTurns,
+                sessionId = scopedSessionId
             )
         }.getOrDefault(emptyList())
 
@@ -114,39 +128,52 @@ class ExecutiveHybridRetriever @Inject constructor(
                 addAll(runCatching { executiveGraphDao.getLinksForEntity(com.personalai.primary.data.db.EntityKind.COMPANY, cid, 20) }.getOrDefault(emptyList()))
             }
         }.distinctBy { it.linkId }
+            .let { links -> if (scopedSessionId != null) links.filter { it.sessionId == scopedSessionId } else links }
 
-        // 3. Structured Relational Channels
+        // 3. Structured Relational Channels (strictly session-scoped when scopedSessionId != null)
         val commitments = if (RetrievalChannel.STRUCTURED_COMMITMENTS in classified.channels) {
             runCatching { executiveDao.getAllCommitments(300) }.getOrDefault(emptyList())
+                .let { list -> if (scopedSessionId != null) list.filter { it.sessionId == scopedSessionId } else list }
         } else emptyList()
 
         val decisions = if (RetrievalChannel.STRUCTURED_DECISIONS in classified.channels) {
             runCatching { executiveDao.getAllDecisions(300) }.getOrDefault(emptyList())
+                .let { list -> if (scopedSessionId != null) list.filter { it.sessionId == scopedSessionId } else list }
         } else emptyList()
 
         val opportunities = if (RetrievalChannel.STRUCTURED_OPPORTUNITIES in classified.channels) {
             runCatching { executiveDao.getAllOpportunities(300) }.getOrDefault(emptyList())
+                .let { list -> if (scopedSessionId != null) list.filter { it.sessionId == scopedSessionId } else list }
         } else emptyList()
 
         val risks = if (RetrievalChannel.STRUCTURED_RISKS in classified.channels) {
             runCatching { executiveDao.getAllRisks(300) }.getOrDefault(emptyList())
+                .let { list -> if (scopedSessionId != null) list.filter { it.sessionId == scopedSessionId } else list }
         } else emptyList()
 
         val financials = if (RetrievalChannel.STRUCTURED_FINANCIALS in classified.channels) {
             runCatching { executiveDao.getAllFinancialRecords(300) }.getOrDefault(emptyList())
+                .let { list -> if (scopedSessionId != null) list.filter { it.sessionId == scopedSessionId } else list }
         } else emptyList()
 
         val openQuestions = if (RetrievalChannel.STRUCTURED_QUESTIONS in classified.channels) {
             runCatching { executiveDao.getUnansweredQuestions(200) }.getOrDefault(emptyList())
+                .let { list -> if (scopedSessionId != null) list.filter { it.sessionId == scopedSessionId } else list }
         } else emptyList()
 
-        val summaries: List<SummaryEntity> = if (RetrievalChannel.MEETING_SUMMARIES in classified.channels) {
-            runCatching { sovereignSyncDao.getAllSummaries(60) }.getOrDefault(emptyList())
+        val summaries: List<SummaryEntity> = if (RetrievalChannel.MEETING_SUMMARIES in classified.channels || scopedSessionId != null) {
+            runCatching { sovereignSyncDao.getAllSummaries(80) }.getOrDefault(emptyList())
+                .let { list -> if (scopedSessionId != null) list.filter { it.sessionId == scopedSessionId } else list }
         } else emptyList()
 
-        val recentSessions = runCatching { executiveDao.getRecentConversations(80) }.getOrDefault(emptyList())
+        val recentSessions = if (scopedSessionId != null) {
+            runCatching { executiveDao.getConversationsByIds(listOf(scopedSessionId)) }.getOrDefault(emptyList())
+        } else {
+            runCatching { executiveDao.getRecentConversations(120) }.getOrDefault(emptyList())
+        }
         val extraTranscriptIds = (
             baseSnippets.map { it.transcriptId } +
+                classified.carryOverTranscriptIds +
                 commitments.map { it.sourceTranscriptId } +
                 decisions.map { it.sourceTranscriptId } +
                 opportunities.map { it.sourceTranscriptId } +
@@ -154,38 +181,79 @@ class ExecutiveHybridRetriever @Inject constructor(
                 financials.map { it.sourceTranscriptId } +
                 openQuestions.map { it.sourceTranscriptId } +
                 entityLinks.mapNotNull { it.transcriptId }
-            ).filter { it.isNotBlank() && !it.startsWith("manual_task_") && !it.startsWith("person_") && !it.startsWith("company_") }
+            ).filter { it.isNotBlank() && !it.startsWith("manual_task_") && !it.startsWith("person_") && !it.startsWith("company_") && !it.startsWith("chunk_") }
             .distinct()
-            .take(120)
+            .take(150)
 
         val transcripts = buildList {
-            if (!sessionId.isNullOrBlank()) {
-                addAll(runCatching { transcriptDao.getBySession(sessionId) }.getOrDefault(emptyList()))
-            }
-            if (extraTranscriptIds.isNotEmpty()) {
-                addAll(runCatching { transcriptDao.getByIds(extraTranscriptIds) }.getOrDefault(emptyList()))
-            }
-            if (classified.latestMeetingQuery) {
-                val latestMeeting = recentSessions
-                    .filter { it.captureMode == com.personalai.primary.data.db.CaptureMode.MEETING }
-                    .maxByOrNull { it.updatedAtMs }
-                    ?: recentSessions.maxByOrNull { it.updatedAtMs }
-                if (latestMeeting != null) {
-                    addAll(runCatching { transcriptDao.getBySession(latestMeeting.sessionId) }.getOrDefault(emptyList()))
+            if (scopedSessionId != null) {
+                addAll(runCatching { transcriptDao.getBySession(scopedSessionId) }.getOrDefault(emptyList()))
+            } else {
+                if (extraTranscriptIds.isNotEmpty()) {
+                    addAll(runCatching { transcriptDao.getByIds(extraTranscriptIds) }.getOrDefault(emptyList()))
+                }
+                for (carrySid in classified.carryOverSessionIds.take(4)) {
+                    addAll(runCatching { transcriptDao.getBySession(carrySid) }.getOrDefault(emptyList()))
+                }
+                if (classified.latestMeetingQuery) {
+                    val latestMeeting = recentSessions
+                        .filter { it.captureMode == com.personalai.primary.data.db.CaptureMode.MEETING }
+                        .maxByOrNull { it.updatedAtMs }
+                        ?: recentSessions.maxByOrNull { it.updatedAtMs }
+                    if (latestMeeting != null) {
+                        addAll(runCatching { transcriptDao.getBySession(latestMeeting.sessionId) }.getOrDefault(emptyList()))
+                    }
+                }
+                if (classified.temporalWindow != null) {
+                    val win = classified.temporalWindow
+                    addAll(runCatching { transcriptDao.getByDateRange(win.startMs, win.endMs) }.getOrDefault(emptyList()))
                 }
             }
         }.distinctBy { it.transcriptId }
 
+        val chunks: List<TranscriptChunkEntity> = buildList {
+            if (scopedSessionId != null) {
+                addAll(runCatching { transcriptChunkDao.getBySession(scopedSessionId) }.getOrDefault(emptyList()))
+            } else {
+                for (carrySid in classified.carryOverSessionIds.take(4)) {
+                    addAll(runCatching { transcriptChunkDao.getBySession(carrySid) }.getOrDefault(emptyList()))
+                }
+                if (classified.latestMeetingQuery) {
+                    val latestMeeting = recentSessions
+                        .filter { it.captureMode == com.personalai.primary.data.db.CaptureMode.MEETING }
+                        .maxByOrNull { it.updatedAtMs }
+                    if (latestMeeting != null) {
+                        addAll(runCatching { transcriptChunkDao.getBySession(latestMeeting.sessionId) }.getOrDefault(emptyList()))
+                    }
+                }
+                val win = classified.temporalWindow
+                if (win != null) {
+                    addAll(runCatching { transcriptChunkDao.getByDateRange(win.startMs, win.endMs) }.getOrDefault(emptyList()))
+                } else {
+                    addAll(runCatching { transcriptChunkDao.getRecent(40) }.getOrDefault(emptyList()))
+                }
+            }
+        }.distinctBy { it.chunkId }
+
+        val bookmarks: List<SessionBookmarkEntity> = if (scopedSessionId != null) {
+            runCatching { sessionBookmarkDao.getBookmarksForSession(scopedSessionId) }.getOrDefault(emptyList())
+        } else {
+            runCatching { sessionBookmarkDao.getAllBookmarks(100) }.getOrDefault(emptyList())
+        }
+
         val allSessionIds = (
-            recentSessions.map { it.sessionId } +
+            listOfNotNull(scopedSessionId) +
+                recentSessions.map { it.sessionId } +
                 transcripts.map { it.sessionId } +
+                chunks.map { it.sessionId } +
+                classified.carryOverSessionIds +
                 commitments.map { it.sessionId } +
                 decisions.map { it.sessionId } +
                 opportunities.map { it.sessionId } +
                 financials.map { it.sessionId }
             ).filter { it.isNotBlank() }.distinct().take(120)
 
-        val extraSessions = if (allSessionIds.isNotEmpty()) {
+        val extraSessions = if (allSessionIds.isNotEmpty() && scopedSessionId == null) {
             val knownIds = recentSessions.map { it.sessionId }.toSet()
             val missingIds = allSessionIds.filterNot { it in knownIds }
             if (missingIds.isNotEmpty()) {
@@ -196,9 +264,11 @@ class ExecutiveHybridRetriever @Inject constructor(
 
         val speakerTurns = buildList<SpeakerTurnEntity> {
             val activeSessionIds = buildList {
-                if (!sessionId.isNullOrBlank()) add(sessionId)
+                if (scopedSessionId != null) add(scopedSessionId)
+                addAll(classified.carryOverSessionIds)
                 addAll(transcripts.map { it.sessionId })
-            }.distinct().take(12)
+                addAll(chunks.map { it.sessionId })
+            }.distinct().take(16)
             for (sid in activeSessionIds) {
                 addAll(runCatching { speakerMeetingDao.getTurnsForSession(sid) }.getOrDefault(emptyList()))
             }
@@ -256,13 +326,16 @@ class ExecutiveHybridRetriever @Inject constructor(
             speakerTurns = speakerTurns,
             evidenceReferences = evidenceReferences,
             baseRagSnippets = baseSnippets,
-            vectorScores = vectorScores
+            vectorScores = vectorScores,
+            chunks = chunks,
+            bookmarks = bookmarks,
+            pinnedSessionId = scopedSessionId
         )
 
         return ExecutiveHybridRetrievalLogic.retrieveAndFuse(
             classified = classified,
             corpus = corpus,
-            maxSources = maxSources
+            maxSources = effectiveMaxSources
         )
     }
 }

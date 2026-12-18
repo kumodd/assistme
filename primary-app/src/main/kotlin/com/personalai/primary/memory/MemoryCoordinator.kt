@@ -72,7 +72,8 @@ class MemoryCoordinator @Inject constructor(
     private val executiveExtractionEngine: ExecutiveExtractionEngine,
     private val hybridRetriever: ExecutiveHybridRetriever,
     private val executiveDao: ExecutiveIntelligenceDao,
-    private val speakerMeetingDao: SpeakerMeetingDao
+    private val speakerMeetingDao: SpeakerMeetingDao,
+    private val chiefOfStaffTools: ChiefOfStaffTools
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -321,7 +322,7 @@ class MemoryCoordinator @Inject constructor(
         _status.value = _status.value.copy(isSummarizing = true, lastError = null)
         return try {
             val cal = Calendar.getInstance().apply { timeInMillis = nowMs }
-            val dayFmt = SimpleDateFormat("MMM dd, yyyy", Locale.getDefault())
+            val dayFmt = SimpleDateFormat("EEE, MMM dd yyyy", Locale.US)
 
             val (startMs, endMs, periodLabel, transcripts, memories) = when (summaryType) {
                 SummaryType.DAILY -> {
@@ -351,13 +352,15 @@ class MemoryCoordinator @Inject constructor(
                     val trs = if (sessionId != null) {
                         transcriptDao.getBySession(sessionId)
                     } else {
-                        transcriptDao.getRecentTranscripts(40).reversed()
+                        transcriptDao.getRecentTranscripts(48).reversed()
                     }
                     val conv = sessionId?.let { runCatching { executiveDao.getConversationSession(it) }.getOrNull() }
                     val s = trs.minOfOrNull { it.startTimeMs } ?: nowMs
                     val e = trs.maxOfOrNull { it.endTimeMs } ?: nowMs
-                    val mems = memoryDao.getByDateRange(s, e)
+                    val mems = if (sessionId != null) memoryDao.getBySession(sessionId) else memoryDao.getByDateRange(s, e)
                     val label = conv?.title?.takeIf { it.isNotBlank() }
+                        ?: conv?.userContext?.takeIf { it.isNotBlank() }
+                        ?: conv?.captureMode?.displayName
                         ?: sessionId?.take(8)
                         ?: "Latest Conversations"
                     SummaryScope(s, e, label, trs, mems)
@@ -371,29 +374,93 @@ class MemoryCoordinator @Inject constructor(
                 return Result.failure(err)
             }
 
-            val chunks = runCatching { transcriptChunkDao.getByDateRange(startMs, endMs) }.getOrDefault(emptyList())
-            val meetingConv = if (summaryType == SummaryType.MEETING && sessionId != null) {
-                runCatching { executiveDao.getConversationSession(sessionId) }.getOrNull()
-            } else null
-            val meetingParticipants = if (summaryType == SummaryType.MEETING && sessionId != null) {
+            val settings = settingsRepo.getSettings()
+            val canUseLiteRt = settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM &&
+                (isNightDeepBrief || deviceTierManager.ensureLlmReady(isNightDeepBrief = false).isSuccess)
+
+            var chunks = if (!sessionId.isNullOrBlank()) {
+                runCatching { transcriptChunkDao.getBySession(sessionId) }.getOrDefault(emptyList())
+            } else {
+                runCatching { transcriptChunkDao.getByDateRange(startMs, endMs) }.getOrDefault(emptyList())
+            }
+
+            // Map step: summarize multi-chunk sessions incrementally so full timeline fits 6K-8K context
+            if (canUseLiteRt && (chunks.size > 1 || spokenTranscripts.size > 24)) {
+                val unsummarized = chunks.filter { it.rollingSummary.isNullOrBlank() && it.mergedText.length >= 160 }.take(6)
+                if (unsummarized.isNotEmpty()) {
+                    for (ch in unsummarized) {
+                        val label = searchEngine.formatTimestamp(ch.startTimeMs)
+                        llmEngine.generateRollingSummary(
+                            chunkTexts = listOf(ch.mergedText),
+                            periodLabel = label
+                        ).onSuccess { rollDraft ->
+                            val summaryText = "${rollDraft.title}: ${rollDraft.markdownBody}".trim()
+                            if (summaryText.isNotBlank()) {
+                                transcriptChunkDao.updateRollingSummary(
+                                    chunkId = ch.chunkId,
+                                    summary = summaryText,
+                                    updatedAtMs = System.currentTimeMillis()
+                                )
+                            }
+                        }
+                    }
+                    chunks = if (!sessionId.isNullOrBlank()) {
+                        runCatching { transcriptChunkDao.getBySession(sessionId) }.getOrDefault(chunks)
+                    } else {
+                        runCatching { transcriptChunkDao.getByDateRange(startMs, endMs) }.getOrDefault(chunks)
+                    }
+                }
+            }
+
+            val allSessionIds = (
+                listOfNotNull(sessionId) +
+                    spokenTranscripts.map { it.sessionId } +
+                    chunks.map { it.sessionId }
+                ).filter { it.isNotBlank() }.distinct()
+            val sessionsById = if (allSessionIds.isNotEmpty()) {
+                runCatching { executiveDao.getConversationsByIds(allSessionIds) }
+                    .getOrDefault(emptyList())
+                    .associateBy { it.sessionId }
+            } else emptyMap()
+
+            val focusConv = sessionId?.let { sessionsById[it] ?: runCatching { executiveDao.getConversationSession(it) }.getOrNull() }
+            val sessionParticipants = if (!sessionId.isNullOrBlank()) {
                 runCatching { speakerMeetingDao.getParticipantsForSession(sessionId) }.getOrDefault(emptyList())
             } else emptyList()
-            val meetingTurnsByTranscript = if (summaryType == SummaryType.MEETING && sessionId != null) {
-                runCatching { speakerMeetingDao.getTurnsForSession(sessionId) }
-                    .getOrDefault(emptyList())
-                    .filter { it.transcriptId != null }
-                    .groupBy { it.transcriptId!! }
-            } else emptyMap()
+            val turnsByTranscript = buildMap<String, List<com.personalai.primary.data.db.SpeakerTurnEntity>> {
+                val sids = if (!sessionId.isNullOrBlank()) listOf(sessionId) else allSessionIds.take(10)
+                for (sid in sids) {
+                    runCatching { speakerMeetingDao.getTurnsForSession(sid) }
+                        .getOrDefault(emptyList())
+                        .filter { it.transcriptId != null }
+                        .groupBy { it.transcriptId!! }
+                        .forEach { (trId, turns) -> put(trId, turns) }
+                }
+            }
+
+            val sampledTranscripts = if (spokenTranscripts.size <= 32) {
+                spokenTranscripts
+            } else {
+                // Span the entire meeting/period evenly so late conclusions & actions are never cut off
+                val targetCap = 32
+                val step = maxOf(1, spokenTranscripts.size / targetCap)
+                val even = spokenTranscripts.filterIndexed { i, _ -> i % step == 0 || i >= spokenTranscripts.size - 4 }
+                even.distinctBy { it.transcriptId }.take(targetCap)
+            }
+
+            val normalizedTemplate = templateKey.uppercase(Locale.US).ifBlank { "EXECUTIVE_BRIEF" }
 
             val sources = buildList {
                 var idx = 1
-                if (meetingConv != null) {
-                    val participantLine = meetingParticipants.joinToString(", ") {
+                if (focusConv != null) {
+                    val participantLine = sessionParticipants.joinToString(", ") {
                         if (it.organization.isNotBlank()) "${it.displayName} (${it.organization})" else it.displayName
-                    }.ifBlank { meetingConv.participantsCsv }
+                    }.ifBlank { focusConv.participantsCsv }
                     val meta = buildString {
-                        if (meetingConv.title.isNotBlank()) append("Meeting: ${meetingConv.title}. ")
-                        if (meetingConv.category.isNotBlank()) append("Category: ${meetingConv.category}. ")
+                        append("Mode: ${focusConv.captureMode.displayName}. ")
+                        if (focusConv.title.isNotBlank()) append("Title: ${focusConv.title}. ")
+                        if (focusConv.userContext.isNotBlank()) append("Agenda/Context: ${focusConv.userContext}. ")
+                        if (focusConv.category.isNotBlank()) append("Category: ${focusConv.category}. ")
                         if (participantLine.isNotBlank()) append("Participants: $participantLine.")
                     }.trim()
                     if (meta.isNotEmpty()) {
@@ -403,27 +470,41 @@ class MemoryCoordinator @Inject constructor(
                                 transcriptId = spokenTranscripts.first().transcriptId,
                                 timestampMs = startMs,
                                 formattedTime = searchEngine.formatTimestamp(startMs),
-                                text = meta
+                                text = meta,
+                                sessionId = focusConv.sessionId,
+                                sourceLabel = focusConv.title.ifBlank { focusConv.captureMode.displayName },
+                                sourceCaptureMode = focusConv.captureMode.name,
+                                recordType = "${focusConv.captureMode.displayName} Overview"
                             )
                         )
                     }
                 }
-                for (ch in chunks.take(12)) {
+                for ((cIdx, ch) in chunks.take(20).withIndex()) {
+                    val sess = sessionsById[ch.sessionId]
+                    val modeName = sess?.captureMode?.name
+                    val modeDisplay = sess?.captureMode?.displayName ?: "Session"
                     add(
                         GroundedSourceSnippet(
                             citationTag = "S${idx++}",
                             transcriptId = ch.chunkId,
                             timestampMs = ch.startTimeMs,
                             formattedTime = searchEngine.formatTimestamp(ch.startTimeMs),
-                            text = ch.rollingSummary ?: ch.mergedText.take(650)
+                            text = "[Part ${cIdx + 1}/${chunks.size}] ${ch.rollingSummary ?: ch.mergedText.take(650)}",
+                            sessionId = ch.sessionId,
+                            sourceLabel = sess?.title?.ifBlank { modeDisplay } ?: modeDisplay,
+                            sourceCaptureMode = modeName,
+                            recordType = "$modeDisplay Section"
                         )
                     )
                 }
-                for (tr in spokenTranscripts.take(24)) {
-                    val turns = meetingTurnsByTranscript[tr.transcriptId].orEmpty()
+                for (tr in sampledTranscripts) {
+                    val sess = sessionsById[tr.sessionId]
+                    val modeDisplay = if (tr.sessionId == "manual_notes") "Manual Note" else (sess?.captureMode?.displayName ?: "Audio")
+                    val modeName = if (tr.sessionId == "manual_notes") "MANUAL_NOTE" else sess?.captureMode?.name
+                    val turns = turnsByTranscript[tr.transcriptId].orEmpty()
                     val attributedText = if (turns.isNotEmpty()) {
                         turns.joinToString(" | ") { turn ->
-                            val who = turn.matchedDisplayName ?: turn.clusterSpeakerId
+                            val who = turn.matchedDisplayName?.takeIf { it.isNotBlank() } ?: turn.clusterSpeakerId
                             "[$who]: ${turn.text}"
                         }
                     } else if (!tr.speakerLabel.isNullOrBlank()) {
@@ -431,17 +512,30 @@ class MemoryCoordinator @Inject constructor(
                     } else {
                         tr.text
                     }
+                    val spLabel = turns.mapNotNull { it.matchedDisplayName?.takeIf { n -> n.isNotBlank() } ?: it.clusterSpeakerId.takeIf { c -> c.isNotBlank() } }
+                        .distinct()
+                        .takeIf { it.isNotEmpty() }
+                        ?.joinToString(", ")
+                        ?: tr.speakerLabel
                     add(
                         GroundedSourceSnippet(
                             citationTag = "S${idx++}",
                             transcriptId = tr.transcriptId,
                             timestampMs = tr.startTimeMs,
                             formattedTime = searchEngine.formatTimestamp(tr.startTimeMs),
-                            text = attributedText
+                            text = attributedText,
+                            sessionId = tr.sessionId,
+                            sourceLabel = sess?.title?.takeIf { it.isNotBlank() } ?: modeDisplay,
+                            sourceCaptureMode = modeName,
+                            speakerLabel = spLabel,
+                            recordType = "$modeDisplay Transcript"
                         )
                     )
                 }
-                for (m in memories.take(20)) {
+                for (m in memories.take(32)) {
+                    val sess = sessionsById[m.sessionId]
+                    val modeName = if (m.sessionId == "manual_notes") "MANUAL_NOTE" else sess?.captureMode?.name
+                    val modeDisplay = if (m.sessionId == "manual_notes") "Manual Note" else (sess?.captureMode?.displayName ?: "Vault Memory")
                     add(
                         GroundedSourceSnippet(
                             citationTag = "M${idx++}",
@@ -451,15 +545,15 @@ class MemoryCoordinator @Inject constructor(
                             formattedTime = searchEngine.formatTimestamp(m.sourceTimestampMs),
                             category = m.category,
                             certaintyLevel = m.certaintyLevel,
-                            text = m.content
+                            text = m.content,
+                            sessionId = m.sessionId,
+                            sourceLabel = sess?.title?.takeIf { it.isNotBlank() } ?: modeDisplay,
+                            sourceCaptureMode = modeName,
+                            recordType = "$modeDisplay Memory"
                         )
                     )
                 }
             }
-
-            val settings = settingsRepo.getSettings()
-            val canUseLiteRt = settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM &&
-                (isNightDeepBrief || deviceTierManager.ensureLlmReady(isNightDeepBrief = false).isSuccess)
 
             var usedProviderName = if (canUseLiteRt) {
                 "LiteRT-LM (${llmEngine.activeModelId() ?: "local"})"
@@ -467,9 +561,19 @@ class MemoryCoordinator @Inject constructor(
                 offlineLlm.providerName
             }
 
+            val clockBanner = chiefOfStaffTools.buildClockBanner(nowMs)
+            var usedOfflineFallback = !canUseLiteRt
             val draftRes = if (canUseLiteRt) {
-                llmEngine.generateSummary(summaryType, periodLabel, sources, thinkingConfig)
+                llmEngine.generateSummary(
+                    summaryType = summaryType,
+                    periodLabel = periodLabel,
+                    sources = sources,
+                    thinkingConfig = thinkingConfig,
+                    templateKey = normalizedTemplate,
+                    clockBanner = clockBanner
+                )
                     .recoverCatching { err ->
+                        usedOfflineFallback = true
                         usedProviderName = "${offlineLlm.providerName} (fallback)"
                         _status.value = _status.value.copy(lastError = "Summary fallback to offline engine: ${err.message}")
                         offlineLlm.generateSummary(summaryType, periodLabel, sources).getOrThrow()
@@ -479,7 +583,6 @@ class MemoryCoordinator @Inject constructor(
             }
 
             val draft = draftRes.getOrThrow()
-            val normalizedTemplate = templateKey.uppercase(Locale.US).ifBlank { "EXECUTIVE_BRIEF" }
             val existingSamePeriod = when {
                 summaryType == SummaryType.DAILY -> memoryDao.findRecentSummaryByType(SummaryType.DAILY, startMs)
                 sessionId != null -> memoryDao.getSummariesForSession(sessionId).firstOrNull {
@@ -487,7 +590,11 @@ class MemoryCoordinator @Inject constructor(
                 }
                 else -> null
             }
-            val formattedBody = formatSummaryBodyForTemplate(draft.markdownBody, draft, normalizedTemplate)
+            val formattedBody = if (usedOfflineFallback || (normalizedTemplate == "FOLLOW_UP_EMAIL" && !draft.markdownBody.contains("Subject:", ignoreCase = true))) {
+                formatSummaryBodyForTemplate(draft.markdownBody, draft, normalizedTemplate)
+            } else {
+                draft.markdownBody
+            }
             val tldrText = extractTldrSummary(draft.markdownBody, draft.keyDecisions, periodLabel)
             val viewTitle = when (normalizedTemplate) {
                 "FOLLOW_UP_EMAIL" -> "${draft.title} · Follow-Up Email"
@@ -528,6 +635,8 @@ class MemoryCoordinator @Inject constructor(
         nowMs: Long = System.currentTimeMillis(),
         priorTurns: List<AskConversationTurn> = emptyList(),
         sessionId: String? = null,
+        customInstructions: String? = null,
+        toolPolicyMode: String? = null,
         onStageChanged: ((String) -> Unit)? = null,
         onStreamToken: (String) -> Unit = {}
     ): AskAiAnswer {
@@ -542,7 +651,7 @@ class MemoryCoordinator @Inject constructor(
             val retrievalResult = hybridRetriever.retrieve(
                 question = cleaned,
                 nowMs = nowMs,
-                maxSources = 10,
+                maxSources = if (!sessionId.isNullOrBlank()) 16 else 12,
                 priorTurns = priorTurns,
                 sessionId = sessionId
             )
@@ -551,16 +660,27 @@ class MemoryCoordinator @Inject constructor(
             val channelsUsed = retrievalResult.channelsWithHits.map { it.displayLabel }
             val queryId = UUID.randomUUID().toString()
 
-            if (sources.isEmpty()) {
-                val refusal = "I couldn't find any recorded conversations, structured memories, or evidence matching \"$cleaned\". No facts were invented."
+            val llmReady = settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM &&
+                deviceTierManager.ensureLlmReady(isNightDeepBrief = false).isSuccess
+            val canRunToolOrMetaWithLlm = llmReady && (
+                retrievalResult.classified.isCalendarOrCatalogMetaQuery ||
+                    chiefOfStaffTools.looksLikeToolAction(cleaned) ||
+                    retrievalResult.classified.isFollowUpTurn
+                )
+
+            if (sources.isEmpty() && !canRunToolOrMetaWithLlm) {
+                val deterministicReply = chiefOfStaffTools.tryDeterministicMetaReply(cleaned, nowMs, sessionId)
+                val finalEmptyReply = deterministicReply
+                    ?: "I couldn't find any recorded conversations, structured memories, or evidence matching \"$cleaned\". No facts were invented."
+                val emptyProvider = if (deterministicReply != null) "Vault Clock & Catalog" else "Grounding Guard"
                 memoryDao.insertAskAiAudit(
                     AskAiAuditEntity(
                         queryId = queryId,
                         question = cleaned,
-                        answer = refusal,
+                        answer = finalEmptyReply,
                         citedTranscriptIdsJson = "[]",
                         citedMemoryIdsJson = "[]",
-                        providerUsed = "Grounding Guard",
+                        providerUsed = emptyProvider,
                         createdAtMs = nowMs
                     )
                 )
@@ -568,13 +688,13 @@ class MemoryCoordinator @Inject constructor(
                 return AskAiAnswer(
                     queryId = queryId,
                     question = cleaned,
-                    answer = refusal,
+                    answer = finalEmptyReply,
                     citedSources = emptyList(),
-                    providerUsed = "Grounding Guard",
+                    providerUsed = emptyProvider,
                     grounded = true,
                     followUpSuggestions = listOf(
                         "What am I supposed to do today?",
-                        "Which commitments are pending?",
+                        "List my meetings this week",
                         "What happened in my previous meeting?"
                     ),
                     detectedIntentLabel = detectedIntentLabel,
@@ -582,9 +702,35 @@ class MemoryCoordinator @Inject constructor(
                 )
             }
 
-            val llmReady = settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM &&
-                deviceTierManager.ensureLlmReady(isNightDeepBrief = false).isSuccess
+            val effectiveCustomInstructions = customInstructions?.trim()?.takeIf { it.isNotEmpty() }
+                ?: settings.customAskInstructions
+            val effectiveToolPolicy = (toolPolicyMode?.trim()?.takeIf { it.isNotEmpty() }
+                ?: settings.askToolPolicyMode).uppercase(Locale.US)
+
             onStageChanged?.invoke("Generating...")
+            var vaultMutatedByTool = false
+            val promptContext = chiefOfStaffTools.buildPromptContext(
+                nowMs = nowMs,
+                sessionId = sessionId,
+                classified = retrievalResult.classified,
+                customInstructions = effectiveCustomInstructions
+            )
+            val vaultTools = when (effectiveToolPolicy) {
+                "NO_TOOLS" -> emptyList()
+                "READ_ONLY" -> chiefOfStaffTools.buildTools(
+                    nowMs = nowMs,
+                    activeSessionId = sessionId,
+                    readOnly = true,
+                    onVaultMutated = { vaultMutatedByTool = true }
+                )
+                else -> chiefOfStaffTools.buildTools(
+                    nowMs = nowMs,
+                    activeSessionId = sessionId,
+                    readOnly = false,
+                    onVaultMutated = { vaultMutatedByTool = true }
+                )
+            }
+
             var usedProviderName = if (llmReady) {
                 "LiteRT-LM (${llmEngine.activeModelId() ?: "local"})"
             } else {
@@ -598,7 +744,9 @@ class MemoryCoordinator @Inject constructor(
                         question = cleaned,
                         sources = sources,
                         priorTurns = priorTurns,
-                        thinkingConfig = LlmThinkingConfig(enableThinking = false, thinkingTokenBudget = 0)
+                        thinkingConfig = LlmThinkingConfig(enableThinking = false, thinkingTokenBudget = 0),
+                        promptContext = promptContext,
+                        tools = vaultTools
                     ).collect { chunk ->
                         if (chunk.deltaText.isNotEmpty()) {
                             streamed.append(chunk.deltaText)
@@ -606,7 +754,8 @@ class MemoryCoordinator @Inject constructor(
                         }
                     }
                     streamed.toString().trim().ifBlank {
-                        offlineLlm.answerGroundedQuestion(cleaned, sources, priorTurns).getOrThrow()
+                        chiefOfStaffTools.tryDeterministicMetaReply(cleaned, nowMs, sessionId)
+                            ?: offlineLlm.answerGroundedQuestion(cleaned, sources, priorTurns).getOrThrow()
                     }
                 } catch (ce: CancellationException) {
                     llmEngine.cancelActiveGeneration()
@@ -614,13 +763,15 @@ class MemoryCoordinator @Inject constructor(
                 } catch (err: Throwable) {
                     usedProviderName = "${offlineLlm.providerName} (fallback)"
                     _status.value = _status.value.copy(lastError = "LiteRT-LM fallback: ${err.message}")
-                    offlineLlm.answerGroundedQuestion(cleaned, sources, priorTurns).getOrElse {
-                        "Unable to generate answer right now: ${it.message}"
-                    }
+                    chiefOfStaffTools.tryDeterministicMetaReply(cleaned, nowMs, sessionId)
+                        ?: offlineLlm.answerGroundedQuestion(cleaned, sources, priorTurns).getOrElse {
+                            "Unable to generate answer right now: ${it.message}"
+                        }
                 }
             } else {
-                offlineLlm.answerGroundedQuestion(cleaned, sources, priorTurns)
-                    .getOrElse { "Unable to generate answer right now: ${it.message}" }
+                chiefOfStaffTools.tryDeterministicMetaReply(cleaned, nowMs, sessionId)
+                    ?: offlineLlm.answerGroundedQuestion(cleaned, sources, priorTurns)
+                        .getOrElse { "Unable to generate answer right now: ${it.message}" }
             }
 
             val precisionSources = filterPrecisionCitedSources(answerText, sources)
@@ -655,7 +806,8 @@ class MemoryCoordinator @Inject constructor(
                 grounded = true,
                 followUpSuggestions = followUps,
                 detectedIntentLabel = detectedIntentLabel,
-                retrievalChannelsUsed = channelsUsed
+                retrievalChannelsUsed = channelsUsed,
+                vaultMutated = vaultMutatedByTool
             )
         } finally {
             _status.value = _status.value.copy(isAnswering = false)
@@ -959,6 +1111,7 @@ class MemoryCoordinator @Inject constructor(
         )
         memoryDao.insertMemories(listOf(memory))
         runCatching { searchEngine.indexMemory(memory) }
+        runCatching { executiveExtractionEngine.extractAndPersist(transcript = transcript, useLiteRt = false) }
 
         if (detectedEntities.isNotEmpty()) {
             val crossRefs = mutableListOf<MemoryEntityCrossRef>()

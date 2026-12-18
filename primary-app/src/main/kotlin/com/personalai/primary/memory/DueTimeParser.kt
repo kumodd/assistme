@@ -284,7 +284,29 @@ object DueTimeParser {
             return copy.timeInMillis
         }
 
-        // 1. "N days/weeks/months ago"
+        fun startOfCalendarWeek(c: Calendar): Calendar {
+            val copy = c.clone() as Calendar
+            val offsetFromMonday = when (copy.get(Calendar.DAY_OF_WEEK)) {
+                Calendar.MONDAY -> 0
+                Calendar.TUESDAY -> 1
+                Calendar.WEDNESDAY -> 2
+                Calendar.THURSDAY -> 3
+                Calendar.FRIDAY -> 4
+                Calendar.SATURDAY -> 5
+                Calendar.SUNDAY -> 6
+                else -> 0
+            }
+            copy.add(Calendar.DAY_OF_YEAR, -offsetFromMonday)
+            return copy
+        }
+
+        val hasFutureIntent = listOf(
+            "due ", "due?", "deadline", "upcoming", "next ", "tomorrow", "schedule",
+            "to do ", "supposed to do", "will ", "by ", "later this", "this weekend",
+            "अगले ", "कल तक", "आने वाले"
+        ).any { q.contains(it) } && !q.contains("did ") && !q.contains("was ") && !q.contains("were ")
+
+        // 1. "N days/weeks/months ago" and "last/past N days"
         agoRelativeRegex.find(q)?.let { m ->
             val n = m.groupValues[1].toIntOrNull() ?: return@let
             val unit = m.groupValues[2]
@@ -295,9 +317,9 @@ object DueTimeParser {
                     return Triple(startOfDay(target), endOfDay(target), "$n Days Ago")
                 }
                 unit.startsWith("week") -> {
-                    target.add(Calendar.DAY_OF_YEAR, -7 * n)
-                    val s = startOfDay(target)
-                    return Triple(s, s + 7L * 86_400_000L, "$n Weeks Ago")
+                    val wkMon = startOfCalendarWeek(target).apply { add(Calendar.DAY_OF_YEAR, -7 * n) }
+                    val wkSun = (wkMon.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, 6) }
+                    return Triple(startOfDay(wkMon), endOfDay(wkSun), "$n Weeks Ago")
                 }
                 unit.startsWith("month") -> {
                     target.add(Calendar.MONTH, -n)
@@ -309,7 +331,25 @@ object DueTimeParser {
             }
         }
 
-        // 2. Intra-day & Today / Yesterday / Day before yesterday
+        Regex("""\b(?:last|past)\s+(\d{1,3})\s+(day|days|week|weeks)\b""", RegexOption.IGNORE_CASE).find(q)?.let { m ->
+            val n = (m.groupValues[1].toIntOrNull() ?: 1).coerceAtLeast(1)
+            val unit = m.groupValues[2].lowercase(Locale.US)
+            val startCal = cal.clone() as Calendar
+            val days = if (unit.startsWith("week")) n * 7 else n
+            startCal.add(Calendar.DAY_OF_YEAR, -(days - 1))
+            return Triple(startOfDay(startCal), endOfDay(cal), "Past $n ${if (unit.startsWith("week")) "Weeks" else "Days"}")
+        }
+
+        Regex("""\bnext\s+(\d{1,3})\s+(day|days|week|weeks)\b""", RegexOption.IGNORE_CASE).find(q)?.let { m ->
+            val n = (m.groupValues[1].toIntOrNull() ?: 1).coerceAtLeast(1)
+            val unit = m.groupValues[2].lowercase(Locale.US)
+            val endCal = cal.clone() as Calendar
+            val days = if (unit.startsWith("week")) n * 7 else n
+            endCal.add(Calendar.DAY_OF_YEAR, days)
+            return Triple(startOfDay(cal), endOfDay(endCal), "Next $n ${if (unit.startsWith("week")) "Weeks" else "Days"}")
+        }
+
+        // 2. Intra-day, Tomorrow, Today, Yesterday & Calendar Weeks / Months
         when {
             q.contains("this morning") || q.contains("आज सुबह") || q.contains("aaj subah") -> {
                 val s = startOfDay(cal)
@@ -327,27 +367,42 @@ object DueTimeParser {
                 val t = (cal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -2) }
                 return Triple(startOfDay(t), endOfDay(t), "Day Before Yesterday")
             }
-            q.contains("yesterday") || q.contains("बीते कल") || q.contains("कल") -> {
-                if (!q.contains("tomorrow")) {
-                    val t = (cal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
-                    return Triple(startOfDay(t), endOfDay(t), "Yesterday")
-                }
+            q.contains("yesterday") || q.contains("बीते कल") || (q.contains("कल") && !q.contains("tomorrow") && !hasFutureIntent) -> {
+                val t = (cal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
+                return Triple(startOfDay(t), endOfDay(t), "Yesterday")
+            }
+            q.contains("tomorrow") || q.contains("आने वाले कल") -> {
+                val t = (cal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, 1) }
+                return Triple(startOfDay(t), endOfDay(t), "Tomorrow")
             }
             q.contains("today") || q.contains("आज") || q.contains("aaj ") -> {
                 return Triple(startOfDay(cal), endOfDay(cal), "Today")
             }
-            q.contains("this week") || q.contains("इस हफ्ते") -> {
-                val t = (cal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -6) }
-                return Triple(startOfDay(t), endOfDay(cal), "This Week")
+            q.contains("this weekend") || q.contains("weekend") -> {
+                val mon = startOfCalendarWeek(cal)
+                val sat = (mon.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, 5) }
+                val sun = (mon.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, 6) }
+                return Triple(startOfDay(sat), endOfDay(sun), "This Weekend")
             }
-            q.contains("last week") || q.contains("पिछले हफ्ते") -> {
-                val end = (cal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -7) }
-                val start = (cal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -13) }
-                return Triple(startOfDay(start), endOfDay(end), "Last Week")
+            q.contains("this week") || q.contains("current week") || q.contains("इस हफ्ते") -> {
+                val mon = startOfCalendarWeek(cal)
+                val sun = (mon.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, 6) }
+                return Triple(startOfDay(mon), endOfDay(sun), "This Week")
+            }
+            q.contains("last week") || q.contains("previous week") || q.contains("पिछले हफ्ते") -> {
+                val mon = startOfCalendarWeek(cal).apply { add(Calendar.DAY_OF_YEAR, -7) }
+                val sun = (mon.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, 6) }
+                return Triple(startOfDay(mon), endOfDay(sun), "Last Week")
+            }
+            q.contains("next week") || q.contains("अगले हफ्ते") -> {
+                val mon = startOfCalendarWeek(cal).apply { add(Calendar.DAY_OF_YEAR, 7) }
+                val sun = (mon.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, 6) }
+                return Triple(startOfDay(mon), endOfDay(sun), "Next Week")
             }
             q.contains("this month") || q.contains("इस महीने") -> {
                 val t = (cal.clone() as Calendar).apply { set(Calendar.DAY_OF_MONTH, 1) }
-                return Triple(startOfDay(t), endOfDay(cal), "This Month")
+                val endT = (t.clone() as Calendar).apply { set(Calendar.DAY_OF_MONTH, getActualMaximum(Calendar.DAY_OF_MONTH)) }
+                return Triple(startOfDay(t), endOfDay(endT), "This Month")
             }
             q.contains("last month") || q.contains("पिछले महीने") -> {
                 val t = (cal.clone() as Calendar).apply {
@@ -360,21 +415,63 @@ object DueTimeParser {
             }
         }
 
-        // 3. Past weekday references ("on Friday", "last Monday", "Tuesday's meeting")
+        // 3. Explicit ISO dates ("2026-12-14") & Month+Day ("Dec 14", "14th December")
+        isoDateRegex.find(q)?.let { m ->
+            val y = m.groupValues[1].toInt()
+            val mo = m.groupValues[2].toInt() - 1
+            val d = m.groupValues[3].toInt()
+            val target = (cal.clone() as Calendar).apply { set(y, mo, d) }
+            val fmt = SimpleDateFormat("MMM d, yyyy", Locale.US)
+            return Triple(startOfDay(target), endOfDay(target), synchronized(fmt) { fmt.format(Date(target.timeInMillis)) })
+        }
+
+        monthDayRegex.find(q)?.let { m ->
+            val mName = (m.groupValues[1].ifEmpty { m.groupValues[4] }).lowercase(Locale.US)
+            val dayNum = (m.groupValues[2].ifEmpty { m.groupValues[3] }).toIntOrNull()
+            val monthIdx = monthNameMap[mName]
+            if (monthIdx != null && dayNum != null && dayNum in 1..31) {
+                val target = (cal.clone() as Calendar).apply {
+                    set(Calendar.MONTH, monthIdx)
+                    set(Calendar.DAY_OF_MONTH, dayNum)
+                }
+                if (hasFutureIntent) {
+                    if (endOfDay(target) < nowMs - 86_400_000L) target.add(Calendar.YEAR, 1)
+                } else {
+                    if (startOfDay(target) > nowMs + 2L * 86_400_000L) target.add(Calendar.YEAR, -1)
+                }
+                val fmt = SimpleDateFormat("MMM d, yyyy", Locale.US)
+                return Triple(startOfDay(target), endOfDay(target), synchronized(fmt) { fmt.format(Date(target.timeInMillis)) })
+            }
+        }
+
+        // 4. Weekday references ("on Friday", "last Mon", "due Fri", "next Tuesday")
         for ((dow, tokens, label) in weekdayAliases) {
             val hit = tokens.any { tok ->
-                tok.length >= 4 && Regex("""\b${Regex.escape(tok)}(?:'s)?\b""", RegexOption.IGNORE_CASE).containsMatchIn(q)
+                if (tok == "sun") {
+                    Regex("""\b(?:on|last|this|next|due|by)\s+sun\b""", RegexOption.IGNORE_CASE).containsMatchIn(q)
+                } else {
+                    tok.length >= 3 && Regex("""\b${Regex.escape(tok)}(?:'s)?\b""", RegexOption.IGNORE_CASE).containsMatchIn(q)
+                }
             }
             if (hit) {
                 val curDow = cal.get(Calendar.DAY_OF_WEEK)
-                var daysBack = (curDow - dow + 7) % 7
-                if (daysBack == 0 && q.contains("last ")) daysBack = 7
-                val target = (cal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -daysBack) }
+                val target = cal.clone() as Calendar
+                val explicitNext = q.contains("next ")
+                val explicitLast = q.contains("last ") || q.contains("previous ")
+                if (!explicitLast && (hasFutureIntent || explicitNext)) {
+                    var daysAhead = (dow - curDow + 7) % 7
+                    if (daysAhead == 0 && explicitNext) daysAhead = 7
+                    target.add(Calendar.DAY_OF_YEAR, daysAhead)
+                } else {
+                    var daysBack = (curDow - dow + 7) % 7
+                    if (daysBack == 0 && explicitLast) daysBack = 7
+                    target.add(Calendar.DAY_OF_YEAR, -daysBack)
+                }
                 return Triple(startOfDay(target), endOfDay(target), label)
             }
         }
 
-        // 4. Explicit month name ("in November", "October meetings")
+        // 5. Explicit month name ("in November", "October meetings")
         for ((mKey, mConst) in monthNameMap) {
             if (mKey.length >= 4 && Regex("""\b${Regex.escape(mKey)}\b""", RegexOption.IGNORE_CASE).containsMatchIn(q)) {
                 val t = (cal.clone() as Calendar).apply {

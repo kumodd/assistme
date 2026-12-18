@@ -25,10 +25,17 @@ android {
         applicationId = "com.personalai.primary"
         minSdk = 29
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 4
+        versionName = "1.2.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    dynamicFeatures += setOf(":ai_runtime")
+
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
     }
 
     signingConfigs {
@@ -58,6 +65,11 @@ android {
             if (!enableAbiSplits) {
                 ndk {
                     abiFilters += listOf("arm64-v8a")
+                    debugSymbolLevel = "SYMBOL_TABLE"
+                }
+            } else {
+                ndk {
+                    debugSymbolLevel = "SYMBOL_TABLE"
                 }
             }
             if (signingConfigs.getByName("release").storeFile?.exists() == true) {
@@ -104,7 +116,15 @@ android {
             pickFirsts += listOf("lib/**/libc++_shared.so", "lib/**/libonnxruntime.so")
         }
         resources {
-            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += setOf(
+                "/META-INF/{AL2.0,LGPL2.1}",
+                "/META-INF/DEPENDENCIES",
+                "/META-INF/LICENSE*",
+                "/META-INF/NOTICE*",
+                "/META-INF/versions/9/previous-compilation-data.bin",
+                "DebugProbesKt.bin",
+                "kotlin-tooling-metadata.json"
+            )
         }
     }
 }
@@ -157,11 +177,9 @@ dependencies {
 
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
-    implementation(libs.litertlm.android)
-    implementation(libs.onnxruntime.android)
-    implementation(libs.whisper.android)
     implementation(libs.commons.compress)
-    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar"))))
+    implementation(libs.play.feature.delivery)
+    implementation(libs.play.feature.delivery.ktx)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

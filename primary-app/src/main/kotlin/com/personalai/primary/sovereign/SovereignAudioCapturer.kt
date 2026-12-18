@@ -14,8 +14,7 @@ import android.os.SystemClock
 import android.util.Log
 import com.personalai.protocol.AudioSourcePreset
 import com.personalai.protocol.RecorderConfigPayload
-import com.personalai.recorder.audio.EnergyFallbackVadEngine
-import com.personalai.recorder.audio.SileroOnnxVadEngine
+import com.personalai.recorder.audio.SileroVadLoader
 import com.personalai.recorder.audio.VadEngine
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
@@ -251,24 +250,16 @@ class SovereignAudioCapturer @Inject constructor(
     }
 
     private fun createVadEngine(sampleRateHz: Int, frameSizeSamples: Int): VadEngine {
-        return try {
-            val modelBytes = context.assets.open("models/silero_vad.onnx").use { it.readBytes() }
-            val engine = SileroOnnxVadEngine(
-                modelBytes = modelBytes,
-                sampleRateHz = sampleRateHz,
-                frameSizeSamples = frameSizeSamples
-            )
-            _events.tryEmit(SovereignAudioEvent.VadBackendResolved("Silero ONNX", null))
-            engine
-        } catch (t: Throwable) {
-            val reason = "${t.javaClass.simpleName}: ${t.message ?: "unknown ONNX error"}"
-            Log.e(TAG, "Silero ONNX VAD load failed; using Energy Fallback: $reason", t)
-            _events.tryEmit(SovereignAudioEvent.VadBackendResolved("Energy Fallback", reason))
-            EnergyFallbackVadEngine(
-                sampleRateHz = sampleRateHz,
-                frameSizeSamples = frameSizeSamples
-            )
+        val resolution = SileroVadLoader.createOrFallback(
+            context = context,
+            sampleRateHz = sampleRateHz,
+            frameSizeSamples = frameSizeSamples
+        )
+        if (resolution.fallbackReason != null) {
+            Log.i(TAG, "Using ${resolution.label} VAD: ${resolution.fallbackReason}")
         }
+        _events.tryEmit(SovereignAudioEvent.VadBackendResolved(resolution.label, resolution.fallbackReason))
+        return resolution.engine
     }
 
     private fun cleanupLocked() {

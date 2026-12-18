@@ -264,7 +264,10 @@ data class SovereignConfigUpdatePayload(
 @Serializable
 data class AskPriorTurnDto(
     val question: String,
-    val answer: String
+    val answer: String,
+    val citedTranscriptIds: List<String> = emptyList(),
+    val citedSessionIds: List<String> = emptyList(),
+    val temporalLabel: String? = null
 )
 
 @Serializable
@@ -272,7 +275,9 @@ data class SovereignAskRequestPayload(
     val queryId: String,
     val question: String,
     val priorTurns: List<AskPriorTurnDto> = emptyList(),
-    val sessionId: String? = null
+    val sessionId: String? = null,
+    val customSystemPrompt: String? = null,
+    val toolPolicyMode: String? = null
 )
 
 @Serializable

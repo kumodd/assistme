@@ -10,6 +10,23 @@ public struct VaultSettingsTab: View {
     @State private var silenceDraftMs: Double = 1500
     @State private var maxClipDraftSec: Double = 30
     @State private var initializedSliders = false
+    @State private var customPromptDraft: String = ""
+    @State private var initializedPromptDraft = false
+    @State private var editingToolPreset: SunboCustomToolPrompt?
+    @State private var showAddToolPreset = false
+
+    private let toolPolicyOptions: [(id: String, label: String, hint: String)] = [
+        ("AUTO_ALL", "Auto Tools", "Read + create reminders, notes & speaker renames"),
+        ("READ_ONLY", "Lookup Only", "Search Vault, calendar & tasks without edits"),
+        ("NO_TOOLS", "Chat Only", "Grounded transcript/memory answers only")
+    ]
+
+    private let instructionPresets: [(label: String, text: String)] = [
+        ("Executive Bullets", "Always lead with a 1-sentence answer followed by crisp bullet points with owners, dates, and exact numbers."),
+        ("Hinglish Friendly", "Reply concisely in natural Hinglish when my note or question is in Hindi/Hinglish; highlight action items first."),
+        ("Decisions & Risks", "Always separate Confirmed Decisions, Tentative Ideas, and Open Risks explicitly. Surface dates clearly."),
+        ("Brief + Actions", "Keep responses under 140 words and end with concrete next steps.")
+    ]
 
     private let engineOptions: [(id: String, label: String)] = [
         ("maya_transcribe", "Maya Transcribe"),
@@ -66,6 +83,7 @@ public struct VaultSettingsTab: View {
                     }
 
                     pairedVaultCard
+                    aiPromptAndToolsStudioCard
                     if let st = controller.liveStatus {
                         privacyKillSwitchCard(st)
                         vaultModelsControlCard(st)
@@ -88,8 +106,36 @@ public struct VaultSettingsTab: View {
             }
             .background(SunboPalette.canvas.ignoresSafeArea())
             .navigationBarTitleDisplayMode(.inline)
-            .onAppear { syncSlidersFromLiveStatus() }
+            .onAppear {
+                syncSlidersFromLiveStatus()
+                if !initializedPromptDraft {
+                    customPromptDraft = controller.keyBundle.effectiveCustomPromptInstructions
+                    initializedPromptDraft = true
+                }
+            }
             .onChange(of: controller.liveStatus?.vadThreshold) { _, _ in syncSlidersFromLiveStatus() }
+            .sheet(isPresented: $showAddToolPreset) {
+                CustomToolPromptEditorSheet(
+                    existing: nil,
+                    onSave: { preset in
+                        controller.upsertCustomToolPrompt(preset)
+                        controller.showNotice("Saved custom tool prompt \"\(preset.title)\".")
+                    }
+                )
+            }
+            .sheet(item: $editingToolPreset) { preset in
+                CustomToolPromptEditorSheet(
+                    existing: preset,
+                    onSave: { updated in
+                        controller.upsertCustomToolPrompt(updated)
+                        controller.showNotice("Updated \"\(updated.title)\".")
+                    },
+                    onDelete: {
+                        controller.deleteCustomToolPrompt(id: preset.id)
+                        controller.showNotice("Removed \"\(preset.title)\".")
+                    }
+                )
+            }
             .alert("Unpair Sovereign Vault?", isPresented: $showUnpairConfirmation) {
                 Button("Unpair & Clear iPhone Mirror", role: .destructive) {
                     controller.unpairVault()
@@ -481,6 +527,184 @@ public struct VaultSettingsTab: View {
         }
     }
 
+    private var aiPromptAndToolsStudioCard: some View {
+        let activeMode = controller.keyBundle.effectiveAskToolPolicyMode
+        let presets = controller.keyBundle.effectiveCustomToolPrompts
+
+        return MindSurfaceCard {
+            HStack {
+                GallerySectionLabel(
+                    "AI Prompts & Built-in Tools",
+                    subtitle: "Customizes Ask Sunbo tone, tool permissions & quick shortcuts"
+                )
+                Spacer()
+                StatusPill(
+                    toolPolicyOptions.first(where: { $0.id == activeMode })?.label ?? "Auto Tools",
+                    fg: SunboPalette.linkBlue,
+                    bg: SunboPalette.linkBlueSoft,
+                    systemImage: "wrench.and.screwdriver"
+                )
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Built-in Vault Tool Permissions")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(SunboPalette.inkSecondary)
+                HStack(spacing: 8) {
+                    ForEach(toolPolicyOptions, id: \.id) { opt in
+                        let selected = activeMode.caseInsensitiveCompare(opt.id) == .orderedSame
+                        Button {
+                            controller.updateAiCustomization(toolPolicyMode: opt.id)
+                        } label: {
+                            Text(opt.label)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(selected ? .white : SunboPalette.inkSecondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(selected ? SunboPalette.linkBlue : SunboPalette.tonalPill)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                if let activeHint = toolPolicyOptions.first(where: { $0.id == activeMode })?.hint {
+                    Text(activeHint)
+                        .font(.caption2)
+                        .foregroundStyle(SunboPalette.inkMuted)
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Custom Chief-of-Staff Instructions")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkSecondary)
+                    Spacer()
+                    if !customPromptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button("Clear") {
+                            customPromptDraft = ""
+                            controller.updateAiCustomization(customInstructions: "")
+                            controller.showNotice("Cleared custom instructions.")
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(SunboPalette.heroCoral)
+                    }
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(instructionPresets, id: \.label) { preset in
+                            Button(preset.label) {
+                                customPromptDraft = preset.text
+                                controller.updateAiCustomization(customInstructions: preset.text)
+                                controller.showNotice("Applied \"\(preset.label)\" instructions.")
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(SunboPalette.tonalPill, in: Capsule())
+                            .foregroundStyle(SunboPalette.inkSecondary)
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                TextEditor(text: $customPromptDraft)
+                    .font(.caption)
+                    .frame(minHeight: 74, maxHeight: 110)
+                    .padding(8)
+                    .scrollContentBackground(.hidden)
+                    .background(SunboPalette.canvas, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(SunboPalette.border, lineWidth: 1)
+                    )
+                    .overlay(alignment: .topLeading) {
+                        if customPromptDraft.isEmpty {
+                            Text("e.g. Address me as Kumod, use crisp bullets, show INR amounts & owners first…")
+                                .font(.caption)
+                                .foregroundStyle(SunboPalette.inkMuted)
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 15)
+                                .allowsHitTesting(false)
+                        }
+                    }
+
+                Button {
+                    controller.updateAiCustomization(customInstructions: customPromptDraft)
+                    controller.showNotice("Saved custom AI instructions to local Keychain.")
+                } label: {
+                    Label("Save Custom Instructions", systemImage: "checkmark.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(SunboPalette.inkPrimary, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Customised Tool Prompts (\(presets.count))")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkSecondary)
+                    Spacer()
+                    Button("Reset") {
+                        controller.resetCustomToolPrompts()
+                        controller.showNotice("Restored default tool prompts.")
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(SunboPalette.inkMuted)
+
+                    Button {
+                        showAddToolPreset = true
+                    } label: {
+                        Label("New Prompt", systemImage: "plus.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(SunboPalette.linkBlue)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                ForEach(presets) { preset in
+                    Button {
+                        editingToolPreset = preset
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: preset.iconName)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(SunboPalette.linkBlue)
+                                .frame(width: 26, height: 26)
+                                .background(SunboPalette.linkBlueSoft, in: Circle())
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(preset.title)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(SunboPalette.inkPrimary)
+                                Text(preset.prompt)
+                                    .font(.caption2)
+                                    .foregroundStyle(SunboPalette.inkMuted)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Image(systemName: "pencil")
+                                .font(.caption2)
+                                .foregroundStyle(SunboPalette.inkMuted)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(SunboPalette.canvas, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
     private func settingChipGroup(
         title: String,
         options: [(id: String, label: String)],
@@ -521,6 +745,111 @@ public struct VaultSettingsTab: View {
         silenceDraftMs = min(5000, max(800, Double(st.silenceTimeoutMs)))
         maxClipDraftSec = min(60, max(10, Double(st.maxSegmentDurationMs) / 1000.0))
         initializedSliders = true
+    }
+}
+
+private struct CustomToolPromptEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let existing: SunboCustomToolPrompt?
+    let onSave: (SunboCustomToolPrompt) -> Void
+    var onDelete: (() -> Void)? = nil
+
+    @State private var title: String
+    @State private var prompt: String
+    @State private var systemHint: String
+    @State private var iconName: String
+
+    private let iconChoices = [
+        "sparkles", "sunrise.fill", "envelope.fill", "calendar.badge.clock",
+        "chart.line.uptrend.xyaxis", "checklist", "person.2.fill", "exclamationmark.triangle"
+    ]
+
+    init(
+        existing: SunboCustomToolPrompt?,
+        onSave: @escaping (SunboCustomToolPrompt) -> Void,
+        onDelete: (() -> Void)? = nil
+    ) {
+        self.existing = existing
+        self.onSave = onSave
+        self.onDelete = onDelete
+        _title = State(initialValue: existing?.title ?? "")
+        _prompt = State(initialValue: existing?.prompt ?? "")
+        _systemHint = State(initialValue: existing?.systemHint ?? "")
+        _iconName = State(initialValue: existing?.iconName ?? "sparkles")
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Shortcut Name & Icon") {
+                    TextField("e.g. Board Prep Audit", text: $title)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            ForEach(iconChoices, id: \.self) { sym in
+                                Button {
+                                    iconName = sym
+                                } label: {
+                                    Image(systemName: sym)
+                                        .font(.body)
+                                        .foregroundStyle(iconName == sym ? .white : SunboPalette.inkSecondary)
+                                        .frame(width: 34, height: 34)
+                                        .background(iconName == sym ? SunboPalette.linkBlue : SunboPalette.tonalPill, in: Circle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                Section("Prompt Question / Tool Command") {
+                    TextEditor(text: $prompt)
+                        .frame(minHeight: 84)
+                }
+
+                Section("Optional Tool / Format Instruction") {
+                    TextEditor(text: $systemHint)
+                        .frame(minHeight: 70)
+                    Text("Example: Group output by speaker, or use create_task_or_reminder for urgent items.")
+                        .font(.caption2)
+                        .foregroundStyle(SunboPalette.inkMuted)
+                }
+
+                if let onDelete {
+                    Section {
+                        Button("Delete Custom Prompt", role: .destructive) {
+                            onDelete()
+                            dismiss()
+                        }
+                    }
+                }
+            }
+            .navigationTitle(existing == nil ? "New Tool Prompt" : "Edit Tool Prompt")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let cleanPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !cleanTitle.isEmpty, !cleanPrompt.isEmpty else { return }
+                        onSave(
+                            SunboCustomToolPrompt(
+                                id: existing?.id ?? UUID().uuidString.lowercased(),
+                                title: cleanTitle,
+                                prompt: cleanPrompt,
+                                systemHint: systemHint.trimmingCharacters(in: .whitespacesAndNewlines),
+                                iconName: iconName
+                            )
+                        )
+                        dismiss()
+                    }
+                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
     }
 }
 

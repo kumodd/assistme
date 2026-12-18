@@ -20,15 +20,12 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
-import javax.inject.Inject
-import javax.inject.Singleton
 
 /**
  * Primary Hinglish ASR backend: Maya Transcribe (`Qwen3-ASR-0.6B`) executed via `sherpa-onnx`
  * pinned to CPU (4 threads) or QNN/NPU so GPU remains completely free for LiteRT-LM.
  */
-@Singleton
-class MayaTranscribeBackend @Inject constructor() : AsrBackend {
+class MayaTranscribeBackend : AsrBackend {
 
     override val id: AsrBackendId = AsrBackendId.MAYA_TRANSCRIBE
     override val displayName: String = "Maya Transcribe (Qwen3-ASR 0.6B)"

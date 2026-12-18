@@ -2,6 +2,59 @@ import Foundation
 import Security
 import UIKit
 
+public struct SunboCustomToolPrompt: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var title: String
+    public var prompt: String
+    public var systemHint: String
+    public var iconName: String
+
+    public init(
+        id: String = UUID().uuidString.lowercased(),
+        title: String,
+        prompt: String,
+        systemHint: String = "",
+        iconName: String = "sparkles"
+    ) {
+        self.id = id
+        self.title = title
+        self.prompt = prompt
+        self.systemHint = systemHint
+        self.iconName = iconName
+    }
+
+    public static let defaultPresets: [SunboCustomToolPrompt] = [
+        SunboCustomToolPrompt(
+            id: "preset_morning_brief",
+            title: "Morning Ops Audit",
+            prompt: "What am I supposed to do today, what is overdue, and which meetings or notes did I capture yesterday?",
+            systemHint: "Prioritize urgent deadlines first with exact dates, owners, and [S#] citations.",
+            iconName: "sunrise.fill"
+        ),
+        SunboCustomToolPrompt(
+            id: "preset_followup_email",
+            title: "Follow-Up Email Writer",
+            prompt: "Draft a crisp executive follow-up email from my latest meeting with confirmed decisions and owner action items.",
+            systemHint: "Output Subject line, concise recap, Confirmed Decisions, and Action Items by owner.",
+            iconName: "envelope.fill"
+        ),
+        SunboCustomToolPrompt(
+            id: "preset_weekly_roll",
+            title: "Weekly Meetings & Risks",
+            prompt: "List all my meetings and voice journals this week, and highlight recurring blockers or postponed decisions.",
+            systemHint: "Group chronologically by weekday and surface risks first.",
+            iconName: "calendar.badge.clock"
+        ),
+        SunboCustomToolPrompt(
+            id: "preset_deal_radar",
+            title: "Deal & Financial Check",
+            prompt: "Summarize active investment opportunities, financial figures, and due diligence next steps.",
+            systemHint: "Preserve strict distinction between Tentative, Claimed, and Confirmed figures.",
+            iconName: "chart.line.uptrend.xyaxis"
+        )
+    ]
+}
+
 public struct KeychainOutboxRecord: Codable, Sendable, Equatable {
     public let mutationId: String
     public let payloadJson: String
@@ -31,6 +84,9 @@ public struct SunboIosKeyBundle: Codable, Sendable, Equatable {
     public var stealthDarkEnabled: Bool?
     public var faceIdLockEnabled: Bool?
     public var autoLockTimeoutSeconds: Int?
+    public var customPromptInstructions: String?
+    public var askToolPolicyMode: String?
+    public var customToolPrompts: [SunboCustomToolPrompt]?
 
     public var isPaired: Bool {
         !(pairedServerDeviceId ?? "").isEmpty && !(masterKeyBase64 ?? "").isEmpty
@@ -52,6 +108,19 @@ public struct SunboIosKeyBundle: Codable, Sendable, Equatable {
 
     public var effectiveAutoLockTimeoutSeconds: Int {
         autoLockTimeoutSeconds ?? 60
+    }
+
+    public var effectiveCustomPromptInstructions: String {
+        customPromptInstructions ?? ""
+    }
+
+    public var effectiveAskToolPolicyMode: String {
+        let mode = (askToolPolicyMode ?? "AUTO_ALL").trimmingCharacters(in: .whitespacesAndNewlines)
+        return mode.isEmpty ? "AUTO_ALL" : mode
+    }
+
+    public var effectiveCustomToolPrompts: [SunboCustomToolPrompt] {
+        customToolPrompts ?? SunboCustomToolPrompt.defaultPresets
     }
 }
 
@@ -185,6 +254,33 @@ public final class KeychainCredentialsStore: @unchecked Sendable {
         if let stealthDark { cur.stealthDarkEnabled = stealthDark }
         if let faceIdLock { cur.faceIdLockEnabled = faceIdLock }
         if let autoLockTimeoutSeconds { cur.autoLockTimeoutSeconds = max(0, autoLockTimeoutSeconds) }
+        saveToKeychainLocked(cur)
+        cached = cur
+        return cur
+    }
+
+    public func setAiCustomization(
+        customPromptInstructions: String? = nil,
+        askToolPolicyMode: String? = nil,
+        customToolPrompts: [SunboCustomToolPrompt]? = nil
+    ) -> SunboIosKeyBundle {
+        lock.lock()
+        defer { lock.unlock() }
+        var cur = cached ?? loadFromKeychainLocked() ?? SunboIosKeyBundle(
+            clientDeviceId: UUID().uuidString.lowercased(),
+            clientDeviceName: "iPhone",
+            lastVaultRevision: 0
+        )
+        if let customPromptInstructions {
+            cur.customPromptInstructions = String(customPromptInstructions.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1200))
+        }
+        if let askToolPolicyMode {
+            let trimmed = askToolPolicyMode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            cur.askToolPolicyMode = trimmed.isEmpty ? "AUTO_ALL" : trimmed
+        }
+        if let customToolPrompts {
+            cur.customToolPrompts = customToolPrompts
+        }
         saveToKeychainLocked(cur)
         cached = cur
         return cur

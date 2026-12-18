@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Sunbo</string>
+    <string name="title_ai_runtime">Local AI Engine Pack</string>
 </resources>

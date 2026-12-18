@@ -14,6 +14,7 @@ import com.personalai.primary.audio.AudioRetentionManager
 import com.personalai.primary.data.db.AsrProcessingStatus
 import com.personalai.primary.data.db.CaptureMode
 import com.personalai.primary.data.db.ExecutiveIntelligenceDao
+import com.personalai.primary.data.db.SummaryType
 import com.personalai.primary.data.db.SyncedContentDao
 import com.personalai.primary.data.db.SyncedSegmentEntity
 import com.personalai.primary.data.db.SyncedSessionEntity
@@ -231,6 +232,8 @@ class SovereignPipelineCoordinator @Inject constructor(
         question: String,
         priorTurns: List<AskConversationTurn> = emptyList(),
         sessionId: String? = null,
+        customSystemPrompt: String? = null,
+        toolPolicyMode: String? = null,
         onStageChanged: ((String) -> Unit)? = null,
         onPartial: (String) -> Unit
     ): AskAiAnswer {
@@ -239,6 +242,8 @@ class SovereignPipelineCoordinator @Inject constructor(
                 question = question,
                 priorTurns = priorTurns,
                 sessionId = sessionId,
+                customInstructions = customSystemPrompt,
+                toolPolicyMode = toolPolicyMode,
                 onStageChanged = onStageChanged,
                 onStreamToken = onPartial
             )
@@ -472,11 +477,14 @@ class SovereignPipelineCoordinator @Inject constructor(
                         asrProvider = output.providerLabel,
                         createdAtMs = now
                     )
+                    if (existing.speakerLabel == null && resolvedSpeakerLabel != null) {
+                        transcriptDao.updateSpeakerLabel(existing.transcriptId, resolvedSpeakerLabel)
+                    }
                     existing.copy(
                         text = finalText,
                         language = output.detectedLanguage,
                         confidence = output.confidence,
-                        speakerLabel = resolvedSpeakerLabel,
+                        speakerLabel = existing.speakerLabel ?: resolvedSpeakerLabel,
                         asrProvider = output.providerLabel,
                         createdAtMs = now
                     )
@@ -502,11 +510,29 @@ class SovereignPipelineCoordinator @Inject constructor(
 
                 syncedContentDao.updateAsrStatus(segment.segmentId, AsrProcessingStatus.COMPLETED, null)
                 val remainingForSession = syncedContentDao.getIncompleteAsrCountForSession(segment.sessionId)
-                if (remainingForSession == 0 && hasSpeechText && convForSeg?.captureMode == CaptureMode.MEETING) {
-                    _pipelineSnapshot.value = _pipelineSnapshot.value.copy(currentStageName = "DIARIZING")
-                    runCatching { meetingIntelligence.get().runSessionDiarization(segment.sessionId) }
-                    _pipelineSnapshot.value = _pipelineSnapshot.value.copy(currentStageName = "SUMMARIZING")
-                    runCatching { meetingIntelligence.get().generateMeetingSummary(segment.sessionId) }
+                if (remainingForSession == 0 && hasSpeechText) {
+                    when (convForSeg?.captureMode) {
+                        CaptureMode.MEETING -> {
+                            _pipelineSnapshot.value = _pipelineSnapshot.value.copy(currentStageName = "DIARIZING")
+                            runCatching { meetingIntelligence.get().runSessionDiarization(segment.sessionId) }
+                            _pipelineSnapshot.value = _pipelineSnapshot.value.copy(currentStageName = "SUMMARIZING")
+                            runCatching { meetingIntelligence.get().generateMeetingSummary(segment.sessionId) }
+                        }
+                        CaptureMode.VOICE_JOURNAL, CaptureMode.QUICK_CAPTURE -> {
+                            val trs = runCatching { transcriptDao.getBySession(segment.sessionId) }.getOrDefault(emptyList())
+                            val totalChars = trs.sumOf { it.text.length }
+                            if (trs.size >= 2 || totalChars >= 160) {
+                                _pipelineSnapshot.value = _pipelineSnapshot.value.copy(currentStageName = "SUMMARIZING")
+                                runCatching {
+                                    memoryCoordinator.generateSummary(
+                                        summaryType = SummaryType.CONVERSATION,
+                                        sessionId = segment.sessionId
+                                    )
+                                }
+                            }
+                        }
+                        else -> Unit
+                    }
                 }
                 if (remainingForSession == 0) {
                     runCatching {

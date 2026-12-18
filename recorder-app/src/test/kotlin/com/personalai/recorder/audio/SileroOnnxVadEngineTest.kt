@@ -12,7 +12,9 @@ class SileroOnnxVadEngineTest {
     private fun loadSileroModel(): ByteArray {
         val candidates = listOf(
             File("src/main/assets/models/silero_vad.onnx"),
-            File("recorder-app/src/main/assets/models/silero_vad.onnx")
+            File("recorder-app/src/main/assets/models/silero_vad.onnx"),
+            File("../ai_runtime/src/main/assets/models/silero_vad.onnx"),
+            File("ai_runtime/src/main/assets/models/silero_vad.onnx")
         )
         return candidates.firstOrNull { it.exists() }?.readBytes()
             ?: error("Could not locate silero_vad.onnx")

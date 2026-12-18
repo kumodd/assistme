@@ -57,7 +57,7 @@ class MemorySearchEngine @Inject constructor(
         embeddingEngine = null
     )
 
-    private val timeFormatter = SimpleDateFormat("MMM dd HH:mm", Locale.getDefault())
+    private val timeFormatter = SimpleDateFormat("EEE, MMM dd yyyy HH:mm", Locale.getDefault())
 
     // In-memory vector cache keyed by (ownerType, ownerId) for the active embedding modelId.
     private val vectorCache = ConcurrentHashMap<Pair<EmbeddingOwnerType, String>, FloatArray>()
@@ -316,8 +316,10 @@ class MemorySearchEngine @Inject constructor(
         question: String,
         nowMs: Long = System.currentTimeMillis(),
         maxSources: Int = 8,
-        priorTurns: List<AskConversationTurn> = emptyList()
+        priorTurns: List<AskConversationTurn> = emptyList(),
+        sessionId: String? = null
     ): List<GroundedSourceSnippet> {
+        val scopedSessionId = sessionId?.takeIf { it.isNotBlank() }
         val expandedQuestion = expandFollowUpQueryIfNeeded(question, priorTurns)
         val temporal = parseTemporalWindow(question, nowMs) ?: parseTemporalWindow(expandedQuestion, nowMs)
         val boostedCategories = detectIntentCategories(expandedQuestion)
@@ -325,49 +327,67 @@ class MemorySearchEngine @Inject constructor(
         val queryVec = embedQuery(expandedQuestion)
         val queryTokens = tokenizeForBoost(expandedQuestion)
 
-        // Full-corpus lexical FTS4 + substring retrieval
+        // Full-corpus lexical FTS4 + substring retrieval (scoped when inside a single session)
         val ftsTranscripts = mutableListOf<TranscriptEntity>()
         val ftsMatchedIds = mutableSetOf<String>()
-        val ftsQuery = buildSafeFtsQuery(queryTokens)
-        if (ftsQuery.isNotEmpty()) {
-            runCatching { transcriptDao.searchFts(ftsQuery) }.getOrDefault(emptyList()).forEach { tr ->
-                if (ftsMatchedIds.add(tr.transcriptId)) ftsTranscripts.add(tr)
+        if (scopedSessionId == null) {
+            val ftsQuery = buildSafeFtsQuery(queryTokens)
+            if (ftsQuery.isNotEmpty()) {
+                runCatching { transcriptDao.searchFts(ftsQuery) }.getOrDefault(emptyList()).forEach { tr ->
+                    if (ftsMatchedIds.add(tr.transcriptId)) ftsTranscripts.add(tr)
+                }
             }
-        }
-        for (tok in queryTokens.take(4)) {
-            runCatching { transcriptDao.searchSubstring(tok) }.getOrDefault(emptyList()).forEach { tr ->
-                if (ftsMatchedIds.add(tr.transcriptId)) ftsTranscripts.add(tr)
+            for (tok in queryTokens.take(6)) {
+                runCatching { transcriptDao.searchSubstring(tok) }.getOrDefault(emptyList()).forEach { tr ->
+                    if (ftsMatchedIds.add(tr.transcriptId)) ftsTranscripts.add(tr)
+                }
             }
         }
 
-        val keywordMemories = if (temporal == null && queryTokens.isNotEmpty()) {
-            queryTokens.take(4).flatMap { tok ->
+        val keywordMemories = if (scopedSessionId == null && temporal == null && queryTokens.isNotEmpty()) {
+            queryTokens.take(6).flatMap { tok ->
                 runCatching { memoryDao.searchActiveMemoriesKeyword(tok, 120) }.getOrDefault(emptyList())
             }
         } else {
             emptyList()
         }
 
-        val candidateTranscripts = if (temporal != null) {
-            val inWindow = transcriptDao.getByDateRange(temporal.startMs, temporal.endMs)
-            val ftsInWindow = ftsTranscripts.filter { it.startTimeMs in temporal.startMs..temporal.endMs }
-            (inWindow + ftsInWindow).distinctBy { it.transcriptId }
-        } else {
-            (transcriptDao.getRecentTranscripts(200) + ftsTranscripts).distinctBy { it.transcriptId }
+        val candidateTranscripts = when {
+            scopedSessionId != null -> {
+                val allInSession = transcriptDao.getBySession(scopedSessionId)
+                if (temporal != null) allInSession.filter { it.startTimeMs in temporal.startMs..temporal.endMs } else allInSession
+            }
+            temporal != null -> {
+                val inWindow = transcriptDao.getByDateRange(temporal.startMs, temporal.endMs)
+                val ftsInWindow = ftsTranscripts.filter { it.startTimeMs in temporal.startMs..temporal.endMs }
+                (inWindow + ftsInWindow).distinctBy { it.transcriptId }
+            }
+            else -> (transcriptDao.getRecentTranscripts(200) + ftsTranscripts).distinctBy { it.transcriptId }
         }
 
-        val candidateMemories = if (temporal != null) {
-            memoryDao.getByDateRange(temporal.startMs, temporal.endMs)
-        } else {
-            (memoryDao.getActiveMemories(350) + keywordMemories).distinctBy { it.memoryId }
+        val candidateMemories = when {
+            scopedSessionId != null -> {
+                val inSession = memoryDao.getBySession(scopedSessionId)
+                if (temporal != null) inSession.filter { it.sourceTimestampMs in temporal.startMs..temporal.endMs } else inSession
+            }
+            temporal != null -> memoryDao.getByDateRange(temporal.startMs, temporal.endMs)
+            else -> (memoryDao.getActiveMemories(350) + keywordMemories).distinctBy { it.memoryId }
         }
 
         val candidateChunks = transcriptChunkDao?.let { dao ->
-            if (temporal != null) dao.getByDateRange(temporal.startMs, temporal.endMs) else dao.getRecent(120)
+            when {
+                scopedSessionId != null -> dao.getBySession(scopedSessionId)
+                temporal != null -> dao.getByDateRange(temporal.startMs, temporal.endMs)
+                else -> dao.getRecent(120)
+            }
         }.orEmpty()
 
         val allTasks = runCatching { memoryDao.getAllTasksList() }.getOrDefault(emptyList())
-        val openTasks = allTasks.filter { it.status == TaskReminderStatus.OPEN }
+        val sessionTranscriptIds = if (scopedSessionId != null) candidateTranscripts.map { it.transcriptId }.toSet() else emptySet()
+        val openTasks = allTasks.filter { task ->
+            task.status == TaskReminderStatus.OPEN &&
+                (scopedSessionId == null || task.sourceTranscriptId in sessionTranscriptIds)
+        }
         val resolvedTaskStatusByMemoryId = allTasks
             .filter { it.memoryId != null && it.status != TaskReminderStatus.OPEN }
             .associate { it.memoryId!! to it.status }
@@ -382,6 +402,7 @@ class MemorySearchEngine @Inject constructor(
             val score: Float,
             val transcriptId: String,
             val memoryId: String?,
+            val sessionId: String?,
             val timestampMs: Long,
             val category: MemoryCategory?,
             val certainty: CertaintyLevel?,
@@ -428,6 +449,7 @@ class MemorySearchEngine @Inject constructor(
                         score = totalScore,
                         transcriptId = task.sourceTranscriptId,
                         memoryId = task.memoryId,
+                        sessionId = scopedSessionId,
                         timestampMs = task.dueAtMs ?: task.createdAtMs,
                         category = MemoryCategory.TASK,
                         certainty = CertaintyLevel.EXPLICIT,
@@ -462,6 +484,7 @@ class MemorySearchEngine @Inject constructor(
                         score = totalScore,
                         transcriptId = mem.sourceTranscriptId,
                         memoryId = mem.memoryId,
+                        sessionId = mem.sessionId,
                         timestampMs = mem.sourceTimestampMs,
                         category = mem.category,
                         certainty = mem.certaintyLevel,
@@ -488,6 +511,7 @@ class MemorySearchEngine @Inject constructor(
                         score = totalScore,
                         transcriptId = chunk.chunkId,
                         memoryId = null,
+                        sessionId = chunk.sessionId,
                         timestampMs = chunk.startTimeMs,
                         category = null,
                         certainty = null,
@@ -509,12 +533,13 @@ class MemorySearchEngine @Inject constructor(
             val temporalBoost = if (isBroadTemporalAsk) 0.35f else 0f
             val totalScore = (tokenRatio * 0.45f) + (sem * 0.35f) + ftsBoost + temporalBoost
 
-            if (totalScore >= 0.22f || tr.transcriptId in ftsMatchedIds) {
+            if (totalScore >= 0.22f || tr.transcriptId in ftsMatchedIds || scopedSessionId != null) {
                 ranked.add(
                     RankedSnippet(
                         score = totalScore,
                         transcriptId = tr.transcriptId,
                         memoryId = null,
+                        sessionId = tr.sessionId,
                         timestampMs = tr.startTimeMs,
                         category = null,
                         certainty = null,
@@ -538,7 +563,8 @@ class MemorySearchEngine @Inject constructor(
                 formattedTime = formatTimestamp(item.timestampMs),
                 category = item.category,
                 certaintyLevel = item.certainty,
-                text = item.text
+                text = item.text,
+                sessionId = item.sessionId
             )
         }
     }

@@ -50,6 +50,18 @@ enum class LlmBackendKind {
     CPU
 }
 
+data class AskPromptContext(
+    val clockBanner: String = "",
+    val activeScopeBanner: String = "",
+    val vaultCatalogBanner: String = "",
+    val customInstructions: String = ""
+)
+
+data class LlmToolDefinition(
+    val openApiSchemaJson: String,
+    val execute: suspend (paramsJson: String) -> String
+)
+
 interface LlmEngine {
     fun isLoaded(): Boolean
     fun activeModelId(): String?
@@ -95,7 +107,9 @@ interface LlmEngine {
         summaryType: SummaryType,
         periodLabel: String,
         sources: List<GroundedSourceSnippet>,
-        thinkingConfig: LlmThinkingConfig = LlmThinkingConfig(enableThinking = false, thinkingTokenBudget = 0)
+        thinkingConfig: LlmThinkingConfig = LlmThinkingConfig(enableThinking = false, thinkingTokenBudget = 0),
+        templateKey: String = "EXECUTIVE_BRIEF",
+        clockBanner: String = ""
     ): Result<GeneratedSummaryDraft>
 
     suspend fun generateProductivityBrief(
@@ -108,7 +122,9 @@ interface LlmEngine {
         question: String,
         sources: List<GroundedSourceSnippet>,
         priorTurns: List<AskConversationTurn> = emptyList(),
-        thinkingConfig: LlmThinkingConfig = LlmThinkingConfig(enableThinking = false, thinkingTokenBudget = 0)
+        thinkingConfig: LlmThinkingConfig = LlmThinkingConfig(enableThinking = false, thinkingTokenBudget = 0),
+        promptContext: AskPromptContext = AskPromptContext(),
+        tools: List<LlmToolDefinition> = emptyList()
     ): Flow<LlmStreamChunk>
 
     suspend fun extractActionItemsToolCall(transcriptText: String): Result<String>

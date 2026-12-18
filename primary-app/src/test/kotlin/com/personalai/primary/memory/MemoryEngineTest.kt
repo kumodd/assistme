@@ -357,6 +357,8 @@ class MemoryEngineTest {
         override suspend fun getByIds(ids: List<String>) = memories.filter { it.memoryId in ids }
         override suspend fun getByDateRange(startMs: Long, endMs: Long) =
             memories.filter { !it.isArchived && it.sourceTimestampMs in startMs..endMs }
+        override suspend fun getBySession(sessionId: String) =
+            memories.filter { !it.isArchived && it.sessionId == sessionId }
         override suspend fun searchActiveMemoriesKeyword(query: String, limit: Int) =
             memories.filter {
                 !it.isArchived && (

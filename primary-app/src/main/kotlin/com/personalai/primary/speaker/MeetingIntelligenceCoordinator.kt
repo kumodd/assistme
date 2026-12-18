@@ -21,6 +21,7 @@ import com.personalai.primary.data.db.VoiceVerificationStatus
 import com.personalai.primary.data.prefs.PrimarySettingsRepository
 import com.personalai.primary.executive.EntityResolutionEngine
 import com.personalai.primary.memory.MemoryCoordinator
+import com.personalai.primary.memory.TranscriptChunkAggregator
 import com.personalai.primary.security.PrimaryEncryptedAudioStorage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -44,7 +45,8 @@ class MeetingIntelligenceCoordinator @Inject constructor(
     private val speakerEmbeddingService: SpeakerEmbeddingService,
     private val voiceprintVault: VoiceprintCryptoVault,
     private val memoryCoordinator: MemoryCoordinator,
-    private val entityResolutionEngine: EntityResolutionEngine
+    private val entityResolutionEngine: EntityResolutionEngine,
+    private val chunkAggregator: TranscriptChunkAggregator
 ) {
     private val diarizeMutex = Mutex()
 
@@ -265,6 +267,11 @@ class MeetingIntelligenceCoordinator @Inject constructor(
                 }
 
             val allTurns = speakerMeetingDao.getTurnsForSession(sessionId)
+            val refreshedTranscripts = runCatching { transcriptDao.getBySession(sessionId) }.getOrDefault(emptyList())
+            if (refreshedTranscripts.isNotEmpty() && allTurns.isNotEmpty()) {
+                val turnsByTr = allTurns.filter { it.transcriptId != null }.groupBy { it.transcriptId!! }
+                runCatching { chunkAggregator.refreshSessionChunks(sessionId, refreshedTranscripts, turnsByTr) }
+            }
             val speakerCount = allTurns.map { it.matchedProfileId ?: it.matchedDisplayName ?: it.clusterSpeakerId }.distinct().size
             val identifiedCount = allTurns.count { it.matchState == SpeakerMatchState.IDENTIFIED }
             val overlapCount = allTurns.count { it.isOverlappingSpeech }

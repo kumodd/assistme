@@ -143,6 +143,8 @@ import android.os.PowerManager
 import androidx.fragment.app.FragmentActivity
 import androidx.compose.ui.platform.LocalContext
 import com.personalai.primary.security.BiometricAppLockManager
+import com.personalai.primary.ai.runtime.AiRuntimeInstallState
+import com.personalai.primary.ui.components.AiRuntimePackCard
 import com.personalai.primary.ui.theme.SecondMindColors
 import com.personalai.primary.ui.theme.SovereignApplianceTheme
 import com.personalai.primary.ui.theme.SovereignDarkColors
@@ -253,7 +255,10 @@ fun SovereignVaultShell(
     onApproveBlePairing: () -> Unit = {},
     onRejectBlePairing: () -> Unit = {},
     onUnpairRemotePrimary: () -> Unit = {},
-    onBookmarkActiveMoment: () -> Unit = {}
+    onBookmarkActiveMoment: () -> Unit = {},
+    onInstallAiRuntime: () -> Unit = {},
+    onCancelAiRuntimeInstall: () -> Unit = {},
+    onConfirmAiRuntimeInstall: (android.app.Activity?, androidx.activity.result.ActivityResultLauncher<androidx.activity.result.IntentSenderRequest>) -> Unit = { _, _ -> }
 ) {
     SovereignApplianceTheme {
         var selectedTab by rememberSaveable { mutableIntStateOf(0) } // 0 = Appliance Dashboard, 1 = Settings, 2 = Emergency Read-Only Vault
@@ -488,6 +493,9 @@ fun SovereignVaultShell(
                         liveMeterFlow = liveMeterFlow,
                         onRequestPermissions = onRequestPermissions,
                         onOpenModelManager = onOpenModelManager,
+                        onInstallAiRuntime = onInstallAiRuntime,
+                        onCancelAiRuntimeInstall = onCancelAiRuntimeInstall,
+                        onConfirmAiRuntimeInstall = onConfirmAiRuntimeInstall,
                         onStartListening = onStartListening,
                         onPauseStandby = onPauseStandby,
                         onResumeStandby = onResumeStandby,
@@ -634,6 +642,9 @@ private fun SovereignApplianceDashboard(
     liveMeterFlow: StateFlow<SovereignLiveMeter>,
     onRequestPermissions: () -> Unit,
     onOpenModelManager: () -> Unit,
+    onInstallAiRuntime: () -> Unit,
+    onCancelAiRuntimeInstall: () -> Unit,
+    onConfirmAiRuntimeInstall: (android.app.Activity?, androidx.activity.result.ActivityResultLauncher<androidx.activity.result.IntentSenderRequest>) -> Unit,
     onStartListening: () -> Unit,
     onPauseStandby: () -> Unit,
     onResumeStandby: () -> Unit,
@@ -656,6 +667,8 @@ private fun SovereignApplianceDashboard(
     val hasMic = uiState.permissions.hasMicPermission
     val hasModels = uiState.residencySnapshot.asrResident || uiState.residencySnapshot.llmResident || uiState.localModels.any { it.isPresent }
     val thermalSevere = uiState.thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE || pipe.thermalPaused
+    val needsAiRuntimePack = uiState.aiRuntimeState !is AiRuntimeInstallState.Installed &&
+        uiState.aiRuntimeState !is AiRuntimeInstallState.Checking
 
     LazyColumn(
         modifier = Modifier
@@ -664,6 +677,17 @@ private fun SovereignApplianceDashboard(
         contentPadding = PaddingValues(top = 12.dp, bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        if (needsAiRuntimePack) {
+            item {
+                AiRuntimePackCard(
+                    state = uiState.aiRuntimeState,
+                    isDarkVault = true,
+                    onInstall = onInstallAiRuntime,
+                    onCancel = onCancelAiRuntimeInstall,
+                    onConfirmIntent = onConfirmAiRuntimeInstall
+                )
+            }
+        }
         if (!hasMic || !hasModels) {
             item {
                 Surface(

@@ -16,7 +16,6 @@ import com.personalai.primary.ai.contracts.AsrEngineResult
 import com.personalai.primary.ai.contracts.TimedTranscriptSegment
 import com.personalai.primary.asr.AsrLanguageMode
 import com.personalai.primary.asr.LanguageDetector
-import dagger.hilt.android.qualifiers.ApplicationContext
 import dev.ffmpegkit.whisper.Whisper
 import dev.ffmpegkit.whisper.WhisperConfig
 import dev.ffmpegkit.whisper.WhisperModel
@@ -25,17 +24,14 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
-import javax.inject.Inject
-import javax.inject.Singleton
 
 /**
  * Turnkey Whisper Large v3 Turbo fallback supporting:
  * 1. `whisper.cpp` GGML/GGUF `.bin` (`Q4_K_M`, `Q5_K_M`, `Q8_0`) via `whisper-android` JNI (CPU threads)
  * 2. `sherpa-onnx` ONNX Whisper (`encoder*.onnx`, `decoder*.onnx`, `tokens.txt`) pinned to CPU 4 threads.
  */
-@Singleton
-class WhisperTurboBackend @Inject constructor(
-    @ApplicationContext private val context: Context
+class WhisperTurboBackend(
+    private val context: Context
 ) : AsrBackend {
 
     override val id: AsrBackendId = AsrBackendId.WHISPER_TURBO

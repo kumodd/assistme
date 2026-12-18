@@ -24,10 +24,12 @@ import com.personalai.primary.data.db.PersonEntity
 import com.personalai.primary.data.db.RelationshipEntity
 import com.personalai.primary.data.db.RiskEntity
 import com.personalai.primary.data.db.RiskSeverity
+import com.personalai.primary.data.db.SessionBookmarkEntity
 import com.personalai.primary.data.db.SpeakerTurnEntity
 import com.personalai.primary.data.db.StatementKind
 import com.personalai.primary.data.db.SummaryEntity
 import com.personalai.primary.data.db.SummaryType
+import com.personalai.primary.data.db.TranscriptChunkEntity
 import com.personalai.primary.data.db.TranscriptEntity
 import com.personalai.primary.data.db.VerificationStatus
 import com.personalai.primary.data.db.CertaintyLevel
@@ -56,7 +58,10 @@ data class ExecutiveRetrievalCorpus(
     val speakerTurns: List<SpeakerTurnEntity> = emptyList(),
     val evidenceReferences: List<EvidenceReferenceEntity> = emptyList(),
     val baseRagSnippets: List<GroundedSourceSnippet> = emptyList(),
-    val vectorScores: Map<Pair<EmbeddingOwnerType, String>, Float> = emptyMap()
+    val vectorScores: Map<Pair<EmbeddingOwnerType, String>, Float> = emptyMap(),
+    val chunks: List<TranscriptChunkEntity> = emptyList(),
+    val bookmarks: List<SessionBookmarkEntity> = emptyList(),
+    val pinnedSessionId: String? = null
 )
 
 data class HybridRetrievalResult(
@@ -112,10 +117,22 @@ object ExecutiveHybridRetrievalLogic {
         val turnsByTranscriptId = corpus.speakerTurns
             .filter { it.transcriptId != null }
             .groupBy { it.transcriptId!! }
+        val chunksById = corpus.chunks.associateBy { it.chunkId }
+        val chunksBySession = corpus.chunks.groupBy { it.sessionId }
+        val bookmarksBySession = corpus.bookmarks.groupBy { it.sessionId }
         val evidenceByOwner = corpus.evidenceReferences.groupBy { it.ownerType to it.ownerId }
         val evidenceByTranscriptId = corpus.evidenceReferences
             .filter { it.transcriptId != null }
             .groupBy { it.transcriptId!! }
+
+        fun formatDialogueForTranscript(tr: TranscriptEntity, turns: List<SpeakerTurnEntity>): String {
+            if (turns.size <= 1) return tr.text
+            return turns.joinToString(" | ") { turn ->
+                val who = turn.matchedDisplayName?.takeIf { it.isNotBlank() } ?: turn.clusterSpeakerId
+                val rel = formatRelativeMmSs(turn.relativeStartMs)
+                "$who [$rel]: ${turn.text}"
+            }
+        }
 
         val entityContext = resolveEntities(classified, corpus)
         val hits = mutableListOf<CandidateHit>()
@@ -537,108 +554,242 @@ object ExecutiveHybridRetrievalLogic {
             }
         }
 
-        // 8. Meeting Recall & Summaries
-        if (RetrievalChannel.MEETING_SUMMARIES in classified.channels) {
-            val targetMeetingSession = if (classified.latestMeetingQuery) {
-                corpus.sessions
-                    .filter { it.captureMode == CaptureMode.MEETING }
-                    .maxByOrNull { it.updatedAtMs }
-                    ?: corpus.sessions.maxByOrNull { it.updatedAtMs }
-            } else {
-                null
+        // 8. Meeting Recall, Scoped Full-Session Context, Session Directory & Digests
+        val focusSession = when {
+            !corpus.pinnedSessionId.isNullOrBlank() -> sessionsById[corpus.pinnedSessionId]
+            classified.latestMeetingQuery -> corpus.sessions
+                .filter { it.captureMode == CaptureMode.MEETING }
+                .maxByOrNull { it.updatedAtMs }
+                ?: corpus.sessions.maxByOrNull { it.updatedAtMs }
+            else -> null
+        }
+
+        if (focusSession != null && (RetrievalChannel.MEETING_SUMMARIES in classified.channels || !corpus.pinnedSessionId.isNullOrBlank())) {
+            val sessionBookmarks = bookmarksBySession[focusSession.sessionId].orEmpty()
+            val hasRichMeta = focusSession.userContext.isNotBlank() ||
+                focusSession.participantsCsv.isNotBlank() ||
+                sessionBookmarks.isNotEmpty()
+            if (hasRichMeta) {
+                val metaParts = buildList {
+                    add("Mode: ${focusSession.captureMode.displayName}")
+                    if (focusSession.title.isNotBlank()) add("Title: ${focusSession.title}")
+                    if (focusSession.userContext.isNotBlank()) add("Agenda/Context: ${focusSession.userContext}")
+                    if (focusSession.participantsCsv.isNotBlank()) add("Participants: ${focusSession.participantsCsv}")
+                    if (sessionBookmarks.isNotEmpty()) {
+                        add("Highlights: " + sessionBookmarks.joinToString("; ") { bm ->
+                            "[${formatRelativeMmSs(bm.relativeMs)}] ${bm.label}${if (bm.note.isNotBlank()) ": ${bm.note}" else ""}"
+                        })
+                    }
+                }
+                val firstTrId = corpus.transcripts.firstOrNull { it.sessionId == focusSession.sessionId }?.transcriptId
+                    ?: focusSession.sessionId
+                hits += CandidateHit(
+                    channel = RetrievalChannel.MEETING_SUMMARIES,
+                    score = 0.96f,
+                    transcriptId = firstTrId,
+                    sessionId = focusSession.sessionId,
+                    timestampMs = focusSession.startTimestampMs.takeIf { it > 0L } ?: focusSession.createdAtMs,
+                    category = MemoryCategory.MEETING_NOTE,
+                    certaintyLevel = CertaintyLevel.EXPLICIT,
+                    text = metaParts.joinToString(" • "),
+                    recordType = "${focusSession.captureMode.displayName} Context",
+                    verificationLabel = "Session Metadata",
+                    matchesExplicitEntityConstraint = true,
+                    dedupeKey = "session_meta:${focusSession.sessionId}"
+                )
             }
 
-            if (targetMeetingSession != null) {
-                val summary = corpus.summaries.firstOrNull { it.sessionId == targetMeetingSession.sessionId }
-                if (summary != null) {
-                    hits += CandidateHit(
-                        channel = RetrievalChannel.MEETING_SUMMARIES,
-                        score = 0.92f,
-                        transcriptId = targetMeetingSession.sessionId,
-                        sessionId = targetMeetingSession.sessionId,
-                        timestampMs = summary.periodEndMs,
-                        category = MemoryCategory.MEETING_NOTE,
-                        certaintyLevel = CertaintyLevel.EXPLICIT,
-                        text = "${summary.title}: ${summary.markdownBody.take(700)}",
-                        recordType = "Meeting Summary",
-                        verificationLabel = "Summary",
-                        matchesExplicitEntityConstraint = true,
-                        dedupeKey = "summary:${summary.summaryId}"
-                    )
-                }
-                val sessionTranscripts = corpus.transcripts
-                    .filter { it.sessionId == targetMeetingSession.sessionId }
-                    .sortedBy { it.startTimeMs }
-                for ((idx, tr) in sessionTranscripts.take(5).withIndex()) {
-                    hits += CandidateHit(
-                        channel = RetrievalChannel.MEETING_SUMMARIES,
-                        score = 0.85f - (idx * 0.03f),
-                        transcriptId = tr.transcriptId,
-                        sessionId = tr.sessionId,
-                        timestampMs = tr.startTimeMs,
-                        category = MemoryCategory.MEETING_NOTE,
-                        certaintyLevel = CertaintyLevel.EXPLICIT,
-                        text = tr.text,
-                        recordType = "Meeting Transcript",
-                        verificationLabel = "Recorded",
-                        explicitSpeakerLabel = tr.speakerLabel,
-                        explicitRelativeTsMs = computeRelativeMs(tr.startTimeMs, targetMeetingSession),
-                        matchesExplicitEntityConstraint = true,
-                        dedupeKey = "tr:${tr.transcriptId}"
-                    )
-                }
+            val summary = corpus.summaries.firstOrNull { it.sessionId == focusSession.sessionId }
+            if (summary != null) {
+                val tldrPrefix = summary.tldr.takeIf { it.isNotBlank() }?.let { "TL;DR: $it\n" }.orEmpty()
+                hits += CandidateHit(
+                    channel = RetrievalChannel.MEETING_SUMMARIES,
+                    score = 0.94f,
+                    transcriptId = focusSession.sessionId,
+                    sessionId = focusSession.sessionId,
+                    timestampMs = summary.periodEndMs,
+                    category = MemoryCategory.MEETING_NOTE,
+                    certaintyLevel = CertaintyLevel.EXPLICIT,
+                    text = "${summary.title}: $tldrPrefix${summary.markdownBody.take(1_200)}",
+                    recordType = "${focusSession.captureMode.displayName} Summary",
+                    verificationLabel = "Summary",
+                    matchesExplicitEntityConstraint = true,
+                    dedupeKey = "summary:${summary.summaryId}"
+                )
+            }
+
+            val sessionChunks = chunksBySession[focusSession.sessionId].orEmpty().sortedBy { it.startTimeMs }
+            for ((cIdx, ch) in sessionChunks.take(10).withIndex()) {
+                val chunkBody = buildString {
+                    ch.rollingSummary?.takeIf { it.isNotBlank() }?.let { append("Section Summary: $it\n") }
+                    append(ch.mergedText.take(520))
+                }.trim()
+                hits += CandidateHit(
+                    channel = RetrievalChannel.MEETING_SUMMARIES,
+                    score = 0.90f - (cIdx * 0.01f),
+                    transcriptId = ch.chunkId,
+                    sessionId = focusSession.sessionId,
+                    timestampMs = ch.startTimeMs,
+                    category = MemoryCategory.MEETING_NOTE,
+                    certaintyLevel = CertaintyLevel.EXPLICIT,
+                    text = "[Part ${cIdx + 1}/${sessionChunks.size}] $chunkBody",
+                    recordType = "${focusSession.captureMode.displayName} Section",
+                    verificationLabel = "Full Session Timeline",
+                    explicitRelativeTsMs = computeRelativeMs(ch.startTimeMs, focusSession),
+                    matchesExplicitEntityConstraint = true,
+                    dedupeKey = "chunk:${ch.chunkId}"
+                )
+            }
+
+            val sessionTranscripts = corpus.transcripts
+                .filter { it.sessionId == focusSession.sessionId && it.text.isNotBlank() && !it.text.startsWith("[Inaudible") }
+                .sortedBy { it.startTimeMs }
+            val transcriptCap = maxOf(8, maxSources - 2)
+            val sampledTranscripts = if (sessionTranscripts.size <= transcriptCap) {
+                sessionTranscripts
             } else {
-                for (sum in corpus.summaries) {
-                    if (!matchesTemporalWindow(sum.periodEndMs, classified, sum.periodStartMs)) continue
-                    val hay = "${sum.title} ${sum.markdownBody}".lowercase()
-                    val lex = lexicalRatio(classified.queryTokens, hay)
-                    val entityHit = sum.sessionId != null && sum.sessionId in entityContext.linkedSessionIds ||
-                        entityContext.matchedNamesLower.any { hay.contains(it) }
-                    val vec = corpus.vectorScores[EmbeddingOwnerType.SUMMARY to sum.summaryId] ?: 0f
-                    val isMeetingSum = sum.summaryType == SummaryType.MEETING
-                    val score = 0.25f + (if (isMeetingSum) 0.14f else 0f) + (if (entityHit) 0.38f else 0f) + (lex * 0.45f) + (vec * 0.25f)
-                    if (entityHit || lex >= 0.20f || (classified.temporalWindow != null && isMeetingSum)) {
-                        hits += CandidateHit(
-                            channel = RetrievalChannel.MEETING_SUMMARIES,
-                            score = score,
-                            transcriptId = sum.sessionId ?: sum.summaryId,
-                            sessionId = sum.sessionId,
-                            timestampMs = sum.periodEndMs,
-                            category = MemoryCategory.MEETING_NOTE,
-                            certaintyLevel = CertaintyLevel.EXPLICIT,
-                            text = "${sum.title}: ${sum.markdownBody.take(700)}",
-                            recordType = if (isMeetingSum) "Meeting Summary" else "Digest Summary",
-                            verificationLabel = "Summary",
-                            matchesExplicitEntityConstraint = entityHit,
-                            dedupeKey = "summary:${sum.summaryId}"
-                        )
+                // Sample evenly from start to end + preserve query-relevant clips across the full session
+                val queryRelevant = sessionTranscripts.filter { tr ->
+                    val lower = tr.text.lowercase()
+                    classified.queryTokens.any { lower.contains(it) } ||
+                        sessionBookmarks.any { kotlin.math.abs(it.timestampMs - tr.startTimeMs) <= 20_000L }
+                }.take(transcriptCap / 2)
+                val step = maxOf(1, sessionTranscripts.size / (transcriptCap - queryRelevant.size).coerceAtLeast(2))
+                val evenlySpaced = sessionTranscripts.filterIndexed { i, _ -> i % step == 0 }
+                (queryRelevant + evenlySpaced).distinctBy { it.transcriptId }.sortedBy { it.startTimeMs }.take(transcriptCap)
+            }
+            for ((idx, tr) in sampledTranscripts.withIndex()) {
+                val turns = turnsByTranscriptId[tr.transcriptId].orEmpty()
+                val formattedText = formatDialogueForTranscript(tr, turns)
+                val lex = lexicalRatio(classified.queryTokens, formattedText.lowercase())
+                hits += CandidateHit(
+                    channel = RetrievalChannel.MEETING_SUMMARIES,
+                    score = 0.86f + (lex * 0.12f) - (idx * 0.01f),
+                    transcriptId = tr.transcriptId,
+                    sessionId = tr.sessionId,
+                    timestampMs = tr.startTimeMs,
+                    category = MemoryCategory.MEETING_NOTE,
+                    certaintyLevel = CertaintyLevel.EXPLICIT,
+                    text = formattedText,
+                    recordType = "${focusSession.captureMode.displayName} Transcript",
+                    verificationLabel = "Recorded",
+                    explicitSpeakerLabel = tr.speakerLabel,
+                    explicitRelativeTsMs = computeRelativeMs(tr.startTimeMs, focusSession),
+                    matchesExplicitEntityConstraint = true,
+                    dedupeKey = "tr:${tr.transcriptId}"
+                )
+            }
+        } else if (RetrievalChannel.MEETING_SUMMARIES in classified.channels || classified.isCalendarOrCatalogMetaQuery || classified.targetCaptureModes.isNotEmpty()) {
+            // Surface distinct session cards when listing/filtering by date or capture mode
+            val matchingSessions = corpus.sessions
+                .filter { s ->
+                    matchesTemporalWindow(s.updatedAtMs, classified, s.startTimestampMs.takeIf { it > 0L } ?: s.createdAtMs) &&
+                        (classified.targetCaptureModes.isEmpty() || s.captureMode in classified.targetCaptureModes)
+                }
+                .sortedByDescending { it.updatedAtMs }
+                .take(8)
+
+            if (classified.isCalendarOrCatalogMetaQuery || classified.targetCaptureModes.isNotEmpty() || classified.summaryOverviewQuery) {
+                for ((sIdx, sess) in matchingSessions.withIndex()) {
+                    val sum = corpus.summaries.firstOrNull { it.sessionId == sess.sessionId }
+                    val chunkCount = chunksBySession[sess.sessionId].orEmpty().size
+                    val trCount = corpus.transcripts.count { it.sessionId == sess.sessionId }
+                    val sessText = buildString {
+                        append("[${sess.captureMode.displayName}] ")
+                        append(sess.title.ifBlank { sess.userContext.ifBlank { sess.captureMode.displayName } })
+                        if (sess.userContext.isNotBlank() && sess.userContext != sess.title) {
+                            append(" • Agenda/Context: ${sess.userContext}")
+                        }
+                        if (sess.participantsCsv.isNotBlank()) append(" • Speakers: ${sess.participantsCsv}")
+                        sum?.tldr?.takeIf { it.isNotBlank() }?.let { append(" • TL;DR: $it") }
+                            ?: sum?.markdownBody?.takeIf { it.isNotBlank() }?.let { append(" • Digest: ${it.take(220)}") }
+                        if (chunkCount > 0 || trCount > 0) append(" ($trCount clips, $chunkCount sections)")
                     }
+                    hits += CandidateHit(
+                        channel = RetrievalChannel.MEETING_SUMMARIES,
+                        score = 0.62f - (sIdx * 0.02f),
+                        transcriptId = corpus.transcripts.firstOrNull { it.sessionId == sess.sessionId }?.transcriptId ?: sess.sessionId,
+                        sessionId = sess.sessionId,
+                        timestampMs = sess.startTimestampMs.takeIf { it > 0L } ?: sess.createdAtMs,
+                        category = MemoryCategory.MEETING_NOTE,
+                        certaintyLevel = CertaintyLevel.EXPLICIT,
+                        text = sessText,
+                        recordType = "${sess.captureMode.displayName} Session",
+                        verificationLabel = "Catalog",
+                        matchesExplicitEntityConstraint = classified.entityNameHints.isEmpty() || classified.entityNameHints.any { sessText.contains(it, ignoreCase = true) },
+                        dedupeKey = "sess_card:${sess.sessionId}"
+                    )
+                }
+            }
+
+            for (sum in corpus.summaries) {
+                if (!matchesTemporalWindow(sum.periodEndMs, classified, sum.periodStartMs)) continue
+                val sess = sum.sessionId?.let { sessionsById[it] }
+                if (classified.targetCaptureModes.isNotEmpty() && sess != null && sess.captureMode !in classified.targetCaptureModes) continue
+                val hay = "${sum.title} ${sum.markdownBody} ${sess?.userContext.orEmpty()}".lowercase()
+                val lex = lexicalRatio(classified.queryTokens, hay)
+                val entityHit = sum.sessionId != null && sum.sessionId in entityContext.linkedSessionIds ||
+                    entityContext.matchedNamesLower.any { hay.contains(it) }
+                val vec = corpus.vectorScores[EmbeddingOwnerType.SUMMARY to sum.summaryId] ?: 0f
+                val isMeetingSum = sum.summaryType == SummaryType.MEETING
+                val carryBoost = if (classified.isFollowUpTurn && sum.sessionId != null && sum.sessionId in classified.carryOverSessionIds) 0.25f else 0f
+                val modeName = sess?.captureMode?.displayName ?: if (isMeetingSum) "Meeting" else "Digest"
+                val score = 0.25f + carryBoost + (if (isMeetingSum) 0.14f else 0f) + (if (entityHit) 0.38f else 0f) + (lex * 0.45f) + (vec * 0.25f)
+                if (entityHit || lex >= 0.20f || classified.summaryOverviewQuery || (classified.temporalWindow != null && isMeetingSum) || carryBoost > 0f) {
+                    hits += CandidateHit(
+                        channel = RetrievalChannel.MEETING_SUMMARIES,
+                        score = score,
+                        transcriptId = sum.sessionId ?: sum.summaryId,
+                        sessionId = sum.sessionId,
+                        timestampMs = sum.periodEndMs,
+                        category = MemoryCategory.MEETING_NOTE,
+                        certaintyLevel = CertaintyLevel.EXPLICIT,
+                        text = "${sum.title}: ${sum.markdownBody.take(900)}",
+                        recordType = "$modeName Summary",
+                        verificationLabel = "Summary",
+                        matchesExplicitEntityConstraint = entityHit,
+                        dedupeKey = "summary:${sum.summaryId}"
+                    )
                 }
             }
         }
 
-        // 9. Existing Transcript / Memory / Chunk RAG Snippets (enriched with Entity Links & Provenance)
+        // 9. Existing Transcript / Memory / Chunk RAG Snippets (enriched with Entity Links, Mode & Thread Carryover)
         for (base in corpus.baseRagSnippets) {
             val tr = transcriptsById[base.transcriptId]
-            val resolvedSessionId = base.sessionId ?: tr?.sessionId
-            val hay = base.text.lowercase()
+            val chunk = chunksById[base.transcriptId]
+            val resolvedSessionId = base.sessionId ?: tr?.sessionId ?: chunk?.sessionId
+            val sess = resolvedSessionId?.let { sessionsById[it] }
+            val turns = if (tr != null) turnsByTranscriptId[tr.transcriptId].orEmpty() else emptyList()
+            val displayBaseText = if (tr != null && turns.size > 1) formatDialogueForTranscript(tr, turns) else base.text
+            val hay = "$displayBaseText ${sess?.title.orEmpty()} ${sess?.userContext.orEmpty()}".lowercase()
             val entityHit = matchesResolvedEntity(hay, resolvedSessionId, base.transcriptId, entityContext, classified)
             val numHit = classified.financialHints.any { hint ->
                 hint.numberValue != null &&
-                    ExecutiveQueryClassifier.matchesFinancialHint(hint, null, base.text, hint.metricHint ?: com.personalai.primary.data.db.FinancialMetricType.OTHER, base.text) >= 0.50f
+                    ExecutiveQueryClassifier.matchesFinancialHint(hint, null, displayBaseText, hint.metricHint ?: com.personalai.primary.data.db.FinancialMetricType.OTHER, displayBaseText) >= 0.50f
             }
             val lex = lexicalRatio(classified.queryTokens, hay)
+            val modeBoost = if (classified.targetCaptureModes.isNotEmpty() && sess != null && sess.captureMode in classified.targetCaptureModes) 0.30f
+            else if (classified.includeManualNotesOnly && resolvedSessionId == "manual_notes") 0.35f
+            else 0f
+            val carryBoost = when {
+                classified.isFollowUpTurn && base.transcriptId in classified.carryOverTranscriptIds -> 0.32f
+                classified.isFollowUpTurn && resolvedSessionId != null && resolvedSessionId in classified.carryOverSessionIds -> 0.22f
+                else -> 0f
+            }
             val baseBoost = when {
                 numHit -> 0.58f
                 entityHit -> 0.52f
                 classified.primaryIntent == ExecutiveQueryIntent.GENERAL_MEMORY -> 0.48f
                 lex >= 0.25f -> 0.36f
                 else -> 0.20f
-            }
+            } + modeBoost + carryBoost
             val rType = base.recordType ?: when {
+                resolvedSessionId == "manual_notes" -> "Manual Note"
                 base.memoryId != null -> "Vault Memory"
                 base.category == MemoryCategory.TASK -> "Open Task"
-                tr != null -> "Audio Transcript"
+                tr != null -> "${sess?.captureMode?.displayName ?: "Audio"} Transcript"
+                chunk != null -> "${sess?.captureMode?.displayName ?: "Conversation"} Chunk"
                 else -> "Transcript Chunk"
             }
             hits += CandidateHit(
@@ -650,15 +801,15 @@ object ExecutiveHybridRetrievalLogic {
                 timestampMs = base.timestampMs,
                 category = base.category,
                 certaintyLevel = base.certaintyLevel,
-                text = base.text,
+                text = displayBaseText,
                 recordType = rType,
                 verificationLabel = base.verificationLabel,
                 explicitSpeakerLabel = base.speakerLabel,
-                explicitRelativeTsMs = null,
+                explicitRelativeTsMs = computeRelativeMs(base.timestampMs, sess),
                 matchesExplicitEntityConstraint = entityHit || lex >= 0.40f,
                 matchesExplicitNumericConstraint = numHit,
-                isGenericBaseRag = !entityHit && !numHit && lex < 0.15f,
-                dedupeKey = (base.memoryId ?: base.transcriptId) + ":" + base.text.trim().lowercase().take(48)
+                isGenericBaseRag = !entityHit && !numHit && lex < 0.15f && carryBoost == 0f && corpus.pinnedSessionId == null,
+                dedupeKey = (base.memoryId ?: base.transcriptId) + ":" + displayBaseText.trim().lowercase().take(48)
             )
         }
 
@@ -691,26 +842,41 @@ object ExecutiveHybridRetrievalLogic {
             }
         }
 
-        // 10. Strict Grounding / Zero-Hallucination Constraint Filter
+        // 10. Strict Grounding / Zero-Hallucination Constraint Filter + Session/Mode Isolation
+        val scopedHits = if (!corpus.pinnedSessionId.isNullOrBlank()) {
+            hits.filter { it.sessionId == corpus.pinnedSessionId }
+        } else if (classified.includeManualNotesOnly) {
+            val manualOnly = hits.filter { it.sessionId == "manual_notes" }
+            manualOnly.ifEmpty { hits }
+        } else if (classified.targetCaptureModes.isNotEmpty()) {
+            val modeFiltered = hits.filter { h ->
+                val s = h.sessionId?.let { sessionsById[it] }
+                s != null && s.captureMode in classified.targetCaptureModes
+            }
+            modeFiltered.ifEmpty { hits }
+        } else {
+            hits
+        }
+
         val hasExplicitNumericConstraint = classified.financialHints.any { it.numberValue != null }
         val hasExplicitEntityConstraint = classified.entityNameHints.isNotEmpty() && !classified.isBroadStructuredListing
 
         val filteredHits = when {
-            hasExplicitNumericConstraint -> hits.filter { it.matchesExplicitNumericConstraint }
+            hasExplicitNumericConstraint -> scopedHits.filter { it.matchesExplicitNumericConstraint }
             hasExplicitEntityConstraint -> {
-                val entityMatched = hits.filter { it.matchesExplicitEntityConstraint }
+                val entityMatched = scopedHits.filter { it.matchesExplicitEntityConstraint }
                 if (entityMatched.isNotEmpty()) {
                     entityMatched
                 } else {
                     // Check if any token of the hinted entity appears in any hit verbatim
                     val hintedLowers = classified.entityNameHints.map { it.lowercase() }
-                    hits.filter { h ->
+                    scopedHits.filter { h ->
                         val tLower = h.text.lowercase()
                         hintedLowers.any { hint -> tLower.contains(hint) }
                     }
                 }
             }
-            else -> hits
+            else -> scopedHits
         }
 
         if (filteredHits.isEmpty()) {
@@ -728,26 +894,40 @@ object ExecutiveHybridRetrievalLogic {
             .distinctBy { it.dedupeKey }
             .take(maxSources)
 
-        val timeFmt = SimpleDateFormat("MMM dd, HH:mm", Locale.US)
+        val timeFmt = SimpleDateFormat("EEE, MMM dd yyyy HH:mm", Locale.US)
         val snippets = deduped.mapIndexed { idx, hit ->
             val tr = transcriptsById[hit.transcriptId]
-            val resolvedSessionId = hit.sessionId ?: tr?.sessionId
+            val chunk = chunksById[hit.transcriptId]
+            val resolvedSessionId = hit.sessionId ?: tr?.sessionId ?: chunk?.sessionId
             val session = resolvedSessionId?.let { sessionsById[it] }
             val turns = turnsByTranscriptId[hit.transcriptId].orEmpty()
-            val turn = turns.firstOrNull()
+            val firstTurn = turns.firstOrNull()
+            val distinctTurnSpeakers = turns.mapNotNull { it.matchedDisplayName?.takeIf { n -> n.isNotBlank() } ?: it.clusterSpeakerId.takeIf { c -> c.isNotBlank() } }
+                .distinct()
             val trEvidence = evidenceByTranscriptId[hit.transcriptId]?.firstOrNull()
 
             val speakerLabel = hit.explicitSpeakerLabel?.takeIf { it.isNotBlank() }
-                ?: turn?.matchedDisplayName?.takeIf { it.isNotBlank() }
+                ?: distinctTurnSpeakers.takeIf { it.isNotEmpty() }?.joinToString(", ")
                 ?: trEvidence?.speakerLabel?.takeIf { it.isNotBlank() }
                 ?: tr?.speakerLabel?.takeIf { it.isNotBlank() }
 
-            val sourceLabel = session?.title?.takeIf { it.isNotBlank() }
+            val baseTitle = session?.title?.takeIf { it.isNotBlank() }
+                ?: session?.userContext?.takeIf { it.isNotBlank() }
                 ?: session?.captureMode?.displayName
                 ?: if (resolvedSessionId == "manual_notes") "Manual Note" else null
+            val sourceLabel = if (session != null &&
+                session.userContext.isNotBlank() &&
+                baseTitle != null &&
+                !baseTitle.equals(session.userContext, ignoreCase = true) &&
+                !hit.dedupeKey.startsWith("session_meta:")
+            ) {
+                "$baseTitle · ${session.userContext}"
+            } else {
+                baseTitle
+            }
 
             val relMs = hit.explicitRelativeTsMs
-                ?: turn?.relativeStartMs?.takeIf { it >= 0L }
+                ?: firstTurn?.relativeStartMs?.takeIf { it >= 0L }
                 ?: trEvidence?.let { computeRelativeMs(it.timestampStartMs, session) }
                 ?: computeRelativeMs(hit.timestampMs, session)
 
@@ -762,7 +942,7 @@ object ExecutiveHybridRetrievalLogic {
                 text = hit.text,
                 sessionId = resolvedSessionId,
                 sourceLabel = sourceLabel,
-                sourceCaptureMode = session?.captureMode?.name,
+                sourceCaptureMode = if (resolvedSessionId == "manual_notes") "MANUAL_NOTE" else session?.captureMode?.name,
                 speakerLabel = speakerLabel,
                 relativeTimestampLabel = relMs?.let(::formatRelativeMmSs),
                 recordType = hit.recordType,

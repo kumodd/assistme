@@ -104,7 +104,7 @@ public struct TranscriptEvidenceSheet: View {
             }
             .background(SunboPalette.canvas.ignoresSafeArea())
             .navigationTitle("Source Evidence")
-            .navigationBarTitleDisplayMode(.inline)
+            .sunboInlineNavigationBar()
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }

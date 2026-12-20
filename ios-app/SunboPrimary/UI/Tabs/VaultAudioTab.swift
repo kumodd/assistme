@@ -1,6 +1,112 @@
 import SunboProtocol
 import SwiftUI
 
+public struct SessionDateGroup: Identifiable {
+    public let title: String
+    public let sessions: [RemoteConversationSessionDto]
+    public var id: String { title }
+}
+
+public enum SessionOrganizer {
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "h:mm a"
+        return f
+    }()
+
+    private static let shortDateTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MMM d, h:mm a"
+        return f
+    }()
+
+    private static let shortDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MMM d"
+        return f
+    }()
+
+    public static func sortTimestampMs(for session: RemoteConversationSessionDto) -> Int64 {
+        max(session.updatedAtMs, max(session.startTimestampMs, session.createdAtMs))
+    }
+
+    public static func displayTitle(for session: RemoteConversationSessionDto) -> String {
+        let clean = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !clean.isEmpty { return clean }
+        let modeLabel = SunboFormatters.formatHumanEnum(session.captureModeName)
+        let ts = sortTimestampMs(for: session)
+        if ts > 0 {
+            return "\(modeLabel) · \(formatTimeOrDate(ts))"
+        }
+        return modeLabel
+    }
+
+    public static func formatTimeOrDate(_ epochMs: Int64, includeTimeForOlder: Bool = false) -> String {
+        guard epochMs > 0 else { return "" }
+        let date = Date(timeIntervalSince1970: Double(epochMs) / 1000.0)
+        let cal = Calendar.current
+        if cal.isDateInToday(date) {
+            return timeFormatter.string(from: date)
+        }
+        if includeTimeForOlder {
+            return shortDateTimeFormatter.string(from: date)
+        }
+        if cal.isDateInYesterday(date) {
+            return "Yesterday, \(timeFormatter.string(from: date))"
+        }
+        return shortDateFormatter.string(from: date)
+    }
+
+    public static func matchesMode(_ session: RemoteConversationSessionDto, filterCode: String) -> Bool {
+        switch filterCode.uppercased() {
+        case "ALL", "":
+            return true
+        case "IPHONE":
+            return session.captureDeviceName.uppercased() == "IPHONE" ||
+                session.sourceDeviceId.lowercased().hasPrefix("iphone") ||
+                session.sessionId.hasPrefix("ip_")
+        default:
+            return session.captureModeName.uppercased() == filterCode.uppercased()
+        }
+    }
+
+    public static func groupByDate(_ sessions: [RemoteConversationSessionDto]) -> [SessionDateGroup] {
+        let cal = Calendar.current
+        let now = Date()
+        let startOfWeek = cal.date(byAdding: .day, value: -6, to: cal.startOfDay(for: now)) ?? now
+
+        var today: [RemoteConversationSessionDto] = []
+        var yesterday: [RemoteConversationSessionDto] = []
+        var thisWeek: [RemoteConversationSessionDto] = []
+        var earlier: [RemoteConversationSessionDto] = []
+
+        for s in sessions {
+            let ts = sortTimestampMs(for: s)
+            guard ts > 0 else {
+                earlier.append(s)
+                continue
+            }
+            let d = Date(timeIntervalSince1970: Double(ts) / 1000.0)
+            if cal.isDateInToday(d) {
+                today.append(s)
+            } else if cal.isDateInYesterday(d) {
+                yesterday.append(s)
+            } else if d >= startOfWeek {
+                thisWeek.append(s)
+            } else {
+                earlier.append(s)
+            }
+        }
+
+        var result: [SessionDateGroup] = []
+        if !today.isEmpty { result.append(SessionDateGroup(title: "Today", sessions: today)) }
+        if !yesterday.isEmpty { result.append(SessionDateGroup(title: "Yesterday", sessions: yesterday)) }
+        if !thisWeek.isEmpty { result.append(SessionDateGroup(title: "This Week", sessions: thisWeek)) }
+        if !earlier.isEmpty { result.append(SessionDateGroup(title: "Earlier", sessions: earlier)) }
+        return result
+    }
+}
+
 /// Tab 4: Vault Audio & Transcripts — full FTS5 search, remote ASR batch & per-clip triggers,
 /// on-demand encrypted L2CAP WAV streaming into 25 MB temp LRU cache, and remote audio deletion.
 public struct VaultAudioTab: View {
@@ -49,22 +155,43 @@ public struct VaultAudioTab: View {
                         }
 
                         if viewMode == 0 {
-                            let sessions = controller.snapshot.conversationSessions
-                            if sessions.isEmpty {
+                            let groupedSessions = organizedSessionGroups
+                            if groupedSessions.isEmpty {
                                 MindSurfaceCard(background: SunboPalette.surfaceMuted, borderColor: SunboPalette.borderSubtle) {
-                                    Text("No sessions synced yet. Start listening on Live or open Voice Journal.")
+                                    Text(
+                                        controller.snapshot.conversationSessions.isEmpty
+                                            ? "No sessions synced yet. Start listening on Live or open Voice Journal."
+                                            : "No sessions match the current search or mode filter."
+                                    )
                                         .font(.footnote)
                                         .foregroundStyle(SunboPalette.inkMuted)
-                                    SoftPillButton("Open Voice Journal", systemImage: "book.closed", action: onOpenJournal)
+                                    if controller.snapshot.conversationSessions.isEmpty {
+                                        SoftPillButton("Open Voice Journal", systemImage: "book.closed", action: onOpenJournal)
+                                    } else {
+                                        SoftPillButton("Reset Filters", systemImage: "arrow.counterclockwise") {
+                                            controller.audioSearchQuery = ""
+                                            controller.audioModeFilter = "ALL"
+                                        }
+                                    }
                                 }
                             } else {
-                                ForEach(sessions) { cs in
-                                    NavigationLink {
-                                        SessionDetailView(controller: controller, sessionId: cs.sessionId)
-                                    } label: {
-                                        SessionFeedRowCard(controller: controller, session: cs)
+                                ForEach(groupedSessions) { group in
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        Text("\(group.title.uppercased()) (\(group.sessions.count))")
+                                            .font(.system(size: 10.5, weight: .bold))
+                                            .tracking(0.8)
+                                            .foregroundStyle(SunboPalette.inkMuted)
+                                            .padding(.horizontal, 4)
+                                            .padding(.top, 4)
+                                        ForEach(group.sessions) { cs in
+                                            NavigationLink {
+                                                SessionDetailView(controller: controller, sessionId: cs.sessionId)
+                                            } label: {
+                                                SessionFeedRowCard(controller: controller, session: cs)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
                                     }
-                                    .buttonStyle(.plain)
                                 }
                             }
                         } else {
@@ -114,9 +241,9 @@ public struct VaultAudioTab: View {
         }
         .background(SunboPalette.canvas.ignoresSafeArea())
         .navigationTitle("Sessions")
-        .navigationBarTitleDisplayMode(.inline)
+        .sunboInlineNavigationBar()
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .sunboTrailing) {
                 HStack(spacing: 12) {
                     NavigationLink {
                         TranscriptChatTimelineView(controller: controller)
@@ -149,6 +276,33 @@ public struct VaultAudioTab: View {
         } message: {
             Text("This permanently deletes the encrypted WAV file on your Sovereign Vault while preserving the transcript and extracted 2nd Mind memories.")
         }
+    }
+
+    private var organizedSessionGroups: [SessionDateGroup] {
+        let q = controller.audioSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let modeFilter = controller.audioModeFilter
+        let summariesBySession = Dictionary(grouping: controller.snapshot.summaries, by: { $0.sessionId })
+        let segmentsBySession = Dictionary(grouping: controller.snapshot.segmentsWithTranscripts, by: { $0.segment.sessionId })
+
+        let filtered = controller.snapshot.conversationSessions.filter { sess in
+            guard SessionOrganizer.matchesMode(sess, filterCode: modeFilter) else { return false }
+            guard !q.isEmpty else { return true }
+            if sess.title.lowercased().contains(q) || sess.captureModeName.lowercased().contains(q) {
+                return true
+            }
+            if let sums = summariesBySession[sess.sessionId],
+               sums.contains(where: { $0.tldr.lowercased().contains(q) || $0.markdownBody.lowercased().contains(q) }) {
+                return true
+            }
+            if let segs = segmentsBySession[sess.sessionId],
+               segs.contains(where: { $0.transcript?.text.lowercased().contains(q) == true }) {
+                return true
+            }
+            return false
+        }
+        .sorted { SessionOrganizer.sortTimestampMs(for: $0) > SessionOrganizer.sortTimestampMs(for: $1) }
+
+        return SessionOrganizer.groupByDate(filtered)
     }
 
     private var searchAndFilterHeader: some View {
@@ -355,6 +509,11 @@ private struct SessionFeedRowCard: View {
         let allShredded = !segs.isEmpty && segs.allSatisfy { $0.segment.audioDeleted }
         let summary = controller.snapshot.summaries.first { $0.sessionId == session.sessionId }
         let actionCount = controller.snapshot.commitments.filter { $0.sessionId == session.sessionId }.count
+        let ts = SessionOrganizer.sortTimestampMs(for: session)
+        let metaParts = [
+            SessionOrganizer.formatTimeOrDate(ts, includeTimeForOlder: true),
+            segs.isEmpty ? nil : "\(segs.count) clip\(segs.count == 1 ? "" : "s")"
+        ].compactMap { $0?.isEmpty == false ? $0 : nil }
 
         MindSurfaceCard(padding: 14) {
             HStack(spacing: 8) {
@@ -367,10 +526,15 @@ private struct SessionFeedRowCard: View {
                     StatusPill("\(actionCount) Action(s)", fg: SunboPalette.amber, bg: SunboPalette.amberSoft)
                 }
             }
-            Text(session.title.isEmpty ? "Session \(SunboFormatters.formatTimestampShort(session.createdAtMs))" : session.title)
+            Text(SessionOrganizer.displayTitle(for: session))
                 .font(.subheadline.weight(.bold))
                 .foregroundStyle(SunboPalette.inkPrimary)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            if !metaParts.isEmpty {
+                Text(metaParts.joined(separator: " · "))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(SunboPalette.inkMuted)
+            }
             if let tldr = summary?.tldr, !tldr.isEmpty {
                 Text(tldr)
                     .font(.caption)

@@ -22,15 +22,21 @@ public struct SovereignPairingScreen: View {
                     } else {
                         bluetoothStatusBanner
                         discoveryCard
+                        #if os(iOS)
                         offlineCaptureBeforePairingCard
+                        #endif
                         howToPairCard
                     }
                 }
                 .padding(.horizontal, 18)
-                .padding(.vertical, 16)
+                .padding(.vertical, 20)
+                #if os(macOS)
+                .frame(maxWidth: 680, alignment: .leading)
+                .frame(maxWidth: .infinity)
+                #endif
             }
             .background(SunboPalette.canvas.ignoresSafeArea())
-            .navigationBarTitleDisplayMode(.inline)
+            .sunboInlineNavigationBar()
             .onAppear {
                 if controller.bluetoothState == .poweredOn &&
                     !controller.isScanning &&
@@ -49,17 +55,28 @@ public struct SovereignPairingScreen: View {
 
     private var heroHeader: some View {
         VStack(alignment: .leading, spacing: 10) {
+            #if os(macOS)
+            StarEyebrowBadge("Sunbo • Mac Companion")
+            #else
             StarEyebrowBadge("Sunbo • iPhone Primary Companion")
+            #endif
 
             Text("Connect to your\nSovereign Vault")
-                .font(.largeTitle.weight(.bold))
+                .sunboHeadlineLarge()
                 .foregroundStyle(SunboPalette.inkPrimary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            Text("Ambient & Meeting capture, offline ASR, extraction, and on-device LLM AI stay private on Android. Executive Voice Journal & Quick Capture record natively on iPhone and sync securely over Bluetooth.")
-                .font(.subheadline)
+            #if os(macOS)
+            Text("Ambient & Meeting capture, offline ASR, extraction, and on-device LLM AI stay private on your Android Sovereign Vault. This Mac stays connected over encrypted local Bluetooth with native notifications and reminders.")
+                .sunboBodyMedium()
                 .foregroundStyle(SunboPalette.inkSecondary)
                 .fixedSize(horizontal: false, vertical: true)
+            #else
+            Text("Ambient & Meeting capture, offline ASR, extraction, and on-device LLM AI stay private on Android. Executive Voice Journal & Quick Capture record natively on iPhone and sync securely over Bluetooth.")
+                .sunboBodyMedium()
+                .foregroundStyle(SunboPalette.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            #endif
         }
         .padding(.top, 4)
     }
@@ -92,13 +109,27 @@ public struct SovereignPairingScreen: View {
                         Text("Bluetooth Permission Needed")
                             .font(.subheadline.weight(.bold))
                             .foregroundStyle(SunboPalette.inkPrimary)
+                        #if os(macOS)
+                        Text("Allow Sunbo to use Bluetooth in System Settings → Privacy & Security → Bluetooth to link with your Sovereign Vault.")
+                            .sunboBodyMedium()
+                            .foregroundStyle(SunboPalette.inkSecondary)
+                        Button {
+                            SunboSystemSettings.openBluetoothSettings()
+                        } label: {
+                            Label("Open System Settings", systemImage: "gear")
+                                .font(SunboTypography.labelMedium.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(SunboPalette.heroCoral, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        #else
                         Text("Allow Sunbo to use Bluetooth in iOS Settings → Sunbo to link with your Sovereign Vault.")
                             .font(.caption)
                             .foregroundStyle(SunboPalette.inkSecondary)
                         Button {
-                            if let url = URL(string: UIApplication.openSettingsURLString) {
-                                UIApplication.shared.open(url)
-                            }
+                            SunboSystemSettings.openBluetoothSettings()
                         } label: {
                             Label("Open iOS Settings", systemImage: "gear")
                                 .font(.caption.weight(.semibold))
@@ -108,6 +139,7 @@ public struct SovereignPairingScreen: View {
                                 .background(SunboPalette.heroCoral, in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        #endif
                     }
                 }
             }
@@ -148,7 +180,7 @@ public struct SovereignPairingScreen: View {
                 SoftPillButton(
                     controller.isScanning ? "Stop Scan" : "Scan for Vault",
                     systemImage: controller.isScanning ? "stop.fill" : "dot.radiowaves.left.and.right",
-                    fg: .white,
+                    fg: controller.isScanning ? SunboPalette.onInkPrimary : .white,
                     bg: controller.isScanning ? SunboPalette.inkPrimary : SunboPalette.heroCoral,
                     border: nil,
                     fullWidth: true,
@@ -289,9 +321,15 @@ public struct SovereignPairingScreen: View {
                 .background(SunboPalette.emeraldSoft)
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
 
-            Text("ECDH P-256 + HKDF-SHA256 Master Key will be stored strictly in this iPhone's hardware Keychain (never synced to iCloud).")
-                .font(.caption)
+            #if os(macOS)
+            Text("ECDH P-256 + HKDF-SHA256 Master Key will be stored strictly in this Mac's hardware Keychain (never synced to iCloud).")
+                .font(SunboTypography.labelMedium)
                 .foregroundStyle(SunboPalette.inkSecondary)
+            #else
+            Text("ECDH P-256 + HKDF-SHA256 Master Key will be stored strictly in this iPhone's hardware Keychain (never synced to iCloud).")
+                .font(SunboTypography.labelMedium)
+                .foregroundStyle(SunboPalette.inkSecondary)
+            #endif
 
             HStack(spacing: 10) {
                 SoftPillButton("Cancel", fg: SunboPalette.inkSecondary, bg: SunboPalette.tonalPill, fullWidth: true) {
@@ -313,7 +351,7 @@ public struct SovereignPairingScreen: View {
             VStack(alignment: .leading, spacing: 10) {
                 stepRow(number: "1", text: "On your Android phone running Sunbo in Sovereign Vault role, open Settings → Remote Primary Bluetooth.")
                 stepRow(number: "2", text: "Enable Remote Control Host and tap Open Pairing Window (3 min).")
-                stepRow(number: "3", text: "Tap Scan for Vault above, select your Sovereign Vault, and confirm the matching 6-digit code on both phones.")
+                stepRow(number: "3", text: "Tap Scan for Vault above, select your Sovereign Vault, and confirm the matching 6-digit code on both devices.")
             }
 
             Divider()
@@ -322,9 +360,15 @@ public struct SovereignPairingScreen: View {
                 Image(systemName: "lock.fill")
                     .font(.caption)
                     .foregroundStyle(SunboPalette.emerald)
-                Text("100% Local Encrypted Bluetooth • Zero Cloud Servers • Offline iPhone Voice Notes Queued Locally")
-                    .font(.caption2.weight(.medium))
+                #if os(macOS)
+                Text("100% Local Encrypted Bluetooth • Zero Cloud Servers • Zero iCloud Sync")
+                    .font(SunboTypography.labelSmall)
                     .foregroundStyle(SunboPalette.inkMuted)
+                #else
+                Text("100% Local Encrypted Bluetooth • Zero Cloud Servers • Offline iPhone Voice Notes Queued Locally")
+                    .font(SunboTypography.labelSmall)
+                    .foregroundStyle(SunboPalette.inkMuted)
+                #endif
             }
         }
     }

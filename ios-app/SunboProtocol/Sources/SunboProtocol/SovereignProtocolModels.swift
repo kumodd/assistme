@@ -351,6 +351,10 @@ public struct SovereignLiveStatusPayload: Codable, Sendable, Equatable {
     public let thermalPaused: Bool
     public let activeSessionBookmarkCount: Int
     public let pipelineQueueItems: [RemotePipelineQueueItemDto]
+    public let textModelLoaded: Bool
+    public let loadedTextModelId: String?
+    public let asrModelLoaded: Bool
+    public let embeddingModelLoaded: Bool
 
     public init(
         captureStateName: String,
@@ -410,7 +414,11 @@ public struct SovereignLiveStatusPayload: Codable, Sendable, Equatable {
         estimatedQueueSecondsRemaining: Int = 0,
         thermalPaused: Bool = false,
         activeSessionBookmarkCount: Int = 0,
-        pipelineQueueItems: [RemotePipelineQueueItemDto] = []
+        pipelineQueueItems: [RemotePipelineQueueItemDto] = [],
+        textModelLoaded: Bool = false,
+        loadedTextModelId: String? = nil,
+        asrModelLoaded: Bool = false,
+        embeddingModelLoaded: Bool = false
     ) {
         self.captureStateName = captureStateName
         self.sessionId = sessionId
@@ -470,6 +478,10 @@ public struct SovereignLiveStatusPayload: Codable, Sendable, Equatable {
         self.thermalPaused = thermalPaused
         self.activeSessionBookmarkCount = activeSessionBookmarkCount
         self.pipelineQueueItems = pipelineQueueItems
+        self.textModelLoaded = textModelLoaded
+        self.loadedTextModelId = loadedTextModelId
+        self.asrModelLoaded = asrModelLoaded
+        self.embeddingModelLoaded = embeddingModelLoaded
     }
 
     public init(from decoder: Decoder) throws {
@@ -532,6 +544,10 @@ public struct SovereignLiveStatusPayload: Codable, Sendable, Equatable {
         self.thermalPaused = try c.decodeIfPresent(Bool.self, forKey: .thermalPaused) ?? false
         self.activeSessionBookmarkCount = try c.decodeIfPresent(Int.self, forKey: .activeSessionBookmarkCount) ?? 0
         self.pipelineQueueItems = try c.decodeIfPresent([RemotePipelineQueueItemDto].self, forKey: .pipelineQueueItems) ?? []
+        self.textModelLoaded = try c.decodeIfPresent(Bool.self, forKey: .textModelLoaded) ?? false
+        self.loadedTextModelId = try c.decodeIfPresent(String.self, forKey: .loadedTextModelId)
+        self.asrModelLoaded = try c.decodeIfPresent(Bool.self, forKey: .asrModelLoaded) ?? false
+        self.embeddingModelLoaded = try c.decodeIfPresent(Bool.self, forKey: .embeddingModelLoaded) ?? false
     }
 
     public var isListening: Bool {
@@ -605,6 +621,10 @@ public struct SovereignLiveStatusPayload: Codable, Sendable, Equatable {
             && thermalPaused == other.thermalPaused
             && activeSessionBookmarkCount == other.activeSessionBookmarkCount
             && pipelineQueueItems == other.pipelineQueueItems
+            && textModelLoaded == other.textModelLoaded
+            && loadedTextModelId == other.loadedTextModelId
+            && asrModelLoaded == other.asrModelLoaded
+            && embeddingModelLoaded == other.embeddingModelLoaded
     }
 }
 
@@ -709,6 +729,8 @@ public struct SovereignAskRequestPayload: Codable, Sendable, Equatable {
     public let toolPolicyMode: String?
     public let thinkingBudget: Int?
     public let preferredModelId: String?
+    public let generalChatMode: Bool
+    public let attachedDocumentsContext: String?
 
     public init(
         queryId: String,
@@ -718,7 +740,9 @@ public struct SovereignAskRequestPayload: Codable, Sendable, Equatable {
         customSystemPrompt: String? = nil,
         toolPolicyMode: String? = nil,
         thinkingBudget: Int? = nil,
-        preferredModelId: String? = nil
+        preferredModelId: String? = nil,
+        generalChatMode: Bool = false,
+        attachedDocumentsContext: String? = nil
     ) {
         self.queryId = queryId
         self.question = question
@@ -728,6 +752,8 @@ public struct SovereignAskRequestPayload: Codable, Sendable, Equatable {
         self.toolPolicyMode = toolPolicyMode
         self.thinkingBudget = thinkingBudget
         self.preferredModelId = preferredModelId
+        self.generalChatMode = generalChatMode
+        self.attachedDocumentsContext = attachedDocumentsContext
     }
 
     public init(from decoder: Decoder) throws {
@@ -740,6 +766,8 @@ public struct SovereignAskRequestPayload: Codable, Sendable, Equatable {
         self.toolPolicyMode = try c.decodeIfPresent(String.self, forKey: .toolPolicyMode)
         self.thinkingBudget = try c.decodeIfPresent(Int.self, forKey: .thinkingBudget)
         self.preferredModelId = try c.decodeIfPresent(String.self, forKey: .preferredModelId)
+        self.generalChatMode = try c.decodeIfPresent(Bool.self, forKey: .generalChatMode) ?? false
+        self.attachedDocumentsContext = try c.decodeIfPresent(String.self, forKey: .attachedDocumentsContext)
     }
 }
 

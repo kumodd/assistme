@@ -36,6 +36,7 @@ public struct RootShellView: View {
     @State private var namedMeetingTitle = ""
     @State private var activeSourcesTurn: AskAnswerState?
     @State private var evidenceTarget: EvidenceLookupTarget?
+    @State private var showDocFileImporter = false
 
     public init(controller: RemoteSovereignController) {
         self.controller = controller
@@ -67,7 +68,7 @@ public struct RootShellView: View {
             NavigationStack {
                 VaultSettingsTab(controller: controller)
                     .toolbar {
-                        ToolbarItem(placement: .topBarLeading) {
+                        ToolbarItem(placement: .sunboLeading) {
                             Button("Done") { showSettingsSheet = false }
                                 .font(.subheadline.weight(.semibold))
                         }
@@ -197,6 +198,19 @@ public struct RootShellView: View {
         .onChange(of: controller.prefillAskQuestion) { _, _ in
             consumePrefillIfNeeded()
         }
+        .fileImporter(
+            isPresented: $showDocFileImporter,
+            allowedContentTypes: AttachedDocumentExtractor.supportedContentTypes,
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .success(let urls):
+                controller.activeChatMode = .general
+                controller.attachGeneralDocuments(urls: urls)
+            case .failure(let err):
+                controller.showNotice("Could not open document: \(err.localizedDescription)")
+            }
+        }
     }
 
     // MARK: - Main Single-Screen ChatGPT Shell
@@ -206,16 +220,83 @@ public struct RootShellView: View {
             NavigationStack(path: $navPath) {
                 VStack(spacing: 0) {
                     chatTopBar
+                    VaultModelStationStrip(controller: controller) {
+                        showSettingsSheet = true
+                    }
                     BackgroundOperationsBanner(controller: controller) {
                         showSettingsSheet = true
                     }
+                    HStack(spacing: 6) {
+                        ForEach(RemoteSovereignController.CompanionChatMode.allCases, id: \.self) { mode in
+                            let selected = controller.activeChatMode == mode
+                            Button {
+                                controller.activeChatMode = mode
+                            } label: {
+                                Label(
+                                    mode == .vault ? "Vault Chat" : "General & Docs",
+                                    systemImage: mode == .vault ? "shield" : "doc.text"
+                                )
+                                .font(SunboTypography.labelSmall.weight(.semibold))
+                                .foregroundStyle(selected ? .white : SunboPalette.inkSecondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(selected ? (mode == .general ? SunboPalette.violetAi : SunboPalette.linkBlue) : SunboPalette.tonalPill, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Spacer()
+                        if controller.activeChatMode == .general {
+                            Button {
+                                showDocFileImporter = true
+                            } label: {
+                                Label(
+                                    controller.generalAttachedDocuments.isEmpty ? "Attach Doc" : "\(controller.generalAttachedDocuments.count) Doc(s)",
+                                    systemImage: "paperclip"
+                                )
+                                .font(SunboTypography.labelSmall.weight(.semibold))
+                                .foregroundStyle(SunboPalette.violetAi)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(SunboPalette.violetAiSoft, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
                     chatScrollCanvas
+                    if controller.activeChatMode == .general && !controller.generalAttachedDocuments.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(controller.generalAttachedDocuments) { doc in
+                                    HStack(spacing: 4) {
+                                        Text(doc.fileName)
+                                            .font(SunboTypography.labelSmall)
+                                            .lineLimit(1)
+                                        Button {
+                                            controller.removeGeneralDocument(id: doc.id)
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .font(.caption2)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    .foregroundStyle(SunboPalette.violetAi)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(SunboPalette.violetAiSoft, in: Capsule())
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 4)
+                        }
+                    }
                     activeCaptureOrPipelineStrip
                     activeChatContextBar
                     chatComposerBar
                 }
                 .background(SunboPalette.canvas.ignoresSafeArea())
-                .toolbar(.hidden, for: .navigationBar)
+                .sunboHiddenNavigationBar()
                 .navigationDestination(for: SunboRoute.self) { route in
                     switch route {
                     case .sessions:
@@ -324,13 +405,13 @@ public struct RootShellView: View {
             } label: {
                 HStack(spacing: 6) {
                     Text("Sunbo")
-                        .font(.headline.weight(.semibold))
+                        .font(SunboTypography.titleMedium.weight(.semibold))
                         .foregroundStyle(SunboPalette.inkPrimary)
                     Circle()
                         .fill(statusDotColor)
                         .frame(width: 7, height: 7)
                     Text(shortLinkWord)
-                        .font(.caption.weight(.medium))
+                        .font(SunboTypography.labelMedium.weight(.medium))
                         .foregroundStyle(SunboPalette.inkMuted)
                 }
                 .padding(.horizontal, 12)
@@ -413,8 +494,12 @@ public struct RootShellView: View {
 
     // MARK: - Chat Canvas
 
+    private var activeDisplayedTurns: [AskAnswerState] {
+        controller.activeChatMode == .general ? controller.generalChatTurns : controller.askSessionTurns
+    }
+
     private var hasActiveThread: Bool {
-        !controller.askSessionTurns.isEmpty ||
+        !activeDisplayedTurns.isEmpty ||
         controller.isAskingRemote ||
         controller.askPartialInterrupted ||
         controller.liveAskActivity.phase == .failed ||
@@ -426,13 +511,31 @@ public struct RootShellView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
                     if !hasActiveThread {
-                        emptyChatWelcomeState
+                        if controller.activeChatMode == .general {
+                            VStack(spacing: 12) {
+                                StatusPill("General & Docs • Isolated from Meetings", fg: SunboPalette.violetAi, bg: SunboPalette.violetAiSoft, systemImage: "lock.doc")
+                                Text("Ask anything or attach PDFs & docs")
+                                    .font(SunboTypography.titleLarge)
+                                    .foregroundStyle(SunboPalette.inkPrimary)
+                                Text("Uses your local Vault Text model without mixing into meeting notes or tasks.")
+                                    .font(SunboTypography.bodySmall)
+                                    .foregroundStyle(SunboPalette.inkSecondary)
+                                    .multilineTextAlignment(.center)
+                                SoftPillButton("Attach PDF, TXT, MD, CSV…", systemImage: "paperclip", fg: .white, bg: SunboPalette.violetAi, border: nil) {
+                                    showDocFileImporter = true
+                                }
+                            }
+                            .padding(.top, 42)
+                            .frame(maxWidth: .infinity)
+                        } else {
+                            emptyChatWelcomeState
+                        }
                     } else {
-                        ForEach(controller.askSessionTurns) { turn in
+                        ForEach(activeDisplayedTurns) { turn in
                             userBubble(turn.question)
                             assistantTurnView(
                                 turn,
-                                isLastTurn: turn.queryId == controller.askSessionTurns.last?.queryId && !controller.isAskingRemote
+                                isLastTurn: turn.queryId == activeDisplayedTurns.last?.queryId && !controller.isAskingRemote
                             )
                         }
 
@@ -1105,7 +1208,7 @@ public struct RootShellView: View {
                 Button(action: submitCurrentComposer) {
                     Image(systemName: "arrow.up")
                         .font(.subheadline.weight(.bold))
-                        .foregroundStyle(SunboPalette.canvas)
+                        .foregroundStyle(controller.isReady ? SunboPalette.onInkPrimary : .white)
                         .frame(width: 34, height: 34)
                         .background(controller.isReady ? SunboPalette.inkPrimary : SunboPalette.inkMuted.opacity(0.45), in: Circle())
                 }
@@ -1148,7 +1251,7 @@ public struct RootShellView: View {
                 } label: {
                     Image(systemName: controller.isAndroidSessionActive ? "waveform" : "mic.fill")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(controller.isAndroidSessionActive ? .white : SunboPalette.canvas)
+                        .foregroundStyle(controller.isAndroidSessionActive ? .white : SunboPalette.onInkPrimary)
                         .frame(width: 34, height: 34)
                         .background(controller.isAndroidSessionActive ? SunboPalette.emerald : SunboPalette.inkPrimary, in: Circle())
                 }
@@ -1436,7 +1539,7 @@ public struct RootShellView: View {
     }
 }
 
-private struct ChatAnswerSourcesSheet: View {
+struct ChatAnswerSourcesSheet: View {
     @Environment(\.dismiss) private var dismiss
     let controller: RemoteSovereignController
     let turn: AskAnswerState
@@ -1501,9 +1604,9 @@ private struct ChatAnswerSourcesSheet: View {
                 }
             }
             .navigationTitle("Sources (\(turn.citedSources.count))")
-            .navigationBarTitleDisplayMode(.inline)
+            .sunboInlineNavigationBar()
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .sunboLeading) {
                     Button("Close") { dismiss() }
                 }
             }
@@ -1511,7 +1614,7 @@ private struct ChatAnswerSourcesSheet: View {
     }
 }
 
-private struct RootToastBannerHost: View {
+struct RootToastBannerHost: View {
     @Bindable var controller: RemoteSovereignController
 
     var body: some View {
@@ -1538,7 +1641,7 @@ private struct RootToastBannerHost: View {
                     } label: {
                         Image(systemName: "xmark")
                             .font(.caption.weight(.bold))
-                            .foregroundStyle(SunboPalette.canvas.opacity(0.75))
+                            .foregroundStyle(SunboPalette.onInkPrimary.opacity(0.75))
                     }
                     .buttonStyle(.plain)
                 }
@@ -1556,7 +1659,7 @@ private struct RootToastBannerHost: View {
     }
 }
 
-private struct ChatFaqAndToolsSheet: View {
+struct ChatFaqAndToolsSheet: View {
     @Environment(\.dismiss) private var dismiss
     let controller: RemoteSovereignController
     let onRunPrompt: (String, String?) -> Void
@@ -1706,9 +1809,9 @@ private struct ChatFaqAndToolsSheet: View {
                 }
             }
             .navigationTitle("Prompts & Built-in Tools")
-            .navigationBarTitleDisplayMode(.inline)
+            .sunboInlineNavigationBar()
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .sunboLeading) {
                     Button("Close") { dismiss() }
                 }
             }
@@ -1733,7 +1836,7 @@ private struct ChatFaqAndToolsSheet: View {
     }
 }
 
-private struct ChatQuickTaskSheet: View {
+struct ChatQuickTaskSheet: View {
     @Environment(\.dismiss) private var dismiss
     let onSave: (String, String, String?, Int) -> Void
 
@@ -1783,7 +1886,7 @@ private struct ChatQuickTaskSheet: View {
                 }
             }
             .navigationTitle("Quick Task & Reminder")
-            .navigationBarTitleDisplayMode(.inline)
+            .sunboInlineNavigationBar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
@@ -1804,7 +1907,7 @@ private struct ChatQuickTaskSheet: View {
     }
 }
 
-private struct ChatSessionScopeSheet: View {
+struct ChatSessionScopeSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var controller: RemoteSovereignController
 
@@ -1848,9 +1951,9 @@ private struct ChatSessionScopeSheet: View {
             }
             .searchable(text: $searchText, prompt: "Filter meetings, journals, notes…")
             .navigationTitle("Chat Knowledge Scope")
-            .navigationBarTitleDisplayMode(.inline)
+            .sunboInlineNavigationBar()
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .sunboLeading) {
                     Button("Close") { dismiss() }
                 }
             }
@@ -1895,7 +1998,7 @@ private struct ChatSessionScopeSheet: View {
     }
 }
 
-private struct ChatRenameSpeakerSheet: View {
+struct ChatRenameSpeakerSheet: View {
     @Environment(\.dismiss) private var dismiss
     let controller: RemoteSovereignController
 
@@ -1957,7 +2060,7 @@ private struct ChatRenameSpeakerSheet: View {
                 }
             }
             .navigationTitle("Cascade Speaker Rename")
-            .navigationBarTitleDisplayMode(.inline)
+            .sunboInlineNavigationBar()
             .onAppear {
                 if selectedSessionId.isEmpty {
                     selectedSessionId = controller.activeChatSessionId

@@ -59,7 +59,7 @@ public struct LiveControlTab: View {
                 await controller.syncDeltaNow(forceFull: false)
                 await controller.refreshLiveStatus()
             }
-            .navigationBarTitleDisplayMode(.inline)
+            .sunboInlineNavigationBar()
             .sheet(isPresented: Binding(
                 get: { executiveSheetSegment != nil },
                 set: { if !$0 { executiveSheetSegment = nil } }

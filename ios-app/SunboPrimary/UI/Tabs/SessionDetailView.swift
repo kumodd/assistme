@@ -119,9 +119,9 @@ public struct SessionDetailView: View {
         }
         .background(SunboPalette.canvas.ignoresSafeArea())
         .navigationTitle(displayTitle)
-        .navigationBarTitleDisplayMode(.inline)
+        .sunboInlineNavigationBar()
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .sunboTrailing) {
                 HStack(spacing: 12) {
                     NavigationLink {
                         TranscriptChatTimelineView(controller: controller, initialSessionId: sessionId)

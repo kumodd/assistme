@@ -27,6 +27,15 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 @Serializable
+data class PairedCompanionRecord(
+    val clientDeviceId: String,
+    val clientName: String,
+    val clientAddress: String? = null,
+    val masterKeyBase64: String,
+    val pairedAtMs: Long
+)
+
+@Serializable
 data class SovereignBleKeyBundle(
     val serverDeviceId: String,
     val serverDeviceName: String,
@@ -34,7 +43,8 @@ data class SovereignBleKeyBundle(
     val pairedClientName: String? = null,
     val pairedClientAddress: String? = null,
     val masterKeyBase64: String? = null,
-    val pairedAtMs: Long? = null
+    val pairedAtMs: Long? = null,
+    val pairedClients: List<PairedCompanionRecord> = emptyList()
 )
 
 data class PendingSovereignPairing(
@@ -52,9 +62,10 @@ data class SovereignBlePairingUiState(
     val pairedClientDeviceId: String? = null,
     val pairedClientName: String? = null,
     val pairedClientAddress: String? = null,
+    val pairedClients: List<PairedCompanionRecord> = emptyList(),
     val pendingPairing: PendingSovereignPairing? = null
 ) {
-    val isPaired: Boolean get() = !pairedClientDeviceId.isNullOrBlank()
+    val isPaired: Boolean get() = pairedClients.isNotEmpty() || !pairedClientDeviceId.isNullOrBlank()
 }
 
 /**
@@ -138,12 +149,25 @@ class SovereignBleCredentialsStore @Inject constructor(
         val approved = synchronized(lock) {
             val pending = pendingPairing ?: return null
             val current = getOrCreateIdentity()
+            val nowMs = System.currentTimeMillis()
+            val encodedKey = Base64.encodeToString(pending.derivedMasterKey, Base64.NO_WRAP)
+            val updatedClients = upsertPairedClient(
+                bundle = current,
+                record = PairedCompanionRecord(
+                    clientDeviceId = pending.clientDeviceId,
+                    clientName = pending.clientDeviceName,
+                    clientAddress = clientAddressOverride ?: pending.clientAddress,
+                    masterKeyBase64 = encodedKey,
+                    pairedAtMs = nowMs
+                )
+            )
             val updated = current.copy(
                 pairedClientDeviceId = pending.clientDeviceId,
                 pairedClientName = pending.clientDeviceName,
                 pairedClientAddress = clientAddressOverride ?: pending.clientAddress,
-                masterKeyBase64 = Base64.encodeToString(pending.derivedMasterKey, Base64.NO_WRAP),
-                pairedAtMs = System.currentTimeMillis()
+                masterKeyBase64 = encodedKey,
+                pairedAtMs = nowMs,
+                pairedClients = updatedClients
             )
             saveToDisk(updated)
             cached = updated
@@ -168,8 +192,14 @@ class SovereignBleCredentialsStore @Inject constructor(
 
     fun getMasterKey(clientDeviceId: String): ByteArray? = synchronized(lock) {
         val current = getOrCreateIdentity()
-        if (current.pairedClientDeviceId != clientDeviceId) return null
-        current.masterKeyBase64?.let { Base64.decode(it, Base64.NO_WRAP) }
+        val encoded = resolveMasterKeyBase64(current, clientDeviceId) ?: return null
+        Base64.decode(encoded, Base64.NO_WRAP)
+    }
+
+    fun getClientName(clientDeviceId: String): String? = synchronized(lock) {
+        val current = getOrCreateIdentity()
+        current.pairedClients.firstOrNull { it.clientDeviceId == clientDeviceId }?.clientName
+            ?: if (current.pairedClientDeviceId == clientDeviceId) current.pairedClientName else null
     }
 
     fun unpair() {
@@ -180,7 +210,8 @@ class SovereignBleCredentialsStore @Inject constructor(
                 pairedClientName = null,
                 pairedClientAddress = null,
                 masterKeyBase64 = null,
-                pairedAtMs = null
+                pairedAtMs = null,
+                pairedClients = emptyList()
             )
             saveToDisk(updated)
             cached = updated
@@ -189,9 +220,30 @@ class SovereignBleCredentialsStore @Inject constructor(
         refreshUiState()
     }
 
+    fun unpairClient(clientDeviceId: String) {
+        synchronized(lock) {
+            val current = getOrCreateIdentity()
+            val remaining = current.pairedClients.filterNot { it.clientDeviceId == clientDeviceId }
+            val stillLegacyMatch = current.pairedClientDeviceId == clientDeviceId
+            val nextPrimary = if (stillLegacyMatch) remaining.lastOrNull() else null
+            val updated = current.copy(
+                pairedClientDeviceId = if (stillLegacyMatch) nextPrimary?.clientDeviceId else current.pairedClientDeviceId,
+                pairedClientName = if (stillLegacyMatch) nextPrimary?.clientName else current.pairedClientName,
+                pairedClientAddress = if (stillLegacyMatch) nextPrimary?.clientAddress else current.pairedClientAddress,
+                masterKeyBase64 = if (stillLegacyMatch) nextPrimary?.masterKeyBase64 else current.masterKeyBase64,
+                pairedAtMs = if (stillLegacyMatch) nextPrimary?.pairedAtMs else current.pairedAtMs,
+                pairedClients = remaining
+            )
+            saveToDisk(updated)
+            cached = updated
+        }
+        refreshUiState()
+    }
+
     private fun refreshUiState() {
         val bundle = getOrCreateIdentity()
         synchronized(lock) {
+            val effectiveClients = effectivePairedClients(bundle)
             _uiState.value = SovereignBlePairingUiState(
                 serverDeviceId = bundle.serverDeviceId,
                 serverDeviceName = bundle.serverDeviceName,
@@ -199,6 +251,7 @@ class SovereignBleCredentialsStore @Inject constructor(
                 pairedClientDeviceId = bundle.pairedClientDeviceId,
                 pairedClientName = bundle.pairedClientName,
                 pairedClientAddress = bundle.pairedClientAddress,
+                pairedClients = effectiveClients,
                 pendingPairing = pendingPairing
             )
         }
@@ -256,4 +309,34 @@ class SovereignBleCredentialsStore @Inject constructor(
             }
         }.getOrNull()
     }
+}
+
+internal fun effectivePairedClients(bundle: SovereignBleKeyBundle): List<PairedCompanionRecord> {
+    if (bundle.pairedClients.isNotEmpty()) {
+        return bundle.pairedClients
+    }
+    val legacyId = bundle.pairedClientDeviceId?.takeIf { it.isNotBlank() } ?: return emptyList()
+    val legacyKey = bundle.masterKeyBase64?.takeIf { it.isNotBlank() } ?: return emptyList()
+    return listOf(
+        PairedCompanionRecord(
+            clientDeviceId = legacyId,
+            clientName = bundle.pairedClientName?.takeIf { it.isNotBlank() } ?: "Primary Phone",
+            clientAddress = bundle.pairedClientAddress,
+            masterKeyBase64 = legacyKey,
+            pairedAtMs = bundle.pairedAtMs ?: 0L
+        )
+    )
+}
+
+internal fun upsertPairedClient(
+    bundle: SovereignBleKeyBundle,
+    record: PairedCompanionRecord
+): List<PairedCompanionRecord> {
+    val existing = effectivePairedClients(bundle).filterNot { it.clientDeviceId == record.clientDeviceId }
+    return existing + record
+}
+
+internal fun resolveMasterKeyBase64(bundle: SovereignBleKeyBundle, clientDeviceId: String): String? {
+    bundle.pairedClients.firstOrNull { it.clientDeviceId == clientDeviceId }?.let { return it.masterKeyBase64 }
+    return if (bundle.pairedClientDeviceId == clientDeviceId) bundle.masterKeyBase64 else null
 }

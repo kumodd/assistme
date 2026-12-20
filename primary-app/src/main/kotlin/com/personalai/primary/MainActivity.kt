@@ -825,6 +825,8 @@ private fun SovereignVaultHost(
         onRefreshLocalAiRuntime = viewModel::refreshLocalAiAndResumeQueue,
         onReleaseTransientAiModels = viewModel::releaseTransientAiModels,
         onRunNightDeepBriefNow = viewModel::runNightDeepBriefNow,
+        onLoadModel = viewModel::loadModelFromHome,
+        onUnloadModel = viewModel::unloadModelFromHome,
         onOpenModelManager = { activeToolOverlay = "MODEL_MANAGER" },
         onOpenBenchmarkLab = { activeToolOverlay = "BENCHMARK_LAB" },
         onRunPendingAsrNow = viewModel::runPendingAsrNow,

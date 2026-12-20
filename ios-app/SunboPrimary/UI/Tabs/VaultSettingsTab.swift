@@ -76,13 +76,20 @@ public struct VaultSettingsTab: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     VStack(alignment: .leading, spacing: 4) {
+                        #if os(macOS)
+                        StarEyebrowBadge("Mac Companion Settings")
+                        #else
                         StarEyebrowBadge("Primary Companion Settings")
+                        #endif
                         Text("Vault & Link")
-                            .font(.largeTitle.weight(.bold))
+                            .sunboHeadlineMedium()
                             .foregroundStyle(SunboPalette.inkPrimary)
                     }
 
                     pairedVaultCard
+                    #if os(iOS)
+                    notificationsPermissionCard
+                    #endif
                     aiPromptAndToolsStudioCard
                     if let st = controller.liveStatus {
                         privacyKillSwitchCard(st)
@@ -105,9 +112,12 @@ public struct VaultSettingsTab: View {
                 .padding(.bottom, 32)
             }
             .background(SunboPalette.canvas.ignoresSafeArea())
-            .navigationBarTitleDisplayMode(.inline)
+            .sunboInlineNavigationBar()
             .onAppear {
                 syncSlidersFromLiveStatus()
+                #if os(iOS)
+                controller.refreshNotificationPermissionStatus(resyncRemindersIfAuthorized: false)
+                #endif
                 if !initializedPromptDraft {
                     customPromptDraft = controller.keyBundle.effectiveCustomPromptInstructions
                     initializedPromptDraft = true
@@ -137,12 +147,16 @@ public struct VaultSettingsTab: View {
                 )
             }
             .alert("Unpair Sovereign Vault?", isPresented: $showUnpairConfirmation) {
-                Button("Unpair & Clear iPhone Mirror", role: .destructive) {
+                Button("Unpair & Clear Local Mirror", role: .destructive) {
                     controller.unpairVault()
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
+                #if os(macOS)
+                Text("This removes the Bluetooth pairing key from this Mac's Keychain and wipes the local mirror cache. Your data on the Android Sovereign Vault remains untouched.")
+                #else
                 Text("This removes the Bluetooth pairing key from this iPhone's Keychain and wipes the local mirror cache. Your data on the Android Sovereign Vault remains untouched.")
+                #endif
             }
         }
     }
@@ -227,6 +241,68 @@ public struct VaultSettingsTab: View {
             }
         }
     }
+
+    #if os(iOS)
+    private var notificationsPermissionCard: some View {
+        let guidance = controller.notificationPermissionGuidance
+        let badgeFg: Color
+        let badgeBg: Color
+        switch guidance.state {
+        case .authorized:
+            badgeFg = guidance.bannersDisabled ? SunboPalette.amber : SunboPalette.emerald
+            badgeBg = guidance.bannersDisabled ? SunboPalette.amberSoft : SunboPalette.emeraldSoft
+        case .provisional, .ephemeral:
+            badgeFg = SunboPalette.amber
+            badgeBg = SunboPalette.amberSoft
+        case .denied:
+            badgeFg = SunboPalette.coralAlert
+            badgeBg = SunboPalette.heroCoralSoft
+        case .notDetermined, .unavailable:
+            badgeFg = SunboPalette.amber
+            badgeBg = SunboPalette.amberSoft
+        }
+
+        return MindSurfaceCard {
+            HStack(alignment: .top) {
+                GallerySectionLabel(
+                    "Notifications & Reminders",
+                    subtitle: "On-device meeting task & commitment alerts"
+                )
+                Spacer()
+                StatusPill(guidance.badgeLabel, fg: badgeFg, bg: badgeBg, dot: true)
+            }
+
+            Text(guidance.detailMessage)
+                .font(SunboTypography.bodySmall)
+                .foregroundStyle(guidance.canDeliverSystemAlerts ? SunboPalette.inkSecondary : SunboPalette.inkPrimary)
+                .lineSpacing(2)
+
+            if guidance.canDeliverSystemAlerts {
+                Text("\(controller.scheduledLocalReminderCount) upcoming reminder(s) scheduled on this iPhone.")
+                    .font(SunboTypography.labelSmall)
+                    .foregroundStyle(SunboPalette.inkMuted)
+            }
+
+            HStack(spacing: 8) {
+                if let actionLabel = guidance.primaryActionLabel, guidance.primaryAction != .none {
+                    SoftPillButton(
+                        actionLabel,
+                        systemImage: guidance.primaryAction == .requestSystemPrompt ? "bell.badge.fill" : "gear",
+                        fg: .white,
+                        bg: guidance.state == .denied ? SunboPalette.coralAlert : SunboPalette.heroCoral,
+                        border: nil,
+                        fullWidth: true
+                    ) {
+                        controller.requestOrOpenNotificationSettings()
+                    }
+                }
+                SoftPillButton("Test Alert", systemImage: "bell.and.waves.left.and.right") {
+                    controller.sendTestLocalNotification()
+                }
+            }
+        }
+    }
+    #endif
 
     private func privacyKillSwitchCard(_ st: SovereignLiveStatusPayload) -> some View {
         MindSurfaceCard(
@@ -465,9 +541,15 @@ public struct VaultSettingsTab: View {
                 SoftPillButton("Purge Expired on Vault", systemImage: "sparkles.rectangle.stack", fullWidth: true, disabled: !controller.isReady) {
                     controller.triggerPipeline(.purgeExpiredAudio)
                 }
+                #if os(macOS)
+                SoftPillButton("Clear Mac Cache", systemImage: "trash.slash", fullWidth: true) {
+                    controller.audioPlayer.clearCache()
+                }
+                #else
                 SoftPillButton("Clear iPhone Cache", systemImage: "trash.slash", fullWidth: true) {
                     controller.audioPlayer.clearCache()
                 }
+                #endif
             }
         }
     }
@@ -476,20 +558,7 @@ public struct VaultSettingsTab: View {
         MindSurfaceCard(background: SunboPalette.surface, borderColor: SunboPalette.border) {
             GallerySectionLabel("Companion Security & Storage", subtitle: "Zero iCloud Backups · Hardware Keychain")
 
-            Toggle(isOn: Binding(
-                get: { controller.keyBundle.isStealthDark },
-                set: { controller.updatePrivacyPreferences(stealthDark: $0) }
-            )) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Boardroom Stealth Dark")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(SunboPalette.inkPrimary)
-                    Text("Low-glare OLED dark surface for discreet boardroom capture.")
-                        .font(.caption)
-                        .foregroundStyle(SunboPalette.inkSecondary)
-                }
-            }
-            .tint(SunboPalette.emerald)
+            SunboThemePickerView(controller: controller)
 
             Divider()
 
@@ -517,12 +586,21 @@ public struct VaultSettingsTab: View {
                 set: { controller.updatePrivacyPreferences(faceIdLock: $0) }
             )) {
                 VStack(alignment: .leading, spacing: 2) {
+                    #if os(macOS)
+                    Text("Touch ID & Password Lock")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                    Text("Locks cached notes automatically using Touch ID or login password.")
+                        .font(.caption)
+                        .foregroundStyle(SunboPalette.inkSecondary)
+                    #else
                     Text("Face ID & Passcode Lock")
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(SunboPalette.inkPrimary)
                     Text("Blurs screen in App Switcher and locks notes automatically.")
                         .font(.caption)
                         .foregroundStyle(SunboPalette.inkSecondary)
+                    #endif
                 }
             }
             .tint(SunboPalette.emerald)
@@ -542,7 +620,7 @@ public struct VaultSettingsTab: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background(selected ? SunboPalette.linkBlue : SunboPalette.tonalPill, in: Capsule())
-                        .foregroundStyle(selected ? .white : SunboPalette.inkPrimary)
+                        .foregroundStyle(selected ? Color.white : SunboPalette.inkPrimary)
                         .buttonStyle(.plain)
                     }
                 }
@@ -581,9 +659,15 @@ public struct VaultSettingsTab: View {
 
             Divider()
 
-            Text("Bundle ID: com.personalai.sunbo • Zero IP networking (`URLSession` absent) • AES-256-GCM + HMAC-SHA256 BLE tunnel • Keychain `AfterFirstUnlockThisDeviceOnly` (never synced to iCloud).")
-                .font(.caption2)
+            #if os(macOS)
+            Text("Bundle ID: com.personalai.sunbo.mac • Zero IP networking (`URLSession` absent) • AES-256-GCM + HMAC-SHA256 BLE tunnel • Keychain `AfterFirstUnlockThisDeviceOnly` (never synced to iCloud).")
+                .font(SunboTypography.labelSmall)
                 .foregroundStyle(SunboPalette.inkMuted)
+            #else
+            Text("Bundle ID: com.personalai.sunbo • Zero IP networking (`URLSession` absent) • AES-256-GCM + HMAC-SHA256 BLE tunnel • Keychain `AfterFirstUnlockThisDeviceOnly` (never synced to iCloud).")
+                .font(SunboTypography.labelSmall)
+                .foregroundStyle(SunboPalette.inkMuted)
+            #endif
         }
     }
 
@@ -697,8 +781,8 @@ public struct VaultSettingsTab: View {
                     controller.showNotice("Saved custom AI instructions to local Keychain.")
                 } label: {
                     Label("Save Custom Instructions", systemImage: "checkmark.circle.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
+                        .font(SunboTypography.labelMedium.weight(.semibold))
+                        .foregroundStyle(SunboPalette.onInkPrimary)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 9)
                         .background(SunboPalette.inkPrimary, in: Capsule())
@@ -885,7 +969,7 @@ private struct CustomToolPromptEditorSheet: View {
                 }
             }
             .navigationTitle(existing == nil ? "New Tool Prompt" : "Edit Tool Prompt")
-            .navigationBarTitleDisplayMode(.inline)
+            .sunboInlineNavigationBar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
@@ -993,9 +1077,9 @@ public struct VaultModelManagerView: View {
         }
         .background(SunboPalette.canvas.ignoresSafeArea())
         .navigationTitle("Vault Models")
-        .navigationBarTitleDisplayMode(.inline)
+        .sunboInlineNavigationBar()
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .sunboTrailing) {
                 Button {
                     Task { await controller.refreshRemoteModelsState() }
                 } label: {
@@ -1112,7 +1196,7 @@ public struct VaultModelManagerView: View {
                 Form {
                     Section("Custom HTTPS URL for \(target.displayName)") {
                         TextField("https://...", text: $customUrlInput)
-                            .keyboardType(.URL)
+                            .sunboUrlKeyboard()
                             .autocorrectionDisabled()
                         Button("Start Download on Vault") {
                             controller.downloadRemoteModel(target.modelId, customUrl: customUrlInput)
@@ -1242,7 +1326,7 @@ public struct VaultModelManagerView: View {
                 }
             }
             .navigationTitle(pack.tierTitle)
-            .navigationBarTitleDisplayMode(.inline)
+            .sunboInlineNavigationBar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { showRecommendedPackSheet = false }
@@ -1280,7 +1364,7 @@ public struct VaultModelManagerView: View {
                         controller.unloadAllTransientRemoteModels()
                     }
                 } else if !allRecommendedReady {
-                    SoftPillButton("Starter Pack", systemImage: "arrow.down.circle", fg: .white, bg: SunboPalette.inkPrimary, border: nil, fullWidth: false, disabled: !controller.isReady) {
+                    SoftPillButton("Starter Pack", systemImage: "arrow.down.circle", fg: SunboPalette.onInkPrimary, bg: SunboPalette.inkPrimary, border: nil, fullWidth: false, disabled: !controller.isReady) {
                         showRecommendedPackSheet = true
                     }
                 }
@@ -1315,11 +1399,11 @@ public struct VaultModelManagerView: View {
                         } else if hasReady {
                             Image(systemName: "checkmark")
                                 .font(.caption2.weight(.bold))
-                                .foregroundStyle(selected ? Color.white.opacity(0.85) : SunboPalette.emerald)
+                                .foregroundStyle(selected ? SunboPalette.onInkPrimary.opacity(0.85) : SunboPalette.emerald)
                         }
                         Text(tab.label)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(selected ? .white : SunboPalette.inkPrimary)
+                            .font(SunboTypography.labelLarge.weight(.semibold))
+                            .foregroundStyle(selected ? SunboPalette.onInkPrimary : SunboPalette.inkPrimary)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 8)
@@ -1400,7 +1484,7 @@ public struct VaultModelManagerView: View {
                     } else if item.isVirtualSharedLlm {
                         StatusPill("Shared", fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft)
                     } else if !item.isPresent {
-                        SoftPillButton("Download", systemImage: "arrow.down.circle", fg: .white, bg: SunboPalette.inkPrimary, border: nil, fullWidth: false, disabled: !controller.isReady || isBusy) {
+                        SoftPillButton("Download", systemImage: "arrow.down.circle", fg: SunboPalette.onInkPrimary, bg: SunboPalette.inkPrimary, border: nil, fullWidth: false, disabled: !controller.isReady || isBusy) {
                             controller.downloadRemoteModel(item.modelId)
                         }
                     } else if item.isLoaded {
@@ -1408,7 +1492,7 @@ public struct VaultModelManagerView: View {
                             controller.unloadRemoteModel(item.modelId, categoryName: item.categoryName)
                         }
                     } else {
-                        SoftPillButton("Load", systemImage: "play.fill", fg: .white, bg: SunboPalette.inkPrimary, border: nil, fullWidth: false, disabled: !controller.isReady || isBusy) {
+                        SoftPillButton("Load", systemImage: "play.fill", fg: SunboPalette.onInkPrimary, bg: SunboPalette.inkPrimary, border: nil, fullWidth: false, disabled: !controller.isReady || isBusy) {
                             controller.loadRemoteModel(item.modelId, categoryName: item.categoryName)
                         }
                     }

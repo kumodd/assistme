@@ -526,7 +526,16 @@ class LiteRtLmEngine(
             ?.let { "\n\n[USER CUSTOM INSTRUCTIONS]\n$it\n(Follow these formatting/style instructions strictly WITHOUT breaking factual grounding.)" }
             .orEmpty()
 
-        val systemPrompt = if (tools.isEmpty()) {
+        val systemPrompt = if (promptContext.generalChatMode) {
+            buildString {
+                appendLine("You are Sunbo, a helpful, concise, 100% offline AI assistant running locally on the user's Sovereign Vault device.")
+                appendLine("This is a separate General & Documents chat — do NOT assume or mix in meeting recordings, calendar notes, or prior tasks unless the user explicitly attached them below.")
+                appendLine("When attached document excerpts are provided as [S1], [S2], answer accurately based on them and cite [S1], [S2] inline. For general questions with no documents attached, answer directly and helpfully. Respond in the user's language.")
+                if (customBlock.isNotBlank()) {
+                    append(customBlock)
+                }
+            }.trim()
+        } else if (tools.isEmpty()) {
             buildString {
                 appendLine("You are Sunbo, an offline AI Chief of Staff. Answer concisely and accurately using ONLY the provided sources and prior turns. Never invent facts. Cite [S1], [S2] when quoting evidence. Respond in the user's language.")
                 if (contextHeaders.isNotBlank()) {

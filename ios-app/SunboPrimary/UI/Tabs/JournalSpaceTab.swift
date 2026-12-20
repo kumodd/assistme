@@ -112,7 +112,7 @@ public struct JournalSpaceTab: View {
                 await controller.syncDeltaNow(forceFull: false)
                 await controller.refreshLiveStatus()
             }
-            .navigationBarTitleDisplayMode(.inline)
+            .sunboInlineNavigationBar()
         }
     }
 
@@ -348,9 +348,7 @@ public struct JournalSpaceTab: View {
                     }
                     if !iosRecorder.micPermissionAuthorized && err.localizedCaseInsensitiveContains("permission") {
                         Button {
-                            if let url = URL(string: UIApplication.openSettingsURLString) {
-                                UIApplication.shared.open(url)
-                            }
+                            SunboSystemSettings.openMicrophoneSettings()
                         } label: {
                             Label("Open iOS Settings", systemImage: "gear")
                                 .font(.caption.weight(.semibold))
@@ -425,7 +423,7 @@ public struct JournalSpaceTab: View {
                         let sel = filterKey == key
                         SoftPillButton(
                             label,
-                            fg: sel ? .white : SunboPalette.inkSecondary,
+                            fg: sel ? SunboPalette.onInkPrimary : SunboPalette.inkSecondary,
                             bg: sel ? SunboPalette.inkPrimary : SunboPalette.surface,
                             border: sel ? nil : SunboPalette.border
                         ) {

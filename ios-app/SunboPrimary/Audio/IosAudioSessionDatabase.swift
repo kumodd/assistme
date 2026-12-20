@@ -136,13 +136,27 @@ public final class IosAudioSessionDatabase: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.personalai.sunbo.ios.audio.db")
     private var db: OpaquePointer?
 
+    private static var directoryAttributes: [FileAttributeKey: Any] {
+        #if os(iOS)
+        [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+        #else
+        [.posixPermissions: NSNumber(value: 0o700)]
+        #endif
+    }
+
+    private static var fileAttributes: [FileAttributeKey: Any] {
+        #if os(iOS)
+        [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+        #else
+        [.posixPermissions: NSNumber(value: 0o600)]
+        #endif
+    }
+
     public static func defaultRootURL() -> URL {
         let fm = FileManager.default
         let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
         let dir = base.appendingPathComponent("SunboRecordings", isDirectory: true)
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [
-            .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication
-        ])
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: Self.directoryAttributes)
         return dir
     }
 
@@ -150,9 +164,7 @@ public final class IosAudioSessionDatabase: @unchecked Sendable {
         let resolvedRoot = rootURL ?? Self.defaultRootURL()
         self.recordingsRootURL = resolvedRoot
         if !inMemory {
-            try FileManager.default.createDirectory(at: resolvedRoot, withIntermediateDirectories: true, attributes: [
-                .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication
-            ])
+            try FileManager.default.createDirectory(at: resolvedRoot, withIntermediateDirectories: true, attributes: Self.directoryAttributes)
         }
         let dbPath = inMemory ? ":memory:" : resolvedRoot.appendingPathComponent("iphone_capture_queue.sqlite").path
         var handle: OpaquePointer?
@@ -164,9 +176,7 @@ public final class IosAudioSessionDatabase: @unchecked Sendable {
         }
         self.db = handle
         if !inMemory {
-            try? FileManager.default.setAttributes([
-                .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication
-            ], ofItemAtPath: dbPath)
+            try? FileManager.default.setAttributes(Self.fileAttributes, ofItemAtPath: dbPath)
         }
         try exec("""
         PRAGMA journal_mode=WAL;
@@ -229,13 +239,9 @@ public final class IosAudioSessionDatabase: @unchecked Sendable {
         let relDir = "segments/\(sessionId)"
         let relPath = "\(relDir)/\(segmentId).wav"
         let fullDir = recordingsRootURL.appendingPathComponent(relDir, isDirectory: true)
-        try FileManager.default.createDirectory(at: fullDir, withIntermediateDirectories: true, attributes: [
-            .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication
-        ])
+        try FileManager.default.createDirectory(at: fullDir, withIntermediateDirectories: true, attributes: Self.directoryAttributes)
         let fileURL = recordingsRootURL.appendingPathComponent(relPath, isDirectory: false)
-        FileManager.default.createFile(atPath: fileURL.path, contents: WavFileHelper.makeHeader(pcmDataByteCount: 0), attributes: [
-            .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication
-        ])
+        FileManager.default.createFile(atPath: fileURL.path, contents: WavFileHelper.makeHeader(pcmDataByteCount: 0), attributes: Self.fileAttributes)
         return (fileURL, relPath)
     }
 

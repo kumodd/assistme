@@ -1,6 +1,8 @@
 import Foundation
 import Security
+#if canImport(UIKit)
 import UIKit
+#endif
 
 public struct SunboCustomToolPrompt: Codable, Sendable, Equatable, Identifiable {
     public var id: String
@@ -98,8 +100,10 @@ public struct SunboIosKeyBundle: Codable, Sendable, Equatable {
         statelessModeEnabled ?? false
     }
 
+    /// Defaults to Editorial Light (`false`) to match Android Sovereign Vault (`PrimaryTheme`).
+    /// Users can switch anytime to Sovereign Dark in Settings or the macOS sidebar footer.
     public var isStealthDark: Bool {
-        stealthDarkEnabled ?? true
+        stealthDarkEnabled ?? false
     }
 
     public var isFaceIdLockEnabled: Bool {
@@ -143,7 +147,11 @@ public final class KeychainCredentialsStore: @unchecked Sendable {
             cached = loaded
             return loaded
         }
+        #if os(macOS)
+        let deviceName = Host.current().localizedName ?? "Mac"
+        #else
         let deviceName = MainActor.assumeIsolatedIfPossible { UIDevice.current.name } ?? "iPhone"
+        #endif
         let created = SunboIosKeyBundle(
             clientDeviceId: UUID().uuidString.lowercased(),
             clientDeviceName: deviceName,
@@ -172,7 +180,7 @@ public final class KeychainCredentialsStore: @unchecked Sendable {
         defer { lock.unlock() }
         var cur = cached ?? loadFromKeychainLocked() ?? SunboIosKeyBundle(
             clientDeviceId: UUID().uuidString.lowercased(),
-            clientDeviceName: "iPhone",
+            clientDeviceName: Self.defaultDeviceName,
             lastVaultRevision: 0
         )
         cur.pairedServerDeviceId = serverDeviceId
@@ -224,7 +232,7 @@ public final class KeychainCredentialsStore: @unchecked Sendable {
         defer { lock.unlock() }
         var cur = cached ?? loadFromKeychainLocked() ?? SunboIosKeyBundle(
             clientDeviceId: UUID().uuidString.lowercased(),
-            clientDeviceName: "iPhone",
+            clientDeviceName: Self.defaultDeviceName,
             lastVaultRevision: 0
         )
         cur.statelessModeEnabled = enabled
@@ -248,7 +256,7 @@ public final class KeychainCredentialsStore: @unchecked Sendable {
         defer { lock.unlock() }
         var cur = cached ?? loadFromKeychainLocked() ?? SunboIosKeyBundle(
             clientDeviceId: UUID().uuidString.lowercased(),
-            clientDeviceName: "iPhone",
+            clientDeviceName: Self.defaultDeviceName,
             lastVaultRevision: 0
         )
         if let stealthDark { cur.stealthDarkEnabled = stealthDark }
@@ -268,7 +276,7 @@ public final class KeychainCredentialsStore: @unchecked Sendable {
         defer { lock.unlock() }
         var cur = cached ?? loadFromKeychainLocked() ?? SunboIosKeyBundle(
             clientDeviceId: UUID().uuidString.lowercased(),
-            clientDeviceName: "iPhone",
+            clientDeviceName: Self.defaultDeviceName,
             lastVaultRevision: 0
         )
         if let customPromptInstructions {
@@ -351,7 +359,7 @@ public final class KeychainCredentialsStore: @unchecked Sendable {
         defer { lock.unlock() }
         var cur = cached ?? loadFromKeychainLocked() ?? SunboIosKeyBundle(
             clientDeviceId: UUID().uuidString.lowercased(),
-            clientDeviceName: "iPhone",
+            clientDeviceName: Self.defaultDeviceName,
             lastVaultRevision: 0
         )
         cur.pairedServerDeviceId = nil
@@ -369,8 +377,21 @@ public final class KeychainCredentialsStore: @unchecked Sendable {
         return cur
     }
 
+    private static var defaultDeviceName: String {
+        #if os(macOS)
+        Host.current().localizedName ?? "Mac"
+        #else
+        "iPhone"
+        #endif
+    }
+
     private func saveToKeychainLocked(_ bundle: SunboIosKeyBundle) {
         guard let data = try? JSONEncoder().encode(bundle) else { return }
+        #if os(macOS)
+        // Always persist to owner-only Application Support storage first on macOS so ad-hoc
+        // (`codesign --sign -`) rebuilds never lose pairing due to legacy login.keychain-db cdhash ACL resets.
+        saveMacFallbackLocked(data)
+        #endif
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.service,
@@ -379,11 +400,18 @@ public final class KeychainCredentialsStore: @unchecked Sendable {
         SecItemDelete(query as CFDictionary)
         var addQuery = query
         addQuery[kSecValueData as String] = data
+        #if os(iOS)
         addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        SecItemAdd(addQuery as CFDictionary, nil)
+        #endif
+        _ = SecItemAdd(addQuery as CFDictionary, nil)
     }
 
     private func loadFromKeychainLocked() -> SunboIosKeyBundle? {
+        #if os(macOS)
+        if let local = loadMacFallbackLocked() {
+            return local
+        }
+        #endif
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.service,
@@ -393,9 +421,39 @@ public final class KeychainCredentialsStore: @unchecked Sendable {
         ]
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else { return nil }
+        if status == errSecSuccess, let data = result as? Data,
+           let decoded = try? JSONDecoder().decode(SunboIosKeyBundle.self, from: data) {
+            #if os(macOS)
+            saveMacFallbackLocked(data)
+            #endif
+            return decoded
+        }
+        return nil
+    }
+
+    #if os(macOS)
+    private static func macFallbackFileURL() -> URL {
+        let fm = FileManager.default
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fm.temporaryDirectory
+        let dir = appSupport.appendingPathComponent("Sunbo", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? fm.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: dir.path)
+        return dir.appendingPathComponent("keychain_fallback.json")
+    }
+
+    private func saveMacFallbackLocked(_ data: Data) {
+        let url = Self.macFallbackFileURL()
+        try? data.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: url.path)
+    }
+
+    private func loadMacFallbackLocked() -> SunboIosKeyBundle? {
+        let url = Self.macFallbackFileURL()
+        guard let data = try? Data(contentsOf: url) else { return nil }
         return try? JSONDecoder().decode(SunboIosKeyBundle.self, from: data)
     }
+    #endif
 }
 
 private extension MainActor {

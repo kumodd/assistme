@@ -274,9 +274,9 @@ public struct TranscriptChatTimelineView: View {
         }
         .background(SunboPalette.canvas.ignoresSafeArea())
         .navigationTitle("")
-        .navigationBarTitleDisplayMode(.inline)
+        .sunboInlineNavigationBar()
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .sunboTrailing) {
                 if !controller.isReady {
                     Button {
                         controller.connectNow()
@@ -333,7 +333,7 @@ public struct TranscriptChatTimelineView: View {
             NavigationStack {
                 VaultSettingsTab(controller: controller)
                     .toolbar {
-                        ToolbarItem(placement: .topBarLeading) {
+                        ToolbarItem(placement: .sunboLeading) {
                             Button("Done") { showSettingsSheet = false }
                         }
                     }
@@ -935,7 +935,7 @@ public struct TranscriptChatTimelineView: View {
                 } label: {
                     Image(systemName: "arrow.up")
                         .font(.subheadline.weight(.bold))
-                        .foregroundStyle(SunboPalette.canvas)
+                        .foregroundStyle((!trimmed.isEmpty && controller.isReady) ? SunboPalette.onInkPrimary : .white)
                         .frame(width: 36, height: 36)
                         .background((!trimmed.isEmpty && controller.isReady) ? SunboPalette.inkPrimary : SunboPalette.inkMuted.opacity(0.45), in: Circle())
                 }

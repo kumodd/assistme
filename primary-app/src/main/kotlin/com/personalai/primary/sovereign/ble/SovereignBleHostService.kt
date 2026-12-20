@@ -141,7 +141,7 @@ class SovereignBleHostService : LifecycleService() {
         }
         val detail = when {
             hostState.bleState == BleConnectionState.READY ->
-                "Connected to ${pairing.pairedClientName ?: "Primary Phone"} • Encrypted BLE control active"
+                "Connected to ${hostState.connectedDeviceAddress ?: pairing.pairedClientName ?: "Companion"} • Encrypted BLE control active"
             pairing.isPaired ->
                 "Waiting for ${pairing.pairedClientName ?: "Primary Phone"} to reconnect"
             else ->

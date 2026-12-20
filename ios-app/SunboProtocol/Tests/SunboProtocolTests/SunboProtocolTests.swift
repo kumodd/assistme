@@ -1012,4 +1012,121 @@ final class SunboProtocolTests: XCTestCase {
         let roundTrip = try JSONDecoder().decode(SovereignAskStreamEventPayload.self, from: decrypted.payload)
         XCTAssertEqual(roundTrip.fullAnswer, largeBody)
     }
+
+    func testVaultModelStationSummaryOneClickLoadAllAndRamRecommendations() {
+        let llm = RemoteModelItemDto(
+            modelId: "qwen3-1.7b",
+            categoryName: "LLM",
+            displayName: "Qwen3 1.7B",
+            recommendedTier: "Tier 0",
+            isPresent: true,
+            isLoaded: false,
+            sizeBytes: 931_900_000,
+            approxDownloadMb: 1100,
+            supportsThinking: true
+        )
+        let asr = RemoteModelItemDto(
+            modelId: "whisper_base",
+            categoryName: "ASR",
+            displayName: "Whisper Base",
+            recommendedTier: "Tier 0",
+            isPresent: true,
+            isLoaded: false,
+            sizeBytes: 140_000_000,
+            approxDownloadMb: 140
+        )
+        let emb = RemoteModelItemDto(
+            modelId: "minilm",
+            categoryName: "EMBEDDINGS",
+            displayName: "MiniLM",
+            recommendedTier: "Tier 0",
+            isPresent: false,
+            isLoaded: false,
+            sizeBytes: 0,
+            approxDownloadMb: 90
+        )
+        let state = SovereignModelsStatePayload(
+            activeProfileLabel: "Balanced",
+            tierOverrideName: "AUTO",
+            detectedRamGb: 6.0,
+            totalPssMb: 500,
+            hardPssLimitMb: 3500,
+            freeStorageBytes: 4 * 1024 * 1024 * 1024,
+            preferredLlmModelId: "qwen3-1.7b",
+            activeAsrBackendId: "whisper_base",
+            activeEmbeddingBackendId: "minilm",
+            models: [asr, emb, llm]
+        )
+
+        let station = VaultModelAdvisor.summarizeStation(modelsState: state)
+        XCTAssertFalse(station.allCoreLoaded)
+        XCTAssertTrue(station.canOneClickLoadAll)
+        // Strictly Text (LLM) first!
+        XCTAssertEqual(station.unloadedDownloadedModelsTextFirst.map(\.modelId), ["qwen3-1.7b", "whisper_base"])
+        XCTAssertEqual(station.missingCategories.map(\.categoryName), ["EMBEDDINGS"])
+        XCTAssertEqual(station.missingCategories.first?.recommendedDownload?.modelId, "minilm")
+        XCTAssertTrue(station.capacitySummaryLabel.contains("6.0 GB RAM"))
+        XCTAssertTrue(station.capacitySummaryLabel.contains("4.0 GB free"))
+
+        // With 2 downloaded LLMs -> canOneClickLoadAll becomes false (user picks)
+        let llm2 = RemoteModelItemDto(
+            modelId: "gemma-4-e2b",
+            categoryName: "LLM",
+            displayName: "Gemma 4 E2B",
+            recommendedTier: "Tier 1",
+            isPresent: true,
+            isLoaded: false,
+            sizeBytes: 2_000_000_000,
+            approxDownloadMb: 2000
+        )
+        let multiState = SovereignModelsStatePayload(
+            activeProfileLabel: "Balanced",
+            tierOverrideName: "AUTO",
+            detectedRamGb: 8.0,
+            totalPssMb: 500,
+            hardPssLimitMb: 3500,
+            freeStorageBytes: 4 * 1024 * 1024 * 1024,
+            preferredLlmModelId: "qwen3-1.7b",
+            activeAsrBackendId: "whisper_base",
+            activeEmbeddingBackendId: "minilm",
+            models: [llm, llm2, asr, emb]
+        )
+        XCTAssertFalse(VaultModelAdvisor.summarizeStation(modelsState: multiState).canOneClickLoadAll)
+    }
+
+    func testLiveStatusLoadedModelFlagsBackwardsCompatibilityAndRoundTrip() throws {
+        // Legacy payload without new model-loaded fields decodes with safe false/nil defaults
+        let legacyJson = #"{"captureStateName":"IDLE"}"#
+        let legacy = try JSONDecoder().decode(SovereignLiveStatusPayload.self, from: Data(legacyJson.utf8))
+        XCTAssertFalse(legacy.textModelLoaded)
+        XCTAssertNil(legacy.loadedTextModelId)
+        XCTAssertFalse(legacy.asrModelLoaded)
+        XCTAssertFalse(legacy.embeddingModelLoaded)
+
+        // New payload round-trips all 4 flags and isEquivalentIgnoringTimestamp respects changes
+        let loaded = SovereignLiveStatusPayload(
+            captureStateName: "IDLE",
+            timestampMs: 100,
+            textModelLoaded: true,
+            loadedTextModelId: "qwen3-1.7b",
+            asrModelLoaded: true,
+            embeddingModelLoaded: false
+        )
+        let encoded = try JSONEncoder().encode(loaded)
+        let decoded = try JSONDecoder().decode(SovereignLiveStatusPayload.self, from: encoded)
+        XCTAssertTrue(decoded.textModelLoaded)
+        XCTAssertEqual(decoded.loadedTextModelId, "qwen3-1.7b")
+        XCTAssertTrue(decoded.asrModelLoaded)
+        XCTAssertFalse(decoded.embeddingModelLoaded)
+
+        let unloaded = SovereignLiveStatusPayload(
+            captureStateName: "IDLE",
+            timestampMs: 200,
+            textModelLoaded: false,
+            loadedTextModelId: nil,
+            asrModelLoaded: true,
+            embeddingModelLoaded: false
+        )
+        XCTAssertFalse(loaded.isEquivalentIgnoringTimestamp(to: unloaded))
+    }
 }

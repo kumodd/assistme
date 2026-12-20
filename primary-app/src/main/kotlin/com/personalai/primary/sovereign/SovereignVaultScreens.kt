@@ -115,8 +115,10 @@ import com.personalai.primary.ai.contracts.AsrBackendId
 import com.personalai.primary.ai.contracts.AsrScriptMode
 import com.personalai.primary.ai.contracts.EmbeddingBackendId
 import com.personalai.primary.ai.models.LocalModelScanner
+import com.personalai.primary.ai.models.LocalModelStatus
 import com.personalai.primary.ai.models.ModelCategory as AiModelCategory
 import com.personalai.primary.ai.runtime.AiRuntimeInstallState
+import com.personalai.primary.speaker.SpeakerEmbeddingService
 import com.personalai.primary.asr.AsrLanguageMode
 import com.personalai.primary.audio.AudioRetentionPolicy
 import com.personalai.primary.audio.ExportedAudioResult
@@ -186,6 +188,8 @@ fun SovereignVaultShell(
     onRefreshLocalAiRuntime: () -> Unit,
     onReleaseTransientAiModels: () -> Unit,
     onRunNightDeepBriefNow: () -> Unit,
+    onLoadModel: (LocalModelStatus) -> Unit = {},
+    onUnloadModel: (LocalModelStatus) -> Unit = {},
     onOpenModelManager: () -> Unit,
     onOpenBenchmarkLab: () -> Unit,
     onRunPendingAsrNow: () -> Unit,
@@ -536,6 +540,8 @@ fun SovereignVaultShell(
                         onStartRemoteBleHost = onStartRemoteBleHost,
                         onSetBlePairingWindow = onSetBlePairingWindow,
                         onOpenModelManager = onOpenModelManager,
+                        onLoadModel = onLoadModel,
+                        onUnloadModel = onUnloadModel,
                         onInstallAiRuntime = onInstallAiRuntime,
                         onCancelAiRuntimeInstall = onCancelAiRuntimeInstall,
                         onConfirmAiRuntimeInstall = onConfirmAiRuntimeInstall,
@@ -969,6 +975,8 @@ private fun SovereignApplianceDashboard(
     onStartRemoteBleHost: () -> Unit,
     onSetBlePairingWindow: (Boolean) -> Unit,
     onOpenModelManager: () -> Unit,
+    onLoadModel: (LocalModelStatus) -> Unit,
+    onUnloadModel: (LocalModelStatus) -> Unit,
     onInstallAiRuntime: () -> Unit,
     onCancelAiRuntimeInstall: () -> Unit,
     onConfirmAiRuntimeInstall: (android.app.Activity?, androidx.activity.result.ActivityResultLauncher<androidx.activity.result.IntentSenderRequest>) -> Unit,
@@ -1002,6 +1010,7 @@ private fun SovereignApplianceDashboard(
     val thermalSevere = uiState.thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE || pipe.thermalPaused
     val needsAiRuntimePack = uiState.aiRuntimeState !is AiRuntimeInstallState.Installed &&
         uiState.aiRuntimeState !is AiRuntimeInstallState.Checking
+    var pendingUnloadModel by remember { mutableStateOf<LocalModelStatus?>(null) }
 
     LazyColumn(
         modifier = Modifier
@@ -1294,6 +1303,175 @@ private fun SovereignApplianceDashboard(
             }
         }
 
+        // Card 2b: Local AI Models (Status + Direct Load / Unload with Confirm)
+        item {
+            val res = uiState.residencySnapshot
+            val downloadedModels = remember(uiState.localModels) {
+                val categoryOrder = mapOf(
+                    AiModelCategory.LLM to 0,
+                    AiModelCategory.ASR to 1,
+                    AiModelCategory.EMBEDDINGS to 2,
+                    AiModelCategory.SPEAKER to 3
+                )
+                uiState.localModels
+                    .filter { it.isPresent && !it.spec.isVirtualSharedLlm }
+                    .sortedWith(compareBy({ categoryOrder[it.spec.category] ?: 9 }, { it.spec.displayName }))
+            }
+            val llmDownloaded = downloadedModels.any { it.spec.category == AiModelCategory.LLM }
+            val asrDownloaded = downloadedModels.any { it.spec.category == AiModelCategory.ASR }
+            val embDownloaded = downloadedModels.any { it.spec.category == AiModelCategory.EMBEDDINGS }
+
+            VaultSectionCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Default.Memory, contentDescription = null, tint = SecondMindColors.CyanAccent, modifier = Modifier.size(18.dp))
+                        Text("Local AI Models", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = SecondMindColors.PrimaryInk)
+                    }
+                    SoftPillButton(
+                        text = "Manage",
+                        compact = true,
+                        containerColor = SecondMindColors.BlueSoftContainer,
+                        contentColor = SecondMindColors.CyanAccent,
+                        onClick = onOpenModelManager
+                    )
+                }
+
+                // Category readiness pills
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val catStatuses = listOf(
+                        Triple("Text LLM", res.llmResident, llmDownloaded),
+                        Triple("Speech ASR", res.asrResident, asrDownloaded),
+                        Triple("Search Emb", res.embeddingResident, embDownloaded)
+                    )
+                    catStatuses.forEach { (label, loaded, downloaded) ->
+                        val suffix = when {
+                            loaded -> "Loaded"
+                            downloaded -> "Ready"
+                            else -> "Missing"
+                        }
+                        val dot = when {
+                            loaded -> SecondMindColors.EmeraldPrivacy
+                            downloaded -> SecondMindColors.AmberHighlight
+                            else -> SecondMindColors.MutedText
+                        }
+                        val bg = when {
+                            loaded -> SecondMindColors.EmeraldContainer
+                            downloaded -> SecondMindColors.AmberContainer
+                            else -> SecondMindColors.CardElevated
+                        }
+                        StatusPill(label = "$label: $suffix", dotColor = dot, containerColor = bg)
+                    }
+                }
+
+                if (downloadedModels.isEmpty()) {
+                    Text(
+                        "No local models downloaded yet. Open Model Manager to download models matched to your Vault RAM.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SecondMindColors.MutedText
+                    )
+                    SoftPillButton(
+                        text = "Download Models",
+                        icon = Icons.Default.Download,
+                        compact = true,
+                        containerColor = SecondMindColors.CyanAccent,
+                        contentColor = Color.White,
+                        onClick = onOpenModelManager
+                    )
+                } else {
+                    downloadedModels.forEachIndexed { idx, model ->
+                        val isLoaded = when (model.spec.category) {
+                            AiModelCategory.LLM -> res.llmResident && res.activeLlmModelId.equals(model.spec.id, ignoreCase = true)
+                            AiModelCategory.ASR -> res.asrResident && res.activeAsrBackend?.wireId.equals(model.spec.id, ignoreCase = true)
+                            AiModelCategory.EMBEDDINGS -> res.embeddingResident && uiState.primarySettings.embeddingBackendId.wireId.equals(model.spec.id, ignoreCase = true)
+                            AiModelCategory.SPEAKER -> res.speakerResident && model.spec.id == SpeakerEmbeddingService.EMBEDDING_MODEL_ID
+                        }
+                        val isBusy = model.spec.id in uiState.busyModelIds
+                        val categoryLabel = when (model.spec.category) {
+                            AiModelCategory.LLM -> "Text LLM"
+                            AiModelCategory.ASR -> "Speech ASR"
+                            AiModelCategory.EMBEDDINGS -> "Search Emb"
+                            AiModelCategory.SPEAKER -> "Speaker"
+                        }
+                        val sizeLabel = if (model.sizeBytes > 0L) formatStorageBytes(model.sizeBytes) else "~${model.spec.approxDownloadSizeMb} MB"
+
+                        if (idx > 0) {
+                            HorizontalDivider(thickness = 0.5.dp, color = SecondMindColors.HairlineBorder)
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(if (isLoaded) SecondMindColors.EmeraldPrivacy else SecondMindColors.AmberHighlight)
+                                    )
+                                    Text(
+                                        text = model.spec.displayName,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = SecondMindColors.PrimaryInk,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Text(
+                                    text = "$categoryLabel · $sizeLabel · ${if (isLoaded) "Loaded in RAM" else "On Disk"}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (isLoaded) SecondMindColors.EmeraldPrivacy else SecondMindColors.MutedText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+
+                            if (isBusy) {
+                                SoftPillButton(
+                                    text = "Working…",
+                                    compact = true,
+                                    enabled = false,
+                                    containerColor = SecondMindColors.CardElevated,
+                                    contentColor = SecondMindColors.MutedText,
+                                    onClick = {}
+                                )
+                            } else if (isLoaded) {
+                                SoftPillButton(
+                                    text = "Unload",
+                                    compact = true,
+                                    containerColor = SecondMindColors.HeroCoralSoft,
+                                    contentColor = SecondMindColors.CoralAlert,
+                                    onClick = { pendingUnloadModel = model }
+                                )
+                            } else {
+                                SoftPillButton(
+                                    text = "Load",
+                                    compact = true,
+                                    containerColor = SecondMindColors.EmeraldPrivacy,
+                                    contentColor = Color.White,
+                                    onClick = { onLoadModel(model) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Card 3: Local AI Pipeline & FIFO Queue
         item {
             VaultSectionCard {
@@ -1370,6 +1548,36 @@ private fun SovereignApplianceDashboard(
                 }
             }
         }
+    }
+
+    pendingUnloadModel?.let { model ->
+        AlertDialog(
+            onDismissRequest = { pendingUnloadModel = null },
+            containerColor = SecondMindColors.CardSurface,
+            title = {
+                Text("Unload ${model.spec.displayName}?", color = SecondMindColors.PrimaryInk)
+            },
+            text = {
+                Text(
+                    "This frees Vault RAM immediately. The next chat or transcription needing this model will take a few seconds to reload it from disk.",
+                    color = SecondMindColors.MutedText
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val target = model
+                    pendingUnloadModel = null
+                    onUnloadModel(target)
+                }) {
+                    Text("Unload", color = SecondMindColors.CoralAlert, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingUnloadModel = null }) {
+                    Text("Keep Loaded", color = SecondMindColors.PrimaryInk)
+                }
+            }
+        )
     }
 }
 
@@ -2666,17 +2874,24 @@ private fun SovereignSettingsTab(
                     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Open Pairing Window (6-Digit SAS)", style = MaterialTheme.typography.bodyMedium, color = SecondMindColors.PrimaryInk)
-                            Text("Enable briefly when pairing from iPhone.", style = MaterialTheme.typography.labelSmall, color = SecondMindColors.MutedText)
+                            Text("Enable briefly when pairing from iPhone or Mac.", style = MaterialTheme.typography.labelSmall, color = SecondMindColors.MutedText)
                         }
                         Switch(checked = pairing.pairingWindowOpen, onCheckedChange = onSetBlePairingWindow, colors = switchColors)
                     }
                 }
 
                 if (pairing.isPaired) {
+                    val pairedSummary = if (pairing.pairedClients.size > 1) {
+                        pairing.pairedClients.joinToString(", ") { it.clientName }
+                    } else {
+                        pairing.pairedClients.firstOrNull()?.clientName
+                            ?: pairing.pairedClientName
+                            ?: "Primary Companion"
+                    }
                     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                "Paired: ${pairing.pairedClientName ?: "Primary Phone"}",
+                                "Paired: $pairedSummary",
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = SecondMindColors.EmeraldPrivacy

@@ -1,6 +1,8 @@
 import SunboProtocol
 import SwiftUI
+#if canImport(UIKit)
 import UIKit
+#endif
 
 /// Tab 2: Remote Ask Sunbo — multi-turn BLE-streamed Gemma 4 executive Q&A executed on Sovereign Vault,
 /// with precision `[S#]` citation routing, follow-up suggestions, 1-tap executive actions, and searchable history.
@@ -116,7 +118,7 @@ public struct AskSunboTab: View {
                 composerBar
             }
             .background(SunboPalette.canvas.ignoresSafeArea())
-            .navigationBarTitleDisplayMode(.inline)
+            .sunboInlineNavigationBar()
             .onAppear(perform: consumePrefillIfNeeded)
             .onChange(of: controller.prefillAskQuestion) { _, _ in
                 consumePrefillIfNeeded()

@@ -54,7 +54,8 @@ data class AskPromptContext(
     val clockBanner: String = "",
     val activeScopeBanner: String = "",
     val vaultCatalogBanner: String = "",
-    val customInstructions: String = ""
+    val customInstructions: String = "",
+    val generalChatMode: Boolean = false
 )
 
 data class LlmToolDefinition(

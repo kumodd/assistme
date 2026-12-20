@@ -644,6 +644,8 @@ class MemoryCoordinator @Inject constructor(
         toolPolicyMode: String? = null,
         thinkingBudget: Int? = null,
         preferredModelId: String? = null,
+        generalChatMode: Boolean = false,
+        attachedDocumentsContext: String? = null,
         onStageChanged: ((String) -> Unit)? = null,
         onActivityEvent: ((AskActivityEvent) -> Unit)? = null,
         onStreamToken: (String) -> Unit = {}
@@ -674,8 +676,116 @@ class MemoryCoordinator @Inject constructor(
 
         _status.value = _status.value.copy(isAnswering = true, lastError = null)
         return try {
-            emitActivity("SEARCHING_VAULT", "Searching Vault transcripts, memories & commitments…")
             val settings = settingsRepo.getSettings()
+            val queryId = UUID.randomUUID().toString()
+
+            if (generalChatMode) {
+                emitActivity("CHECKING_MODEL", "Checking Vault Text model availability…")
+                if (settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM) {
+                    val cleanPref = preferredModelId?.trim()?.takeIf { it.isNotEmpty() && !it.equals("auto", ignoreCase = true) }
+                    if (cleanPref != null && !cleanPref.equals(settings.preferredLlmModelId, ignoreCase = true)) {
+                        settingsRepo.setPreferredLlmModelId(cleanPref)
+                    }
+                    val needsLoad = !llmEngine.isLoaded() || (cleanPref != null && !llmEngine.activeModelId().equals(cleanPref, ignoreCase = true))
+                    if (needsLoad) {
+                        val labelId = cleanPref ?: settings.preferredLlmModelId.takeIf { it != "auto" } ?: "local Text model"
+                        emitActivity("LOADING_MODEL", "Auto-loading $labelId into Vault RAM…", activeModelId = labelId)
+                    }
+                }
+                val llmReady = settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM &&
+                    deviceTierManager.ensureLlmReady(isNightDeepBrief = false).isSuccess
+                if (!llmReady) {
+                    val errReply = "No local Text AI model is currently loaded or downloaded on your Sovereign Vault. Open Models to load or download a Text model matching your device RAM."
+                    emitActivity("COMPLETED", "Text model required")
+                    _status.value = _status.value.copy(isAnswering = false)
+                    return AskAiAnswer(
+                        queryId = queryId,
+                        question = cleaned,
+                        answer = errReply,
+                        citedSources = emptyList(),
+                        providerUsed = "Local AI (Unavailable)",
+                        grounded = false,
+                        detectedIntentLabel = "General Chat",
+                        retrievalChannelsUsed = emptyList()
+                    )
+                }
+
+                val docText = attachedDocumentsContext?.trim()?.take(14_000).orEmpty()
+                val docSources = if (docText.isEmpty()) {
+                    emptyList()
+                } else {
+                    docText.chunked(2_400).take(6).mapIndexed { idx, chunk ->
+                        GroundedSourceSnippet(
+                            citationTag = "S${idx + 1}",
+                            transcriptId = "doc-${idx + 1}",
+                            memoryId = null,
+                            timestampMs = nowMs,
+                            formattedTime = "Attached Doc",
+                            text = chunk,
+                            sourceLabel = "Attached Document",
+                            recordType = "DOCUMENT"
+                        )
+                    }
+                }
+
+                val activeModelId = llmEngine.activeModelId()
+                val activeModelSpec = activeModelId?.let { id ->
+                    com.personalai.primary.ai.models.LocalModelScanner.CATALOG.firstOrNull { it.id.equals(id, ignoreCase = true) }
+                }
+                val resolvedThinkingBudget = when {
+                    activeModelSpec?.supportsThinking != true -> 0
+                    thinkingBudget == 0 -> 0
+                    thinkingBudget != null && thinkingBudget > 0 -> thinkingBudget.coerceAtMost(2_048)
+                    else -> 0
+                }
+                val thinkingCfg = LlmThinkingConfig(
+                    enableThinking = resolvedThinkingBudget > 0,
+                    thinkingTokenBudget = resolvedThinkingBudget
+                )
+                val effectiveCustomInstructions = customInstructions?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: settings.customAskInstructions
+
+                emitActivity(
+                    if (resolvedThinkingBudget > 0) "THINKING" else "GENERATING",
+                    if (docSources.isEmpty()) "Answering with ${activeModelId ?: "local AI"}…" else "Reading attached docs with ${activeModelId ?: "local AI"}…",
+                    activeModelId = activeModelId
+                )
+
+                val streamed = StringBuilder()
+                llmEngine.streamGroundedQuestion(
+                    question = cleaned,
+                    sources = docSources,
+                    priorTurns = priorTurns,
+                    thinkingConfig = thinkingCfg,
+                    promptContext = com.personalai.primary.ai.contracts.AskPromptContext(
+                        customInstructions = effectiveCustomInstructions,
+                        generalChatMode = true
+                    ),
+                    tools = emptyList()
+                ).collect { chunk ->
+                    if (chunk.deltaText.isNotEmpty()) {
+                        streamed.append(chunk.deltaText)
+                        onStreamToken(streamed.toString())
+                    }
+                }
+                val finalGeneralText = streamed.toString().trim()
+                    .ifEmpty { "I couldn't generate a response from the local Text model. Please try rephrasing." }
+                emitActivity("COMPLETED", "Done", activeModelId = activeModelId)
+                _status.value = _status.value.copy(isAnswering = false, lastProviderUsed = "Local AI (General Chat)")
+                return AskAiAnswer(
+                    queryId = queryId,
+                    question = cleaned,
+                    answer = finalGeneralText,
+                    citedSources = emptyList(),
+                    providerUsed = "Local AI (General Chat)",
+                    grounded = docSources.isNotEmpty(),
+                    detectedIntentLabel = if (docSources.isEmpty()) "General Chat" else "Document Q&A",
+                    retrievalChannelsUsed = if (docSources.isEmpty()) listOf("General LLM") else listOf("Attached Docs"),
+                    activeModelId = activeModelId
+                )
+            }
+
+            emitActivity("SEARCHING_VAULT", "Searching Vault transcripts, memories & commitments…")
             val retrievalResult = hybridRetriever.retrieve(
                 question = cleaned,
                 nowMs = nowMs,
@@ -686,7 +796,6 @@ class MemoryCoordinator @Inject constructor(
             val sources = retrievalResult.sources
             val detectedIntentLabel = retrievalResult.classified.primaryIntent.displayLabel
             val channelsUsed = retrievalResult.channelsWithHits.map { it.displayLabel }
-            val queryId = UUID.randomUUID().toString()
 
             // Deterministic Fast-Path: answer greetings, status/help, clock/date, session catalog,
             // and pure open-task queries instantly (<50ms) instead of cold-loading a 1.7B LLM.

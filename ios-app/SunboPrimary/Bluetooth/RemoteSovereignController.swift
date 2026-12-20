@@ -250,6 +250,12 @@ public final class RemoteSovereignController {
     public var insights: SecondMindInsightsSnapshot = .empty
 
     // Remote Ask Sunbo
+    public enum CompanionChatMode: String, CaseIterable, Sendable {
+        case vault = "VAULT"
+        case general = "GENERAL"
+    }
+
+    public var activeChatMode: CompanionChatMode = .vault
     public var streamingAskText: String = ""
     public var isAskingRemote: Bool = false
     public var askStageLabel: String?
@@ -259,9 +265,21 @@ public final class RemoteSovereignController {
     public var latestAskAnswer: AskAnswerState?
     public var timelineAskAnswer: AskAnswerState?
     public var askSessionTurns: [AskAnswerState] = []
+    public var generalChatTurns: [AskAnswerState] = []
+    public var generalAttachedDocuments: [AttachedChatDocument] = []
     private var activeAskIsTimeline: Bool = false
+    private var activeAskIsGeneralChat: Bool = false
     public var prefillAskQuestion: String?
     public var activeChatSessionId: String?
+
+    // Model Station
+    public private(set) var isTextModelLoaded: Bool = false
+    public private(set) var loadedTextModelId: String? = nil
+    public var isLoadingAllModels: Bool = false
+    public var loadingAllProgressLabel: String?
+    public var modelStation: VaultModelStationSummary? {
+        modelsState.map { VaultModelAdvisor.summarizeStation(modelsState: $0) }
+    }
 
     // Model Advisor & Thinking Preferences
     public var autoLoadDownloadedModel: Bool = UserDefaults.standard.object(forKey: "sunbo.companion.autoLoadModel") as? Bool ?? true {
@@ -306,8 +324,32 @@ public final class RemoteSovereignController {
 
     // Toast / Undo Notice
     public var banner: UndoBannerState?
+    public var onSnapshotUpdated: ((MirrorDatabaseSnapshot) -> Void)?
+    public var onLiveStatusUpdated: ((SovereignLiveStatusPayload) -> Void)?
     private var bannerUndoHandler: (() -> Void)?
     private var bannerDismissTask: Task<Void, Never>?
+
+    // Notification Permission State (shared guidance; actively managed on iOS)
+    public var notificationAuthorizationStatus: UNAuthorizationStatus = .notDetermined
+    public var notificationBannersDisabled: Bool = false
+    public var scheduledLocalReminderCount: Int = 0
+
+    public var notificationPermissionGuidance: NotificationPermissionGuidance {
+        let mapped: NotificationPermissionState
+        switch notificationAuthorizationStatus {
+        case .authorized: mapped = .authorized
+        case .provisional: mapped = .provisional
+        case .ephemeral: mapped = .ephemeral
+        case .denied: mapped = .denied
+        case .notDetermined: mapped = .notDetermined
+        @unknown default: mapped = .notDetermined
+        }
+        #if os(macOS)
+        return NotificationPermissionAdvisor.evaluate(state: mapped, bannersDisabled: notificationBannersDisabled, isMacOS: true)
+        #else
+        return NotificationPermissionAdvisor.evaluate(state: mapped, bannersDisabled: notificationBannersDisabled, isMacOS: false)
+        #endif
+    }
 
     private let credentialsStore: KeychainCredentialsStore
     private var mirrorStore: SovereignMirrorStore
@@ -398,6 +440,20 @@ public final class RemoteSovereignController {
             stateName == "PAUSED_STANDBY" ||
             stateName == "AUDIO_SILENCED" ||
             stateName == "PLAYBACK_GATED"
+    }
+
+    /// True strictly when Sovereign Vault is actively capturing a Meeting (not paused/standby or ambient).
+    public var isAndroidMeetingCaptureOngoing: Bool {
+        let stateName = liveStatus?.captureStateName.uppercased() ?? ""
+        let activelyCapturing = stateName == "STARTING" ||
+            stateName == "LISTENING" ||
+            stateName == "SPEECH_DETECTED" ||
+            stateName == "TRAILING_SILENCE" ||
+            stateName == "AUDIO_SILENCED" ||
+            stateName == "PLAYBACK_GATED"
+        guard activelyCapturing else { return false }
+        let mode = liveStatus?.activeCaptureModeName?.uppercased() ?? ""
+        return mode == "MEETING"
     }
 
     public var isAndroidWaitingForArm: Bool {
@@ -597,6 +653,9 @@ public final class RemoteSovereignController {
         keyBundle = credentialsStore.getOrCreateIdentity()
         bleManager.setAppForegroundState(true)
         startForegroundWatchdog()
+        #if os(iOS)
+        refreshNotificationPermissionStatus(resyncRemindersIfAuthorized: true)
+        #endif
         if keyBundle.isPaired {
             if bleState == .disconnected {
                 bleManager.connectToPairedVault()
@@ -892,6 +951,7 @@ public final class RemoteSovereignController {
         if let dataJson = ack?.dataJson,
            let parsed = try? JSONDecoder().decode(SovereignModelsStatePayload.self, from: Data(dataJson.utf8)) {
             modelsState = parsed
+            syncLoadedModelFlagsFromModelsState(parsed)
         }
     }
 
@@ -919,6 +979,7 @@ public final class RemoteSovereignController {
             if let dataJson = ack?.dataJson,
                let updated = try? JSONDecoder().decode(SovereignModelsStatePayload.self, from: Data(dataJson.utf8)) {
                 modelsState = updated
+                syncLoadedModelFlagsFromModelsState(updated)
             }
             if let msg = ack?.message, !msg.isEmpty {
                 showNotice(msg)
@@ -980,8 +1041,249 @@ public final class RemoteSovereignController {
 
     // MARK: - Remote Ask Sunbo (Live Streaming Over BLE)
 
+    public func startNewGeneralChat() {
+        generalChatTurns = []
+        generalAttachedDocuments = []
+        if activeAskIsGeneralChat {
+            stopAskAi()
+        }
+        showNotice("Started a fresh General & Docs chat.")
+    }
+
+    public func attachGeneralDocuments(urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        var added = 0
+        var skipped: [String] = []
+        for url in urls {
+            do {
+                let doc = try AttachedDocumentExtractor.extract(from: url)
+                if doc.extractedText.isEmpty {
+                    skipped.append(doc.fileName)
+                } else {
+                    generalAttachedDocuments.removeAll { $0.fileName == doc.fileName && $0.byteSize == doc.byteSize }
+                    generalAttachedDocuments.append(doc)
+                    added += 1
+                }
+            } catch {
+                skipped.append(url.lastPathComponent)
+            }
+        }
+        if added > 0 {
+            showNotice("Attached \(added) document\(added == 1 ? "" : "s") locally (zero cloud upload).")
+        } else if !skipped.isEmpty {
+            showNotice("Could not extract readable text from: \(skipped.joined(separator: ", ")).")
+        }
+    }
+
+    public func removeGeneralDocument(id: String) {
+        generalAttachedDocuments.removeAll { $0.id == id }
+    }
+
+    public func clearGeneralDocuments() {
+        generalAttachedDocuments = []
+    }
+
+    public func loadAllDownloadedModelsTextFirst() {
+        guard isReady, !isLoadingAllModels else { return }
+        guard let station = modelStation else {
+            Task { await refreshRemoteModelsState() }
+            return
+        }
+        let queue = station.unloadedDownloadedModelsTextFirst
+        guard !queue.isEmpty else {
+            if station.allCoreLoaded {
+                showNotice("All core models are already loaded.")
+            } else {
+                showNotice("Download missing models first to load all.")
+            }
+            return
+        }
+        isLoadingAllModels = true
+        Task {
+            defer {
+                isLoadingAllModels = false
+                loadingAllProgressLabel = nil
+            }
+            var loadedCount = 0
+            for (idx, model) in queue.enumerated() {
+                let roleName: String
+                switch model.categoryName.uppercased() {
+                case "LLM": roleName = "Text"
+                case "ASR": roleName = "Speech"
+                default: roleName = "Search"
+                }
+                loadingAllProgressLabel = "Loading \(roleName) (\(idx + 1)/\(queue.count))…"
+                let (ok, err) = await loadRemoteModelAndAwait(model.modelId, categoryName: model.categoryName)
+                if ok {
+                    loadedCount += 1
+                } else {
+                    showNotice(err ?? "Stopped loading at \(model.displayName).")
+                    break
+                }
+            }
+            if loadedCount == queue.count {
+                showNotice("Loaded \(loadedCount) model\(loadedCount == 1 ? "" : "s") (Text first).")
+            }
+        }
+    }
+
+    public func askGeneralQuestion(_ rawQuestion: String) {
+        let q = rawQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        guard isReady else {
+            liveAskActivity = LiveAskActivityState(
+                phase: .failed,
+                detail: "Vault disconnected",
+                startedAt: Date(),
+                errorMessage: "Connect to Sovereign Vault over Bluetooth to use General & Docs chat."
+            )
+            showNotice("Connect to Sovereign Vault over Bluetooth to use General & Docs chat.")
+            return
+        }
+
+        activeAskIsTimeline = false
+        activeAskIsGeneralChat = true
+        pendingAskRetryArgs = (sessionId: nil, question: q, extraInstruction: nil, isTimelineAsk: false)
+        streamingAskText = ""
+        askPartialInterrupted = false
+        isAskingRemote = true
+        askStageLabel = "Checking Text model…"
+        liveAskActivity = LiveAskActivityState(
+            phase: .checkingModel,
+            detail: "Checking local Text AI model on Sovereign Vault",
+            startedAt: Date()
+        )
+
+        let docsContext = AttachedDocumentExtractor.buildCombinedContext(from: generalAttachedDocuments)
+
+        // Zero-wait fast path: skip model-status check when the live flag confirms Text model is already loaded.
+        if isTextModelLoaded {
+            let cachedModel = modelsState?.models.first(where: {
+                $0.categoryName.uppercased() == "LLM" && !$0.isVirtualSharedLlm &&
+                    ($0.modelId == loadedTextModelId || $0.isLoaded)
+            })
+            let activeId = loadedTextModelId ?? cachedModel?.modelId
+            askStageLabel = "Writing answer…"
+            liveAskActivity = LiveAskActivityState(
+                phase: .generating,
+                detail: activeId.map { "Generating with \($0)…" } ?? "Writing answer…",
+                startedAt: Date(),
+                activeModelId: activeId
+            )
+            Task {
+                await dispatchAskQuestionOverBle(
+                    sessionId: nil,
+                    question: q,
+                    extraInstruction: nil,
+                    selectedModel: cachedModel,
+                    generalChatMode: true,
+                    attachedDocumentsContext: docsContext
+                )
+            }
+            return
+        }
+
+        Task {
+            if modelsState == nil {
+                await refreshRemoteModelsState()
+            }
+            guard modelsState != nil else {
+                await dispatchAskQuestionOverBle(
+                    sessionId: nil,
+                    question: q,
+                    extraInstruction: nil,
+                    selectedModel: nil,
+                    generalChatMode: true,
+                    attachedDocumentsContext: docsContext
+                )
+                return
+            }
+
+            let decision = VaultModelAdvisor.evaluate(
+                prompt: q,
+                modelsState: modelsState,
+                isBleReady: isReady,
+                preferredModelOverrideId: nil
+            )
+            switch decision {
+            case .readyLoaded(let model, _, _, _):
+                await dispatchAskQuestionOverBle(
+                    sessionId: nil,
+                    question: q,
+                    extraInstruction: nil,
+                    selectedModel: model,
+                    generalChatMode: true,
+                    attachedDocumentsContext: docsContext
+                )
+            case .downloadedNotLoaded(let model, _, _, _):
+                // Automatically load the Text model first for General & Docs queries.
+                liveAskActivity = LiveAskActivityState(
+                    phase: .loadingModel,
+                    detail: "Auto-loading Text model \(model.displayName)…",
+                    startedAt: Date(),
+                    activeModelId: model.modelId
+                )
+                await dispatchAskQuestionOverBle(
+                    sessionId: nil,
+                    question: q,
+                    extraInstruction: nil,
+                    selectedModel: model,
+                    generalChatMode: true,
+                    attachedDocumentsContext: docsContext
+                )
+            case .downloading(let model, _, let progress, let rationale):
+                isAskingRemote = false
+                askStageLabel = nil
+                activeAskIsGeneralChat = false
+                liveAskActivity = LiveAskActivityState(
+                    phase: .downloadingModel,
+                    detail: "\(rationale) (\(Int((progress * 100).rounded()))%)",
+                    startedAt: Date(),
+                    activeModelId: model.modelId
+                )
+                pendingDownloadWatchModelId = model.modelId
+                pendingModelReadiness = PendingModelReadinessRequest(
+                    sessionId: nil,
+                    question: q,
+                    extraInstruction: nil,
+                    decision: decision,
+                    isWaitingForDownload: true,
+                    isTimelineAsk: false
+                )
+            case .notDownloaded:
+                isAskingRemote = false
+                askStageLabel = nil
+                activeAskIsGeneralChat = false
+                liveAskActivity = .idle
+                pendingModelReadiness = PendingModelReadinessRequest(
+                    sessionId: nil,
+                    question: q,
+                    extraInstruction: nil,
+                    decision: decision,
+                    isTimelineAsk: false
+                )
+            case .offline(_, let reason):
+                isAskingRemote = false
+                askStageLabel = nil
+                activeAskIsGeneralChat = false
+                liveAskActivity = LiveAskActivityState(
+                    phase: .failed,
+                    detail: reason,
+                    startedAt: Date(),
+                    errorMessage: reason
+                )
+                showNotice(reason)
+            }
+        }
+    }
+
     public func askQuestion(_ rawQuestion: String, extraInstruction: String? = nil) {
-        askSessionQuestion(sessionId: activeChatSessionId, question: rawQuestion, extraInstruction: extraInstruction)
+        if activeChatMode == .general {
+            askGeneralQuestion(rawQuestion)
+        } else {
+            activeAskIsGeneralChat = false
+            askSessionQuestion(sessionId: activeChatSessionId, question: rawQuestion, extraInstruction: extraInstruction)
+        }
     }
 
     public func askTimelineQuestion(sessionId: String?, question rawQuestion: String, extraInstruction: String? = nil) {
@@ -1033,6 +1335,30 @@ public final class RemoteSovereignController {
             startedAt: Date()
         )
 
+        // Zero-wait fast path: skip model-status check when the live flag confirms Text model is already loaded.
+        if isTextModelLoaded {
+            let cachedModel = modelsState?.models.first(where: {
+                $0.categoryName.uppercased() == "LLM" && !$0.isVirtualSharedLlm &&
+                    ($0.modelId == loadedTextModelId || $0.isLoaded)
+            })
+            askStageLabel = "Searching Vault…"
+            liveAskActivity = LiveAskActivityState(
+                phase: .searchingVault,
+                detail: "Searching synced meetings, notes & transcripts",
+                startedAt: Date(),
+                activeModelId: loadedTextModelId ?? cachedModel?.modelId
+            )
+            Task {
+                await dispatchAskQuestionOverBle(
+                    sessionId: sessionId,
+                    question: q,
+                    extraInstruction: extraInstruction,
+                    selectedModel: cachedModel
+                )
+            }
+            return
+        }
+
         Task {
             // Fast-path clock/catalog queries bypass model checks & loading completely.
             if VaultModelAdvisor.isLikelyDeterministicFastPath(prompt: q) {
@@ -1077,34 +1403,20 @@ public final class RemoteSovereignController {
                     selectedModel: model
                 )
 
-            case .downloadedNotLoaded(let model, _, let rationale, _):
-                if autoLoadDownloadedModel {
-                    // Dispatch SV_ASK_QUESTION directly instead of blocking on a separate 90s SV_MANAGE_MODEL RPC:
-                    // Android loads the model inside DeviceTierManager.ensureLlmReady() and streams live LOADING_MODEL stages.
-                    liveAskActivity = LiveAskActivityState(
-                        phase: .loadingModel,
-                        detail: "Loading \(model.displayName) on Sovereign Vault…",
-                        startedAt: Date(),
-                        activeModelId: model.modelId
-                    )
-                    await dispatchAskQuestionOverBle(
-                        sessionId: sessionId,
-                        question: q,
-                        extraInstruction: extraInstruction,
-                        selectedModel: model
-                    )
-                } else {
-                    isAskingRemote = false
-                    askStageLabel = nil
-                    liveAskActivity = .idle
-                    pendingModelReadiness = PendingModelReadinessRequest(
-                        sessionId: sessionId,
-                        question: q,
-                        extraInstruction: extraInstruction,
-                        decision: decision,
-                        isTimelineAsk: isTimeline
-                    )
-                }
+            case .downloadedNotLoaded(let model, _, _, _):
+                // Always auto-load Text LLM first when a query needs it; Android streams live LOADING_MODEL stages.
+                liveAskActivity = LiveAskActivityState(
+                    phase: .loadingModel,
+                    detail: "Auto-loading Text model \(model.displayName) on Sovereign Vault…",
+                    startedAt: Date(),
+                    activeModelId: model.modelId
+                )
+                await dispatchAskQuestionOverBle(
+                    sessionId: sessionId,
+                    question: q,
+                    extraInstruction: extraInstruction,
+                    selectedModel: model
+                )
 
             case .downloading(let model, _, let progress, let rationale):
                 isAskingRemote = false
@@ -1210,6 +1522,7 @@ public final class RemoteSovereignController {
         if let dataJson = ack?.dataJson,
            let updated = try? JSONDecoder().decode(SovereignModelsStatePayload.self, from: Data(dataJson.utf8)) {
             modelsState = updated
+            syncLoadedModelFlagsFromModelsState(updated)
         }
         await refreshLiveStatus()
         if ack?.success == true {
@@ -1268,7 +1581,9 @@ public final class RemoteSovereignController {
         sessionId: String?,
         question q: String,
         extraInstruction: String?,
-        selectedModel: RemoteModelItemDto?
+        selectedModel: RemoteModelItemDto?,
+        generalChatMode: Bool = false,
+        attachedDocumentsContext: String? = nil
     ) async {
         let qid = UUID().uuidString.lowercased()
         let startAt = Date()
@@ -1303,20 +1618,28 @@ public final class RemoteSovereignController {
             self.showNotice("Ask Sunbo timed out — verify Local AI runtime on Sovereign Vault.")
         }
 
-        let priorTurns: [AskPriorTurnDto] = activeAskIsTimeline ? [] : askSessionTurns.suffix(3).map { turn in
-            AskPriorTurnDto(
-                question: turn.question,
-                answer: turn.answer,
-                citedTranscriptIds: Array(Set(turn.citedSources.map(\.transcriptId))),
-                citedSessionIds: Array(Set(turn.citedSources.compactMap(\.sessionId)))
-            )
+        let priorTurns: [AskPriorTurnDto] = if activeAskIsTimeline {
+            []
+        } else if generalChatMode {
+            generalChatTurns.suffix(3).map { turn in
+                AskPriorTurnDto(question: turn.question, answer: turn.answer)
+            }
+        } else {
+            askSessionTurns.suffix(3).map { turn in
+                AskPriorTurnDto(
+                    question: turn.question,
+                    answer: turn.answer,
+                    citedTranscriptIds: Array(Set(turn.citedSources.map(\.transcriptId))),
+                    citedSessionIds: Array(Set(turn.citedSources.compactMap(\.sessionId)))
+                )
+            }
         }
         let mergedInstructionParts = [
             keyBundle.effectiveCustomPromptInstructions.trimmingCharacters(in: .whitespacesAndNewlines),
             extraInstruction?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         ].filter { !$0.isEmpty }
         let mergedCustomPrompt = mergedInstructionParts.isEmpty ? nil : mergedInstructionParts.joined(separator: "\n")
-        let toolPolicy = keyBundle.effectiveAskToolPolicyMode
+        let toolPolicy = generalChatMode ? "NO_TOOLS" : keyBundle.effectiveAskToolPolicyMode
         let profile = AskTaskProfile.classify(prompt: q)
         let resolvedBudget = thinkingModePreference.resolvedBudget(for: selectedModel, profile: profile)
 
@@ -1325,11 +1648,13 @@ public final class RemoteSovereignController {
                 queryId: qid,
                 question: q,
                 priorTurns: priorTurns,
-                sessionId: sessionId,
+                sessionId: generalChatMode ? nil : sessionId,
                 customSystemPrompt: mergedCustomPrompt,
                 toolPolicyMode: toolPolicy,
                 thinkingBudget: selectedModel?.supportsThinking == true ? resolvedBudget : nil,
-                preferredModelId: selectedModel?.modelId
+                preferredModelId: selectedModel?.modelId,
+                generalChatMode: generalChatMode,
+                attachedDocumentsContext: attachedDocumentsContext
             )
         ) else { return }
 
@@ -2352,10 +2677,87 @@ public final class RemoteSovereignController {
     }
 
     private func applyLiveStatusIfChanged(_ next: SovereignLiveStatusPayload) {
+        syncLoadedModelFlagsFromLiveStatus(next)
         if let current = liveStatus, current.isEquivalentIgnoringTimestamp(to: next) {
             return
         }
         liveStatus = next
+        onLiveStatusUpdated?(next)
+    }
+
+    private func syncLoadedModelFlagsFromModelsState(_ state: SovereignModelsStatePayload) {
+        let loadedLlm = state.models.first(where: {
+            $0.categoryName.uppercased() == "LLM" && !$0.isVirtualSharedLlm && $0.isLoaded
+        })
+        isTextModelLoaded = (loadedLlm != nil)
+        loadedTextModelId = loadedLlm?.modelId
+    }
+
+    private func syncLoadedModelFlagsFromLiveStatus(_ status: SovereignLiveStatusPayload) {
+        isTextModelLoaded = status.textModelLoaded
+        loadedTextModelId = status.textModelLoaded ? status.loadedTextModelId : nil
+
+        guard let current = modelsState else { return }
+        let patchedModels = current.models.map { item -> RemoteModelItemDto in
+            let cat = item.categoryName.uppercased()
+            let nextLoaded: Bool
+            switch cat {
+            case "LLM":
+                if item.isVirtualSharedLlm {
+                    nextLoaded = item.isLoaded
+                } else {
+                    nextLoaded = status.textModelLoaded && (
+                        status.loadedTextModelId.map { $0.caseInsensitiveCompare(item.modelId) == .orderedSame } ?? item.isLoaded
+                    )
+                }
+            case "ASR":
+                nextLoaded = status.asrModelLoaded && (
+                    current.activeAsrBackendId.caseInsensitiveCompare(item.modelId) == .orderedSame || item.isLoaded
+                )
+            case "EMBEDDINGS":
+                nextLoaded = status.embeddingModelLoaded && (
+                    current.activeEmbeddingBackendId.caseInsensitiveCompare(item.modelId) == .orderedSame || item.isLoaded
+                )
+            default:
+                nextLoaded = item.isLoaded
+            }
+            guard nextLoaded != item.isLoaded else { return item }
+            return RemoteModelItemDto(
+                modelId: item.modelId,
+                categoryName: item.categoryName,
+                displayName: item.displayName,
+                recommendedTier: item.recommendedTier,
+                isPresent: item.isPresent,
+                isLoaded: nextLoaded,
+                sizeBytes: item.sizeBytes,
+                approxDownloadMb: item.approxDownloadMb,
+                requiresHfToken: item.requiresHfToken,
+                isVirtualSharedLlm: item.isVirtualSharedLlm,
+                downloadState: item.downloadState,
+                downloadProgress: item.downloadProgress,
+                bytesDownloaded: item.bytesDownloaded,
+                totalBytes: item.totalBytes,
+                errorMessage: item.errorMessage,
+                supportsThinking: item.supportsThinking
+            )
+        }
+        if patchedModels != current.models {
+            modelsState = SovereignModelsStatePayload(
+                activeProfileLabel: current.activeProfileLabel,
+                tierOverrideName: current.tierOverrideName,
+                detectedRamGb: current.detectedRamGb,
+                totalPssMb: current.totalPssMb,
+                hardPssLimitMb: current.hardPssLimitMb,
+                freeStorageBytes: current.freeStorageBytes,
+                preferredLlmModelId: current.preferredLlmModelId,
+                activeAsrBackendId: current.activeAsrBackendId,
+                activeEmbeddingBackendId: current.activeEmbeddingBackendId,
+                hasHfToken: current.hasHfToken,
+                activeDownloadCount: current.activeDownloadCount,
+                models: patchedModels,
+                timestampMs: current.timestampMs
+            )
+        }
     }
 
     private func applyLiveCaptionIfChanged(_ next: SovereignLiveCaptionPayload) {
@@ -2391,29 +2793,125 @@ public final class RemoteSovereignController {
         }
     }
 
+    public func refreshNotificationPermissionStatus(resyncRemindersIfAuthorized: Bool = false) {
+        #if os(iOS)
+        Task {
+            let settings = await UNUserNotificationCenter.current().notificationSettings()
+            notificationAuthorizationStatus = settings.authorizationStatus
+            notificationBannersDisabled = (settings.authorizationStatus == .authorized && settings.alertSetting == .disabled)
+            if resyncRemindersIfAuthorized && notificationPermissionGuidance.canDeliverSystemAlerts {
+                syncLocalTaskReminders(tasks: snapshot.tasks)
+            } else if !notificationPermissionGuidance.canDeliverSystemAlerts {
+                scheduledLocalReminderCount = 0
+            }
+        }
+        #endif
+    }
+
+    public func requestOrOpenNotificationSettings() {
+        #if os(iOS)
+        Task {
+            let center = UNUserNotificationCenter.current()
+            let settings = await center.notificationSettings()
+            notificationAuthorizationStatus = settings.authorizationStatus
+            notificationBannersDisabled = (settings.authorizationStatus == .authorized && settings.alertSetting == .disabled)
+            switch notificationPermissionGuidance.primaryAction {
+            case .requestSystemPrompt:
+                let granted = (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
+                let updated = await center.notificationSettings()
+                notificationAuthorizationStatus = updated.authorizationStatus
+                notificationBannersDisabled = (updated.authorizationStatus == .authorized && updated.alertSetting == .disabled)
+                if granted && notificationPermissionGuidance.canDeliverSystemAlerts {
+                    syncLocalTaskReminders(tasks: snapshot.tasks)
+                    showNotice("Notifications enabled for meeting task reminders.")
+                } else {
+                    scheduledLocalReminderCount = 0
+                    showNotice("Notifications are off — enable anytime in iOS Settings.")
+                }
+            case .openSystemSettings:
+                SunboSystemSettings.openNotificationSettings()
+                showNotice("Enable notifications for Sunbo in iOS Settings, then return here.")
+            case .none:
+                syncLocalTaskReminders(tasks: snapshot.tasks)
+            }
+        }
+        #endif
+    }
+
+    public func sendTestLocalNotification() {
+        #if os(iOS)
+        Task {
+            let center = UNUserNotificationCenter.current()
+            var settings = await center.notificationSettings()
+            if settings.authorizationStatus == .notDetermined {
+                _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
+                settings = await center.notificationSettings()
+            }
+            notificationAuthorizationStatus = settings.authorizationStatus
+            notificationBannersDisabled = (settings.authorizationStatus == .authorized && settings.alertSetting == .disabled)
+            guard notificationPermissionGuidance.canDeliverSystemAlerts else {
+                showNotice(
+                    notificationPermissionGuidance.bannersDisabled
+                        ? "Alert banners are off in iOS Settings — enable Banners to receive alerts."
+                        : "Notifications are disabled in iOS Settings."
+                )
+                return
+            }
+            let content = UNMutableNotificationContent()
+            content.title = "Sunbo Reminders Active"
+            content.body = "On-device meeting task & commitment alerts are working."
+            content.sound = .default
+            let req = UNNotificationRequest(
+                identifier: "sunbo-test-\(Int(Date().timeIntervalSince1970))",
+                content: content,
+                trigger: UNTimeIntervalNotificationTrigger(timeInterval: 1.5, repeats: false)
+            )
+            do {
+                try await center.add(req)
+                showNotice("Test notification scheduled (1.5s).")
+            } catch {
+                showNotice("Could not schedule test alert: \(error.localizedDescription)")
+            }
+        }
+        #endif
+    }
+
     private func syncLocalTaskReminders(tasks: [RemoteTaskDto]) {
+        onSnapshotUpdated?(snapshot)
+        #if os(macOS)
+        // macOS schedules rich task + commitment reminders via MacNotificationManager.
+        return
+        #else
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let scheduledOpen = tasks.filter { task in
             task.statusName == "OPEN" && (task.dueAtMs ?? 0) > nowMs + 5_000
         }
         let center = UNUserNotificationCenter.current()
-        if !scheduledOpen.isEmpty && !hasRequestedNotificationPermission {
-            hasRequestedNotificationPermission = true
-            Task {
-                _ = try? await center.requestAuthorization(options: [.alert, .sound])
-            }
-        }
         Task {
+            let settings = await center.notificationSettings()
+            notificationAuthorizationStatus = settings.authorizationStatus
+            notificationBannersDisabled = (settings.authorizationStatus == .authorized && settings.alertSetting == .disabled)
+            let canDeliver = (settings.authorizationStatus == .authorized && settings.alertSetting != .disabled)
+                || settings.authorizationStatus == .provisional
+                || settings.authorizationStatus == .ephemeral
+
+            guard canDeliver else {
+                scheduledLocalReminderCount = 0
+                return
+            }
+
             let pending = await center.pendingNotificationRequests()
             let existingTaskNotifIds = pending
                 .map(\.identifier)
                 .filter { $0.hasPrefix("sunbo-task-") }
-            let desiredIds = Set(scheduledOpen.prefix(32).map { "sunbo-task-\($0.taskId)" })
+            let desiredTasks = Array(scheduledOpen.prefix(32))
+            let desiredIds = Set(desiredTasks.map { "sunbo-task-\($0.taskId)" })
             let staleIds = existingTaskNotifIds.filter { !desiredIds.contains($0) }
             if !staleIds.isEmpty {
                 center.removePendingNotificationRequests(withIdentifiers: staleIds)
             }
-            for task in scheduledOpen.prefix(32) {
+            var addedCount = 0
+            for task in desiredTasks {
                 guard let dueMs = task.dueAtMs else { continue }
                 let identifier = "sunbo-task-\(task.taskId)"
                 let dueDate = Date(timeIntervalSince1970: Double(dueMs) / 1000.0)
@@ -2424,16 +2922,20 @@ public final class RemoteSovereignController {
                 content.sound = .default
                 let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
                 let req = UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
-                try? await center.add(req)
+                if (try? await center.add(req)) != nil {
+                    addedCount += 1
+                }
             }
+            scheduledLocalReminderCount = addedCount
         }
+        #endif
     }
 
     private func clearAllLocalTaskReminders() {
         let center = UNUserNotificationCenter.current()
         Task {
             let pending = await center.pendingNotificationRequests()
-            let ids = pending.map(\.identifier).filter { $0.hasPrefix("sunbo-task-") }
+            let ids = pending.map(\.identifier).filter { $0.hasPrefix("sunbo-task-") || $0.hasPrefix("sunbo-mac-task-") }
             if !ids.isEmpty {
                 center.removePendingNotificationRequests(withIdentifiers: ids)
             }
@@ -2477,6 +2979,10 @@ public final class RemoteSovereignController {
                 }
                 if st != .ready && st != .synchronizing {
                     self.iosTransferManager.onBleConnectionStateChanged(st)
+                }
+                if st == .disconnected {
+                    self.isTextModelLoaded = false
+                    self.loadedTextModelId = nil
                 }
                 if st == .disconnected && self.isAskingRemote {
                     self.askTimeoutTask?.cancel()
@@ -2550,6 +3056,7 @@ public final class RemoteSovereignController {
             Task { @MainActor in
                 guard let self, self.modelsState != state else { return }
                 self.modelsState = state
+                self.syncLoadedModelFlagsFromModelsState(state)
                 self.checkPendingModelDownloadCompletion(state)
             }
         }
@@ -2630,6 +3137,12 @@ public final class RemoteSovereignController {
             if let modelId = ev.activeModelId, !modelId.isEmpty {
                 liveAskActivity.activeModelId = modelId
             }
+            if let stageCode = ev.stageCode?.uppercased(), stageCode == "GENERATING" || stageCode == "THINKING" {
+                isTextModelLoaded = true
+                if let modelId = ev.activeModelId, !modelId.isEmpty {
+                    loadedTextModelId = modelId
+                }
+            }
             if let tool = ev.activeToolName, !tool.isEmpty {
                 liveAskActivity.activeToolName = tool
             }
@@ -2670,6 +3183,11 @@ public final class RemoteSovereignController {
             return
         }
 
+        isTextModelLoaded = true
+        if let modelId = ev.activeModelId, !modelId.isEmpty {
+            loadedTextModelId = modelId
+        }
+
         let finalAns = (ev.fullAnswer?.isEmpty == false ? ev.fullAnswer! : streamingAskText).trimmingCharacters(in: .whitespacesAndNewlines)
         let finalElapsedMs: Int64 = ev.elapsedMs > 0
             ? ev.elapsedMs
@@ -2692,6 +3210,9 @@ public final class RemoteSovereignController {
         if activeAskIsTimeline {
             timelineAskAnswer = completed
             activeAskIsTimeline = false
+        } else if activeAskIsGeneralChat {
+            generalChatTurns = Array((generalChatTurns + [completed]).suffix(12))
+            activeAskIsGeneralChat = false
         } else {
             latestAskAnswer = completed
             askSessionTurns = Array((askSessionTurns + [completed]).suffix(6))
@@ -2708,7 +3229,7 @@ public final class RemoteSovereignController {
         watchdogTask?.cancel()
         watchdogTask = Task { [weak self] in
             while !Task.isCancelled {
-                let intervalSeconds: Int = (self?.liveStatus?.isListening == true) ? 10 : 25
+                let intervalSeconds: Int = (self?.liveStatus?.isListening == true) ? 10 : 15
                 try? await Task.sleep(for: .seconds(intervalSeconds))
                 guard let self, self.isPaired else { continue }
                 if self.bleState == .ready {
@@ -2724,12 +3245,15 @@ public final class RemoteSovereignController {
                         self.iosTransferManager.triggerUploadDrain()
                     } else {
                         self.consecutiveWatchdogMisses += 1
-                        if self.consecutiveWatchdogMisses >= 3 {
+                        if self.consecutiveWatchdogMisses >= 2 {
                             self.isLinkStale = true
                             self.consecutiveWatchdogMisses = 0
                             self.bleManager.connectToPairedVault(forceReset: true)
                         }
                     }
+                } else if self.bleState == .disconnected && self.bluetoothState == .poweredOn {
+                    // Extra foreground safety net so neither Mac nor iPhone stays stuck offline after a Vault restart.
+                    self.bleManager.connectToPairedVault()
                 }
             }
         }

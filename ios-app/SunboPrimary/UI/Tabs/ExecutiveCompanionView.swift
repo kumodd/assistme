@@ -58,13 +58,13 @@ public struct ExecutiveCompanionSheet: View {
             }
             .background(SunboPalette.canvas.ignoresSafeArea())
             .navigationTitle("Executive Chief of Staff")
-            .navigationBarTitleDisplayMode(.inline)
+            .sunboInlineNavigationBar()
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .sunboLeading) {
                     Button("Done") { dismiss() }
                         .font(.subheadline.weight(.semibold))
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .sunboTrailing) {
                     Button {
                         controller.refreshDailyExecutiveBriefing()
                     } label: {

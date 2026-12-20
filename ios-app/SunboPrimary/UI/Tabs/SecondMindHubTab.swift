@@ -1,7 +1,9 @@
 import Charts
 import SunboProtocol
 import SwiftUI
+#if canImport(UIKit)
 import UIKit
+#endif
 
 public enum SecondMindSegment: String, CaseIterable, Sendable {
     case vault = "Vault"
@@ -96,9 +98,9 @@ public struct SecondMindHubTab: View {
         }
         .background(SunboPalette.canvas.ignoresSafeArea())
         .navigationTitle("2nd Mind")
-        .navigationBarTitleDisplayMode(.inline)
+        .sunboInlineNavigationBar()
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .sunboTrailing) {
                 HStack(spacing: 12) {
                     Menu {
                         Button { executiveSheetSegment = .briefing } label: {
@@ -362,7 +364,7 @@ public struct SecondMindHubTab: View {
             SoftPillButton(
                 "Brief me on \(entityName)",
                 systemImage: "sparkles",
-                fg: .white,
+                fg: SunboPalette.onInkPrimary,
                 bg: SunboPalette.inkPrimary,
                 border: nil
             ) {
@@ -959,7 +961,7 @@ public struct SecondMindHubTab: View {
                         let active = taskFilter == code
                         SoftPillButton(
                             label,
-                            fg: active ? .white : SunboPalette.inkSecondary,
+                            fg: active ? SunboPalette.onInkPrimary : SunboPalette.inkSecondary,
                             bg: active ? SunboPalette.inkPrimary : SunboPalette.surface,
                             border: active ? nil : SunboPalette.border
                         ) {
@@ -1163,7 +1165,7 @@ private struct EditMemorySheet: View {
                 }
             }
             .navigationTitle("Edit Memory")
-            .navigationBarTitleDisplayMode(.inline)
+            .sunboInlineNavigationBar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
@@ -1237,8 +1239,8 @@ private struct TaskEditorSheet: View {
                                     dueLabel = preset
                                 } label: {
                                     Text(preset)
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(selected ? .white : SunboPalette.inkSecondary)
+                                        .font(SunboTypography.labelMedium.weight(.semibold))
+                                        .foregroundStyle(selected ? SunboPalette.onInkPrimary : SunboPalette.inkSecondary)
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 6)
                                         .background(selected ? SunboPalette.inkPrimary : SunboPalette.tonalPill)
@@ -1261,7 +1263,7 @@ private struct TaskEditorSheet: View {
                 }
             }
             .navigationTitle(existing == nil ? "New Task" : "Edit Task")
-            .navigationBarTitleDisplayMode(.inline)
+            .sunboInlineNavigationBar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
@@ -1355,9 +1357,9 @@ private struct SummaryReaderSheet: View {
             }
             .background(SunboPalette.canvas.ignoresSafeArea())
             .navigationTitle("Digest")
-            .navigationBarTitleDisplayMode(.inline)
+            .sunboInlineNavigationBar()
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .sunboLeading) {
                     ShareLink(item: "\(summary.title)\n\n\(summary.markdownBody)") {
                         Image(systemName: "square.and.arrow.up")
                     }

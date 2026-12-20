@@ -1,25 +1,37 @@
 import SunboProtocol
 import SwiftUI
 import UIKit
+@preconcurrency import UserNotifications
 
 /// Application delegate ensuring `AppEnvironment.shared` (and therefore `CBCentralManager` with
 /// persistent restore identifier `com.personalai.sunbo.sovereign.central`) initializes immediately
 /// inside `application(_:didFinishLaunchingWithOptions:)`—even when iOS wakes Sunbo headlessly
 /// in the background after memory eviction via CoreBluetooth State Restoration.
 @MainActor
-final class SunboAppDelegate: NSObject, UIApplicationDelegate {
+final class SunboAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        UNUserNotificationCenter.current().delegate = self
         let env = AppEnvironment.shared
         let launchedInBackground = (application.applicationState == .background)
             || (launchOptions?[.bluetoothCentrals] != nil)
         env.bleManager.setAppForegroundState(!launchedInBackground)
         if launchedInBackground {
             env.controller.onAppEnteredBackground()
+        } else {
+            env.controller.refreshNotificationPermissionStatus(resyncRemindersIfAuthorized: true)
         }
         return true
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound, .list])
     }
 }
 
@@ -34,12 +46,12 @@ struct SunboPrimaryApp: App {
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("--debug-preview-timeline") {
                 DebugTimelinePreviewHost(controller: env.controller)
-                    .preferredColorScheme(.dark)
-                    .tint(SunboPalette.heroCoral)
+                    .preferredColorScheme(env.controller.keyBundle.isStealthDark ? .dark : .light)
+                    .tint(SunboPalette.linkBlue)
             } else if ProcessInfo.processInfo.arguments.contains("--e2e-timeline-ai") {
                 DebugTimelineE2ERunnerHost(controller: env.controller)
-                    .preferredColorScheme(.dark)
-                    .tint(SunboPalette.heroCoral)
+                    .preferredColorScheme(env.controller.keyBundle.isStealthDark ? .dark : .light)
+                    .tint(SunboPalette.linkBlue)
             } else {
                 mainRootContent
             }
@@ -62,7 +74,7 @@ struct SunboPrimaryApp: App {
             }
         }
         .preferredColorScheme(env.controller.keyBundle.isStealthDark ? .dark : .light)
-        .tint(SunboPalette.heroCoral)
+        .tint(SunboPalette.linkBlue)
         .onChange(of: scenePhase) { _, newPhase in
             env.privacyLockManager.handleScenePhaseChange(newPhase)
             switch newPhase {

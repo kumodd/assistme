@@ -232,7 +232,11 @@ data class SovereignLiveStatusPayload(
     val estimatedQueueSecondsRemaining: Int = 0,
     val thermalPaused: Boolean = false,
     val activeSessionBookmarkCount: Int = 0,
-    val pipelineQueueItems: List<RemotePipelineQueueItemDto> = emptyList()
+    val pipelineQueueItems: List<RemotePipelineQueueItemDto> = emptyList(),
+    val textModelLoaded: Boolean = false,
+    val loadedTextModelId: String? = null,
+    val asrModelLoaded: Boolean = false,
+    val embeddingModelLoaded: Boolean = false
 )
 
 @Serializable
@@ -279,7 +283,9 @@ data class SovereignAskRequestPayload(
     val customSystemPrompt: String? = null,
     val toolPolicyMode: String? = null,
     val thinkingBudget: Int? = null,
-    val preferredModelId: String? = null
+    val preferredModelId: String? = null,
+    val generalChatMode: Boolean = false,
+    val attachedDocumentsContext: String? = null
 )
 
 @Serializable

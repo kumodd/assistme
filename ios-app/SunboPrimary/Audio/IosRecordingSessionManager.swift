@@ -2,7 +2,9 @@ import AVFoundation
 import Foundation
 import Observation
 import SunboProtocol
+#if os(iOS)
 import UIKit
+#endif
 
 public enum IosCaptureError: Error, LocalizedError {
     case forbiddenCaptureMode(String)
@@ -73,7 +75,9 @@ public final class IosRecordingSessionManager {
     private var pausedByInterruption: Bool = false
     private var interruptionObserver: NSObjectProtocol?
     private var routeObserver: NSObjectProtocol?
+    #if os(iOS)
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
+    #endif
 
     private let maxSegmentPcmBytes: Int64 = Int64(WavFileHelper.byteRate) * 45 // 45s per WAV segment (~1.44 MB)
 
@@ -89,6 +93,7 @@ public final class IosRecordingSessionManager {
     }
 
     public func refreshPermissionStatus() {
+        #if os(iOS)
         switch AVAudioApplication.shared.recordPermission {
         case .granted:
             micPermissionAuthorized = true
@@ -97,10 +102,17 @@ public final class IosRecordingSessionManager {
         @unknown default:
             micPermissionAuthorized = false
         }
+        #elseif os(macOS)
+        micPermissionAuthorized = (AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
+        #endif
     }
 
     public func requestMicrophonePermission() async -> Bool {
+        #if os(iOS)
         let granted = await AVAudioApplication.requestRecordPermission()
+        #elseif os(macOS)
+        let granted = await AVCaptureDevice.requestAccess(for: .audio)
+        #endif
         micPermissionAuthorized = granted
         return granted
     }
@@ -271,7 +283,9 @@ public final class IosRecordingSessionManager {
             transferState: .queued,
             endTimestampMs: nowMs
         )
+        #if os(iOS)
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        #endif
 
         let finalizedId = sid
         activeSessionId = nil
@@ -292,9 +306,11 @@ public final class IosRecordingSessionManager {
     // MARK: - Private AVAudioEngine + WAV Segmentation
 
     private func activateAudioSessionAndOpenNextSegment(sessionId: String) throws {
+        #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord, mode: .spokenAudio, options: [.allowBluetooth, .defaultToSpeaker])
         try session.setActive(true)
+        #endif
 
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
@@ -579,6 +595,7 @@ public final class IosRecordingSessionManager {
 
     private func installAudioObservers() {
         removeAudioObservers()
+        #if os(iOS)
         let center = NotificationCenter.default
         interruptionObserver = center.addObserver(
             forName: AVAudioSession.interruptionNotification,
@@ -612,6 +629,7 @@ public final class IosRecordingSessionManager {
         ) { _ in
             // Engine tap handles route switches cleanly; pause observer guarantees no silent sample drops.
         }
+        #endif
     }
 
     private func removeAudioObservers() {
@@ -626,24 +644,30 @@ public final class IosRecordingSessionManager {
     }
 
     private func beginStopBackgroundTask() {
+        #if os(iOS)
         endStopBackgroundTask()
         backgroundTaskId = Self.beginBackgroundFinalizeTask { [weak self] in
             Task { @MainActor [weak self] in
                 self?.endStopBackgroundTask()
             }
         }
+        #endif
     }
 
+    #if os(iOS)
     private nonisolated static func beginBackgroundFinalizeTask(
         onExpire: @Sendable @escaping () -> Void
     ) -> UIBackgroundTaskIdentifier {
         UIApplication.shared.beginBackgroundTask(withName: "FinalizeSunboIosRecording", expirationHandler: onExpire)
     }
+    #endif
 
     private func endStopBackgroundTask() {
+        #if os(iOS)
         if backgroundTaskId != .invalid {
             UIApplication.shared.endBackgroundTask(backgroundTaskId)
             backgroundTaskId = .invalid
         }
+        #endif
     }
 }

@@ -401,4 +401,118 @@ public enum VaultModelAdvisor {
 
         return s
     }
+
+    public static func summarizeStation(modelsState state: SovereignModelsStatePayload) -> VaultModelStationSummary {
+        let specs: [(category: String, label: String, preferredId: String)] = [
+            ("LLM", "Text", state.preferredLlmModelId),
+            ("ASR", "Speech", state.activeAsrBackendId),
+            ("EMBEDDINGS", "Search", state.activeEmbeddingBackendId)
+        ]
+        let ramGb = Double(state.detectedRamGb)
+        let freeGb = Double(state.freeStorageBytes) / (1024.0 * 1024.0 * 1024.0)
+
+        var categoryStations: [ModelCategoryStation] = []
+        var unloadedLoadQueue: [RemoteModelItemDto] = []
+        var missing: [ModelCategoryStation] = []
+        var everyPresentCategoryHasSingle = true
+
+        for spec in specs {
+            let group = state.models.filter { $0.categoryName.uppercased() == spec.category }
+            let realDownloaded = group.filter { $0.isPresent && !$0.isVirtualSharedLlm }
+            let virtualLoaded = group.first(where: { $0.isVirtualSharedLlm && $0.isLoaded })
+            let loaded = group.first(where: { $0.isLoaded }) ?? virtualLoaded
+            let downloadingItem = group.first(where: { isActivelyDownloading($0) })
+
+            let recommendedDownload: RemoteModelItemDto?
+            if realDownloaded.isEmpty && loaded == nil {
+                let notPresent = group.filter { !$0.isPresent && !$0.isVirtualSharedLlm }
+                let fitsStorage = notPresent.filter { item in
+                    state.freeStorageBytes <= 0 || Double(item.approxDownloadMb) * 1.4 <= freeGb * 1024.0
+                }
+                let pool = fitsStorage.isEmpty ? notPresent : fitsStorage
+                recommendedDownload = rankModels(
+                    pool,
+                    detectedRamGb: ramGb,
+                    profile: .summary,
+                    preferredId: spec.preferredId
+                ).first
+            } else {
+                recommendedDownload = nil
+            }
+
+            let station = ModelCategoryStation(
+                categoryName: spec.category,
+                displayLabel: spec.label,
+                loadedModel: loaded,
+                downloadedModels: realDownloaded,
+                recommendedDownload: recommendedDownload,
+                isDownloading: downloadingItem != nil,
+                downloadProgress: downloadingItem?.downloadProgress ?? 0
+            )
+            categoryStations.append(station)
+
+            if loaded == nil && !realDownloaded.isEmpty {
+                if realDownloaded.count > 1 {
+                    everyPresentCategoryHasSingle = false
+                }
+                let preferred = realDownloaded.first(where: { $0.modelId == spec.preferredId }) ?? realDownloaded.first
+                if let preferred {
+                    unloadedLoadQueue.append(preferred)
+                }
+            } else if loaded == nil && realDownloaded.isEmpty {
+                missing.append(station)
+            }
+        }
+
+        let allCoreLoaded = categoryStations.allSatisfy { $0.isLoaded }
+        let canOneClickLoadAll = !unloadedLoadQueue.isEmpty && everyPresentCategoryHasSingle
+
+        let ramText = state.detectedRamGb > 0 ? String(format: "%.1f GB RAM", state.detectedRamGb) : "Unknown RAM"
+        let storageText = state.freeStorageBytes > 0 ? String(format: "%.1f GB free", freeGb) : "Storage unknown"
+        let profileText = state.activeProfileLabel.isEmpty ? "Standard" : state.activeProfileLabel
+        let capacityLabel = "\(ramText) • \(storageText) • \(profileText)"
+
+        return VaultModelStationSummary(
+            categories: categoryStations,
+            detectedRamGb: state.detectedRamGb,
+            freeStorageBytes: state.freeStorageBytes,
+            activeProfileLabel: profileText,
+            totalPssMb: state.totalPssMb,
+            hardPssLimitMb: state.hardPssLimitMb,
+            allCoreLoaded: allCoreLoaded,
+            unloadedDownloadedModelsTextFirst: unloadedLoadQueue,
+            canOneClickLoadAll: canOneClickLoadAll,
+            missingCategories: missing,
+            capacitySummaryLabel: capacityLabel
+        )
+    }
+}
+
+public struct ModelCategoryStation: Sendable, Equatable, Identifiable {
+    public var id: String { categoryName }
+    public let categoryName: String
+    public let displayLabel: String
+    public let loadedModel: RemoteModelItemDto?
+    public let downloadedModels: [RemoteModelItemDto]
+    public let recommendedDownload: RemoteModelItemDto?
+    public let isDownloading: Bool
+    public let downloadProgress: Float
+
+    public var isLoaded: Bool { loadedModel != nil }
+    public var isDownloaded: Bool { loadedModel != nil || !downloadedModels.isEmpty }
+    public var hasSingleDownload: Bool { downloadedModels.count == 1 }
+}
+
+public struct VaultModelStationSummary: Sendable, Equatable {
+    public let categories: [ModelCategoryStation]
+    public let detectedRamGb: Float
+    public let freeStorageBytes: Int64
+    public let activeProfileLabel: String
+    public let totalPssMb: Int
+    public let hardPssLimitMb: Int
+    public let allCoreLoaded: Bool
+    public let unloadedDownloadedModelsTextFirst: [RemoteModelItemDto]
+    public let canOneClickLoadAll: Bool
+    public let missingCategories: [ModelCategoryStation]
+    public let capacitySummaryLabel: String
 }

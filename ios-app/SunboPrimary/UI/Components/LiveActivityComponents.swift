@@ -305,12 +305,14 @@ public struct ModelReadinessSheet: View {
                         HStack {
                             StatusPill(request.decision.taskProfile.displayName, fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft, systemImage: "sparkles")
                             Spacer()
-                            if let ram = controller.modelsState?.detectedRamGb, ram > 0 {
+                            if let station = controller.modelStation {
+                                StatusPill(station.capacitySummaryLabel, fg: SunboPalette.inkSecondary, bg: SunboPalette.surface, systemImage: "memorychip")
+                            } else if let ram = controller.modelsState?.detectedRamGb, ram > 0 {
                                 StatusPill(String(format: "%.1f GB RAM", ram), fg: SunboPalette.inkSecondary, bg: SunboPalette.surface, systemImage: "memorychip")
                             }
                         }
                         Text("\"\(request.question)\"")
-                            .font(.subheadline)
+                            .font(SunboTypography.bodyMedium)
                             .foregroundStyle(SunboPalette.inkPrimary)
                             .lineLimit(3)
                     }
@@ -321,12 +323,12 @@ public struct ModelReadinessSheet: View {
             }
             .background(SunboPalette.canvas.ignoresSafeArea())
             .navigationTitle("Local Model Check")
-            .navigationBarTitleDisplayMode(.inline)
+            .sunboInlineNavigationBar()
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .sunboLeading) {
                     Button("Close", action: onDismiss)
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .sunboTrailing) {
                     Button("All Models") {
                         onDismiss()
                         onOpenSettings()
@@ -475,5 +477,161 @@ public struct ModelReadinessSheet: View {
                 }
             }
         }
+    }
+}
+
+/// Compact Model Station strip displaying Text (LLM), Speech (ASR), and Search (Emb) readiness,
+/// a 1-click "Load All Models" button (Text first) when each category has 1 downloaded model,
+/// and RAM/storage-capacity-aware download suggestions when missing.
+public struct VaultModelStationStrip: View {
+    @Bindable public var controller: RemoteSovereignController
+    public let onOpenModels: () -> Void
+
+    public init(controller: RemoteSovereignController, onOpenModels: @escaping () -> Void) {
+        self.controller = controller
+        self.onOpenModels = onOpenModels
+    }
+
+    public var body: some View {
+        if controller.isReady, let station = controller.modelStation {
+            VStack(alignment: .leading, spacing: 6) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(station.categories) { cat in
+                            categoryPill(cat)
+                        }
+
+                        if controller.isLoadingAllModels {
+                            HStack(spacing: 5) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(SunboPalette.linkBlue)
+                                Text(controller.loadingAllProgressLabel ?? "Loading…")
+                                    .font(SunboTypography.labelSmall.weight(.semibold))
+                                    .foregroundStyle(SunboPalette.linkBlue)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(SunboPalette.linkBlueSoft, in: Capsule())
+                        } else if station.allCoreLoaded {
+                            StatusPill("All Loaded", fg: SunboPalette.emerald, bg: SunboPalette.emeraldSoft, systemImage: "checkmark.circle.fill")
+                        } else if station.canOneClickLoadAll {
+                            Button {
+                                controller.loadAllDownloadedModelsTextFirst()
+                            } label: {
+                                Label("Load All Models", systemImage: "play.fill")
+                                    .font(SunboTypography.labelSmall.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(SunboPalette.heroCoral, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Loads Text model first, then Speech & Search models")
+                        } else if !station.unloadedDownloadedModelsTextFirst.isEmpty {
+                            if let textModel = station.unloadedDownloadedModelsTextFirst.first(where: { $0.categoryName.uppercased() == "LLM" }) {
+                                Button {
+                                    controller.loadRemoteModel(textModel.modelId, categoryName: textModel.categoryName)
+                                } label: {
+                                    Label("Load Text", systemImage: "play.fill")
+                                        .font(SunboTypography.labelSmall.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 4)
+                                        .background(SunboPalette.heroCoral, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            Button("Choose Models", action: onOpenModels)
+                                .font(SunboTypography.labelSmall.weight(.semibold))
+                                .foregroundStyle(SunboPalette.linkBlue)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(SunboPalette.linkBlueSoft, in: Capsule())
+                                .buttonStyle(.plain)
+                        } else {
+                            Button("Manage Models", action: onOpenModels)
+                                .font(SunboTypography.labelSmall.weight(.semibold))
+                                .foregroundStyle(SunboPalette.linkBlue)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(SunboPalette.linkBlueSoft, in: Capsule())
+                                .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                if let missingText = station.missingCategories.first(where: { $0.categoryName == "LLM" }),
+                   let rec = missingText.recommendedDownload,
+                   !missingText.isDownloading {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(SunboPalette.amber)
+                        Text("Suggested for \(station.capacitySummaryLabel): \(rec.displayName) (~\(rec.approxDownloadMb) MB)")
+                            .font(SunboTypography.labelSmall)
+                            .foregroundStyle(SunboPalette.inkSecondary)
+                            .lineLimit(1)
+                        Spacer()
+                        Button("Download") {
+                            controller.downloadRemoteModel(rec.modelId)
+                        }
+                        .font(SunboTypography.labelSmall.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(SunboPalette.linkBlue, in: Capsule())
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 7)
+            .background(SunboPalette.surfaceMuted)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(SunboPalette.border)
+                    .frame(height: 1)
+            }
+        }
+    }
+
+    private func categoryPill(_ cat: ModelCategoryStation) -> some View {
+        let dotColor: Color
+        let fg: Color
+        let bg: Color
+        let suffix: String
+        if cat.isDownloading {
+            dotColor = SunboPalette.linkBlue
+            fg = SunboPalette.linkBlue
+            bg = SunboPalette.linkBlueSoft
+            suffix = "\(Int((cat.downloadProgress * 100).rounded()))%"
+        } else if cat.isLoaded {
+            dotColor = SunboPalette.emerald
+            fg = SunboPalette.emerald
+            bg = SunboPalette.emeraldSoft
+            suffix = "Loaded"
+        } else if cat.isDownloaded {
+            dotColor = SunboPalette.amber
+            fg = SunboPalette.amber
+            bg = SunboPalette.amberSoft
+            suffix = cat.hasSingleDownload ? "Ready" : "\(cat.downloadedModels.count) ready"
+        } else {
+            dotColor = SunboPalette.inkMuted
+            fg = SunboPalette.inkMuted
+            bg = SunboPalette.surface
+            suffix = "Missing"
+        }
+        return HStack(spacing: 4) {
+            Circle().fill(dotColor).frame(width: 6, height: 6)
+            Text("\(cat.displayLabel): \(suffix)")
+                .font(SunboTypography.labelSmall.weight(.medium))
+                .foregroundStyle(fg)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(bg, in: Capsule())
+        .overlay(Capsule().stroke(SunboPalette.borderSubtle, lineWidth: 1))
     }
 }

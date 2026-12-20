@@ -15,10 +15,15 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.personalai.primary.ai.contracts.AsrBackendId
+import com.personalai.primary.ai.contracts.AsrEngine
 import com.personalai.primary.ai.contracts.AsrScriptMode
 import com.personalai.primary.ai.contracts.EmbeddingBackendId
+import com.personalai.primary.ai.contracts.EmbeddingEngine
+import com.personalai.primary.ai.contracts.LlmEngine
 import com.personalai.primary.ai.models.LocalModelRegistry
 import com.personalai.primary.ai.models.LocalModelStatus
+import com.personalai.primary.ai.models.ModelCategory
+import com.personalai.primary.speaker.SpeakerEmbeddingService
 import com.personalai.primary.ai.runtime.AiRuntimeInstallState
 import com.personalai.primary.ai.runtime.DeviceTierManager
 import com.personalai.primary.ai.runtime.DynamicAiRuntimeManager
@@ -123,6 +128,7 @@ data class SovereignVaultUiState(
     val residencySnapshot: RuntimeResidencySnapshot = RuntimeResidencySnapshot(),
     val aiRuntimeState: AiRuntimeInstallState = AiRuntimeInstallState.Checking,
     val localModels: List<LocalModelStatus> = emptyList(),
+    val busyModelIds: Set<String> = emptySet(),
     val localAiNotice: String? = null,
     val insights: SecondMindInsightsSnapshot = SecondMindInsightsSnapshot(),
     val tasks: List<TaskReminderEntity> = emptyList(),
@@ -176,6 +182,10 @@ class SovereignVaultViewModel @Inject constructor(
     private val deviceTierManager: DeviceTierManager,
     private val aiRuntimeManager: DynamicAiRuntimeManager,
     private val localModelRegistry: LocalModelRegistry,
+    private val llmEngine: LlmEngine,
+    private val asrEngine: AsrEngine,
+    private val embeddingEngine: EmbeddingEngine,
+    private val speakerEmbeddingService: SpeakerEmbeddingService,
     private val bleHostManager: SovereignBleHostManager,
     private val syncExporter: SovereignVaultSyncExporter,
     private val sessionManager: AndroidRecordingSessionManager,
@@ -205,6 +215,7 @@ class SovereignVaultViewModel @Inject constructor(
     }
     private val _highlightedTranscriptId = MutableStateFlow<String?>(null)
     private val _localAiNotice = MutableStateFlow<String?>(null)
+    private val _busyModelIds = MutableStateFlow<Set<String>>(emptySet())
     private val _aiBrief = MutableStateFlow<String?>(null)
     private val _isGeneratingBrief = MutableStateFlow<Boolean>(false)
     private val _exportingSegmentId = MutableStateFlow<String?>(null)
@@ -430,9 +441,10 @@ class SovereignVaultViewModel @Inject constructor(
         deviceTierManager.snapshot,
         aiRuntimeManager.state,
         localModelRegistry.models,
-        _localAiNotice
-    ) { snap, runtimeState, models, notice ->
-        RuntimeBundle(snap, runtimeState, models, notice)
+        _localAiNotice,
+        _busyModelIds
+    ) { snap, runtimeState, models, notice, busyIds ->
+        RuntimeBundle(snap, runtimeState, models, notice, busyIds)
     }
 
     private val executiveSummaryCountsFlow = combine(
@@ -577,6 +589,7 @@ class SovereignVaultViewModel @Inject constructor(
             residencySnapshot = rtB.snapshot,
             aiRuntimeState = rtB.aiRuntimeState,
             localModels = rtB.models,
+            busyModelIds = rtB.busyModelIds,
             localAiNotice = rtB.notice,
             insights = memB.insights,
             tasks = memB.tasks,
@@ -617,7 +630,10 @@ class SovereignVaultViewModel @Inject constructor(
             if (sv.privacyKillSwitch) {
                 stateMachine.dispatch(SovereignCaptureEvent.PrivacyDisabledChanged(true))
             }
-            if (sv.remoteBleHostEnabled && bleHostManager.hasBleHostPermissions() && !SovereignBleHostService.isHostRunning) {
+            if ((sv.remoteBleHostEnabled || bleHostManager.pairingState.value.isPaired) &&
+                bleHostManager.hasBleHostPermissions() &&
+                !SovereignBleHostService.isHostRunning
+            ) {
                 SovereignBleHostService.start(context)
             }
         }
@@ -810,6 +826,97 @@ class SovereignVaultViewModel @Inject constructor(
         viewModelScope.launch(Dispatchers.IO) {
             deviceTierManager.releaseTransientModelsImmediately("Manual RAM release on Vault")
             _localAiNotice.value = "Released LLM & embedding RAM while keeping Silero VAD + ASR active."
+        }
+    }
+
+    fun loadModelFromHome(status: LocalModelStatus) {
+        val modelId = status.spec.id
+        if (modelId in _busyModelIds.value) return
+        val file = status.resolvedFile ?: run {
+            _storageNotice.value = "${status.spec.displayName} is not downloaded yet."
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _busyModelIds.value = _busyModelIds.value + modelId
+            try {
+                when (status.spec.category) {
+                    ModelCategory.LLM -> {
+                        val settings = primarySettingsRepo.getSettings()
+                        llmEngine.loadModel(
+                            modelId = modelId,
+                            modelFile = file,
+                            preferGpu = true,
+                            enableMtp = settings.enableMtp,
+                            maxTokens = status.spec.defaultContextTokens,
+                            enableAudioEncoder = status.spec.supportsAudioEncoder
+                        ).onSuccess { ms ->
+                            primarySettingsRepo.setPreferredLlmModelId(modelId)
+                            _storageNotice.value = "Loaded ${status.spec.displayName} in ${ms}ms."
+                        }.onFailure { err ->
+                            _storageNotice.value = "Failed loading ${status.spec.displayName}: ${err.message}"
+                        }
+                    }
+                    ModelCategory.ASR -> {
+                        val backend = AsrBackendId.fromWireId(modelId)
+                        asrEngine.preloadBackend(backend)
+                            .onSuccess { ms ->
+                                primarySettingsRepo.setAsrBackendId(backend)
+                                _storageNotice.value = "Loaded ${status.spec.displayName} in ${ms}ms."
+                            }
+                            .onFailure { err ->
+                                _storageNotice.value = "Failed loading ${status.spec.displayName}: ${err.message}"
+                            }
+                    }
+                    ModelCategory.EMBEDDINGS -> {
+                        val backend = EmbeddingBackendId.fromWireId(modelId)
+                        embeddingEngine.load(backend, file)
+                            .onSuccess { ms ->
+                                primarySettingsRepo.setEmbeddingBackendId(backend)
+                                _storageNotice.value = "Loaded ${status.spec.displayName} in ${ms}ms."
+                            }
+                            .onFailure { err ->
+                                _storageNotice.value = "Failed loading ${status.spec.displayName}: ${err.message}"
+                            }
+                    }
+                    ModelCategory.SPEAKER -> {
+                        if (modelId == SpeakerEmbeddingService.EMBEDDING_MODEL_ID) {
+                            speakerEmbeddingService.preload()
+                                .onSuccess { ms -> _storageNotice.value = "Loaded ${status.spec.displayName} in ${ms}ms." }
+                                .onFailure { err -> _storageNotice.value = "Failed loading ${status.spec.displayName}: ${err.message}" }
+                        } else {
+                            _storageNotice.value = "${status.spec.displayName} is ready for on-demand diarization."
+                        }
+                    }
+                }
+                deviceTierManager.refreshTelemetry()
+            } finally {
+                _busyModelIds.value = _busyModelIds.value - modelId
+            }
+        }
+    }
+
+    fun unloadModelFromHome(status: LocalModelStatus) {
+        val modelId = status.spec.id
+        if (modelId in _busyModelIds.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _busyModelIds.value = _busyModelIds.value + modelId
+            try {
+                when (status.spec.category) {
+                    ModelCategory.LLM -> {
+                        llmEngine.cancelActiveGeneration()
+                        if (llmEngine.isLoaded()) {
+                            llmEngine.unload()
+                        }
+                    }
+                    ModelCategory.ASR -> asrEngine.unloadStandbyBackends(except = null)
+                    ModelCategory.EMBEDDINGS -> embeddingEngine.unload()
+                    ModelCategory.SPEAKER -> speakerEmbeddingService.unload()
+                }
+                deviceTierManager.refreshTelemetry()
+                _storageNotice.value = "Unloaded ${status.spec.displayName} from Vault RAM."
+            } finally {
+                _busyModelIds.value = _busyModelIds.value - modelId
+            }
         }
     }
 
@@ -1335,7 +1442,8 @@ class SovereignVaultViewModel @Inject constructor(
         val snapshot: RuntimeResidencySnapshot,
         val aiRuntimeState: AiRuntimeInstallState,
         val models: List<LocalModelStatus>,
-        val notice: String?
+        val notice: String?,
+        val busyModelIds: Set<String> = emptySet()
     )
 
     private data class ExecutiveCountsSnapshot(

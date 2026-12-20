@@ -1,7 +1,11 @@
 @preconcurrency import CoreBluetooth
 import CryptoKit
 import Foundation
+import os
 import SunboProtocol
+#if os(macOS)
+import AppKit
+#endif
 
 public struct L2capChannelBox: @unchecked Sendable {
     public let channel: CBL2CAPChannel
@@ -48,6 +52,7 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
     private let charDeviceInfoUuid = CBUUID(string: BleProtocolConstants.charDeviceInfoUuidString)
 
     private let queue = DispatchQueue(label: "com.personalai.sunbo.ble.central", qos: .userInitiated)
+    private let bleLog = Logger(subsystem: "com.personalai.sunbo", category: "BLE")
     private let credentialsStore: KeychainCredentialsStore
     private var central: CBCentralManager!
 
@@ -87,6 +92,10 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
     private var restoredPeripheral: CBPeripheral?
     private var rpaTargetTagHex: String?
     private var rpaScanContinuation: CheckedContinuation<UUID?, Never>?
+    private var foregroundReconnectBackoffSeconds: TimeInterval = 2
+    #if os(macOS)
+    private var macWakeObservers: [NSObjectProtocol] = []
+    #endif
 
     // Async GATT operation continuations (serialized on `queue`)
     private var connectReadyContinuation: CheckedContinuation<Bool, Never>?
@@ -121,15 +130,54 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
     public init(credentialsStore: KeychainCredentialsStore) {
         self.credentialsStore = credentialsStore
         super.init()
+        #if os(iOS)
+        let options: [String: Any] = [
+            CBCentralManagerOptionRestoreIdentifierKey: Self.restoreIdentifier,
+            CBCentralManagerOptionShowPowerAlertKey: true
+        ]
+        #else
+        let options: [String: Any] = [
+            CBCentralManagerOptionShowPowerAlertKey: true
+        ]
+        #endif
         self.central = CBCentralManager(
             delegate: self,
             queue: queue,
-            options: [
-                CBCentralManagerOptionRestoreIdentifierKey: Self.restoreIdentifier,
-                CBCentralManagerOptionShowPowerAlertKey: true
-            ]
+            options: options
         )
+        #if os(macOS)
+        registerMacWakeObservers()
+        #endif
     }
+
+    #if os(macOS)
+    private func registerMacWakeObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        let didWake = nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.handleMacSystemWake()
+        }
+        let screensWake = nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.handleMacSystemWake()
+        }
+        macWakeObservers = [didWake, screensWake]
+    }
+
+    private func handleMacSystemWake() {
+        guard credentialsStore.getOrCreateIdentity().isPaired else { return }
+        queue.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self, !self.manualDisconnect else { return }
+            self.foregroundReconnectBackoffSeconds = 2
+            self.connectToPairedVault(forceReset: self.currentBleState != .ready)
+        }
+    }
+
+    deinit {
+        let nc = NSWorkspace.shared.notificationCenter
+        for obs in macWakeObservers {
+            nc.removeObserver(obs)
+        }
+    }
+    #endif
 
     public func getSessionEncryptionKey() -> Data? {
         queue.sync { sessionKeys?.encryptionKey }
@@ -369,8 +417,22 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
     public func setAppForegroundState(_ inForeground: Bool) {
         queue.async { [weak self] in
             guard let self else { return }
+            #if os(macOS)
+            self.isAppInForeground = true
+            if inForeground && !self.manualDisconnect && self.currentBleState == .disconnected {
+                self.foregroundReconnectBackoffSeconds = 2
+                self.connectToPairedVault()
+            }
+            #else
             self.isAppInForeground = inForeground
-            if !inForeground {
+            if inForeground {
+                if !self.manualDisconnect &&
+                    self.credentialsStore.getOrCreateIdentity().isPaired &&
+                    (self.currentBleState == .disconnected || self.isPendingPassiveConnect) {
+                    self.foregroundReconnectBackoffSeconds = 2
+                    self.connectToPairedVault()
+                }
+            } else {
                 // In background: never scan or spin retry timers; arm a single zero-power pending connect()
                 // so iOS bluetoothd automatically re-links the moment the Vault is back in range.
                 self.reconnectWorkItem?.cancel()
@@ -380,6 +442,7 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
                     self.armPendingPassiveConnectLocked()
                 }
             }
+            #endif
         }
     }
 
@@ -389,7 +452,11 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
         Task { [weak self] in
             guard let self else { return }
             let bundle = self.credentialsStore.getOrCreateIdentity()
-            guard bundle.isPaired, let serverId = bundle.pairedServerDeviceId else { return }
+            guard bundle.isPaired, let serverId = bundle.pairedServerDeviceId else {
+                self.bleLog.info("connectToPairedVault skipped: isPaired=false")
+                return
+            }
+            self.bleLog.info("connectToPairedVault start: forceReset=\(forceReset, privacy: .public) savedUuid=\(bundle.savedPeripheralUuid ?? "nil", privacy: .public)")
 
             let (shouldStart, inForeground): (Bool, Bool) = self.queue.sync {
                 self.manualDisconnect = false
@@ -496,12 +563,18 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
             }
 
             // 5. Vault is currently out of Bluetooth range — leave UI cleanly Offline and hand off to
-            //    iOS CoreBluetooth's non-expiring pending connect() (zero battery, auto-links on return!).
+            //    CoreBluetooth pending connect() (plus bounded exponential backoff while in foreground
+            //    on both iOS and macOS so Android RPA MAC rotations recover automatically).
             self.queue.sync {
                 if self.currentBleState == .connecting {
                     self.setBleStateLocked(.disconnected)
                 }
                 self.armPendingPassiveConnectLocked()
+                if self.isAppInForeground && !self.manualDisconnect {
+                    let delay = self.foregroundReconnectBackoffSeconds
+                    self.foregroundReconnectBackoffSeconds = min(15, delay * 2)
+                    self.scheduleReconnectBackoff(delaySeconds: delay)
+                }
             }
         }
     }
@@ -587,7 +660,15 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
             if assignedSequence == nil {
                 assignedSequence = result.usedSequence
             }
-            if let ack = result.ack { return ack }
+            if let ack = result.ack {
+                if !ack.success && ack.errorCode == .authFailed {
+                    let isManual = queue.sync { self.manualDisconnect }
+                    if !isManual && credentialsStore.getOrCreateIdentity().isPaired {
+                        connectToPairedVault(forceReset: true)
+                    }
+                }
+                return ack
+            }
             if attempt == 0 && retries > 1 && queue.sync(execute: { currentBleState == .ready }) {
                 try? await Task.sleep(for: .milliseconds(250))
             }
@@ -968,6 +1049,7 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
                 self.sequenceNumber = 1
                 self.setBleStateLocked(.ready)
             }
+            bleLog.info("Session authenticated with Sovereign Vault (ready)")
             let devInfo = ack.dataJson.flatMap { try? JSONDecoder().decode(DeviceInfoPayload.self, from: Data($0.utf8)) }
             onSessionAuthenticated?(devInfo)
         } else {
@@ -1162,6 +1244,7 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
         if state == .ready {
             authWatchdogWorkItem?.cancel()
             authWatchdogWorkItem = nil
+            foregroundReconnectBackoffSeconds = 2
         }
         guard currentBleState != state else { return }
         currentBleState = state
@@ -1186,6 +1269,7 @@ private extension String {
 // MARK: - CBCentralManagerDelegate & CBPeripheralDelegate
 
 extension SovereignBleCentralManager: CBCentralManagerDelegate, CBPeripheralDelegate {
+    #if os(iOS)
     public func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
         if let restored = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral],
            let first = restored.first {
@@ -1200,12 +1284,15 @@ extension SovereignBleCentralManager: CBCentralManagerDelegate, CBPeripheralDele
             }
         }
     }
+    #endif
 
     public func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        let paired = credentialsStore.getOrCreateIdentity().isPaired
+        bleLog.info("centralManagerDidUpdateState state=\(central.state.rawValue, privacy: .public) isPaired=\(paired, privacy: .public)")
         onBluetoothStateChanged?(central.state)
         switch central.state {
         case .poweredOn:
-            if !manualDisconnect && credentialsStore.getOrCreateIdentity().isPaired && currentBleState == .disconnected {
+            if !manualDisconnect && paired && currentBleState == .disconnected {
                 connectToPairedVault()
             }
         case .poweredOff, .unauthorized, .unsupported:
@@ -1260,7 +1347,9 @@ extension SovereignBleCentralManager: CBCentralManagerDelegate, CBPeripheralDele
 
     public func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         guard peripheral.identifier == activePeripheral?.identifier else { return }
+        bleLog.info("didConnect peripheral=\(peripheral.identifier.uuidString, privacy: .public)")
         isPendingPassiveConnect = false
+        foregroundReconnectBackoffSeconds = 2
         setBleStateLocked(.connected)
         peripheral.discoverServices([serviceUuid])
     }
@@ -1281,6 +1370,7 @@ extension SovereignBleCentralManager: CBCentralManagerDelegate, CBPeripheralDele
 
     public func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         guard peripheral.identifier == activePeripheral?.identifier else { return }
+        bleLog.info("didDisconnect peripheral=\(peripheral.identifier.uuidString, privacy: .public) err=\(error?.localizedDescription ?? "none", privacy: .public)")
         isPendingPassiveConnect = false
         resetSessionLocked()
         setBleStateLocked(.disconnected)

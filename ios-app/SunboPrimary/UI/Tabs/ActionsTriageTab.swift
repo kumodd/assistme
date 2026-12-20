@@ -59,9 +59,56 @@ public struct ActionsTriageTab: View {
         }
     }
 
+    private var hasUpcomingDueItems: Bool {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let hasTask = controller.snapshot.tasks.contains { $0.statusName == "OPEN" && ($0.dueAtMs ?? 0) > nowMs }
+        let hasCommit = controller.snapshot.commitments.contains {
+            $0.statusName != "COMPLETED" && $0.statusName != "CANCELLED" && ($0.dueAtMs ?? 0) > nowMs
+        }
+        return hasTask || hasCommit
+    }
+
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
+                    #if os(iOS)
+                    if hasUpcomingDueItems && !controller.notificationPermissionGuidance.canDeliverSystemAlerts {
+                        let guidance = controller.notificationPermissionGuidance
+                        let isDenied = guidance.state == .denied
+                        MindSurfaceCard(
+                            background: isDenied ? SunboPalette.heroCoralSoft : SunboPalette.amberSoft,
+                            borderColor: (isDenied ? SunboPalette.coralAlert : SunboPalette.amber).opacity(0.25),
+                            padding: 14
+                        ) {
+                            HStack(alignment: .center, spacing: 10) {
+                                Image(systemName: isDenied ? "bell.slash.fill" : "bell.badge.fill")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(isDenied ? SunboPalette.coralAlert : SunboPalette.amber)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(guidance.bannersDisabled ? "Task banners are turned off" : (isDenied ? "Task reminders disabled" : "Enable task reminders"))
+                                        .font(SunboTypography.titleSmall)
+                                        .foregroundStyle(SunboPalette.inkPrimary)
+                                    Text("Get on-device alerts before meeting tasks are due.")
+                                        .font(SunboTypography.labelSmall)
+                                        .foregroundStyle(SunboPalette.inkSecondary)
+                                }
+                                Spacer()
+                                if let label = guidance.primaryActionLabel, guidance.primaryAction != .none {
+                                    SoftPillButton(
+                                        guidance.primaryAction == .requestSystemPrompt ? "Enable" : "Settings",
+                                        fg: .white,
+                                        bg: isDenied ? SunboPalette.coralAlert : SunboPalette.heroCoral,
+                                        border: nil
+                                    ) {
+                                        controller.requestOrOpenNotificationSettings()
+                                    }
+                                    .accessibilityLabel(label)
+                                }
+                            }
+                        }
+                    }
+                    #endif
+
                     Picker("Bucket", selection: $bucket) {
                         ForEach(ActionsTriageBucket.allCases, id: \.self) { b in
                             Text(b.rawValue).tag(b)
@@ -111,7 +158,7 @@ public struct ActionsTriageTab: View {
             }
             .background(SunboPalette.canvas.ignoresSafeArea())
             .navigationTitle("Actions")
-            .navigationBarTitleDisplayMode(.inline)
+            .sunboInlineNavigationBar()
             .sheet(item: $evidenceTarget) { target in
                 TranscriptEvidenceSheet(controller: controller, target: target)
             }

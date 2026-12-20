@@ -121,10 +121,18 @@ public final class AppEnvironment {
         resourceValues.isExcludedFromBackup = true
         var mutableDir = dir
         try? mutableDir.setResourceValues(resourceValues)
+        #if os(iOS)
         try? fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: dir.path)
+        #else
+        try? fm.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: dir.path)
+        #endif
         let dbUrl = dir.appendingPathComponent("sovereign_mirror.sqlite")
         if fm.fileExists(atPath: dbUrl.path) {
+            #if os(iOS)
             try? fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: dbUrl.path)
+            #else
+            try? fm.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: dbUrl.path)
+            #endif
         }
         return dbUrl.path
     }

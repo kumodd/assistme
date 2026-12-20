@@ -1,10 +1,16 @@
 import SwiftUI
+#if canImport(UIKit)
 import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 import UniformTypeIdentifiers
 
-/// Sunbo — Adaptive Executive Palette supporting both Boardroom Stealth Dark (default) and Clean Editorial Light.
+/// Sunbo — Adaptive Executive Palette aligned 1:1 with Android Sovereign Vault:
+/// Editorial Light (`SecondMindColors` — default) and Boardroom Sovereign Dark (`SovereignDarkColors`).
 public enum SunboPalette {
     private static func adaptive(light: UInt32, dark: UInt32) -> Color {
+        #if canImport(UIKit)
         Color(uiColor: UIColor { traits in
             let hex = traits.userInterfaceStyle == .dark ? dark : light
             let r = CGFloat((hex >> 16) & 0xFF) / 255.0
@@ -12,41 +18,57 @@ public enum SunboPalette {
             let b = CGFloat(hex & 0xFF) / 255.0
             return UIColor(red: r, green: g, blue: b, alpha: 1.0)
         })
+        #elseif canImport(AppKit)
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let hex = isDark ? dark : light
+            let r = CGFloat((hex >> 16) & 0xFF) / 255.0
+            let g = CGFloat((hex >> 8) & 0xFF) / 255.0
+            let b = CGFloat(hex & 0xFF) / 255.0
+            return NSColor(srgbRed: r, green: g, blue: b, alpha: 1.0)
+        })
+        #endif
     }
 
-    public static let canvas = adaptive(light: 0xFFF5F5, dark: 0x0A0C0F)
-    public static let surface = adaptive(light: 0xFFFFFF, dark: 0x12151B)
-    public static let surfaceMuted = adaptive(light: 0xF8F9FA, dark: 0x191E26)
-    public static let border = adaptive(light: 0xECE2E2, dark: 0x252C38)
-    public static let borderSubtle = adaptive(light: 0xF1E8E8, dark: 0x1E242E)
+    public static let canvas = adaptive(light: 0xFFF5F5, dark: 0x0B0D10)
+    public static let topBarSurface = adaptive(light: 0xFFFFFF, dark: 0x14181F)
+    public static let surface = adaptive(light: 0xFFFFFF, dark: 0x14181F)
+    public static let surfaceMuted = adaptive(light: 0xF7F8FA, dark: 0x1C222C)
+    public static let border = adaptive(light: 0xECE2E2, dark: 0x28313F)
+    public static let borderSubtle = adaptive(light: 0xF2E8E8, dark: 0x1F2632)
 
-    public static let heroCoral = adaptive(light: 0xDE4A41, dark: 0xE11D48)
-    public static let heroCoralSoft = adaptive(light: 0xFDECEB, dark: 0x2D1119)
+    public static let heroCoral = adaptive(light: 0xDE4A41, dark: 0xF0645A)
+    public static let heroCoralSoft = adaptive(light: 0xFDECEB, dark: 0x2E1618)
+    public static let coralAlert = adaptive(light: 0xD93025, dark: 0xEF4444)
 
-    public static let linkBlue = adaptive(light: 0x32628D, dark: 0x60A5FA)
-    public static let linkBlueSoft = adaptive(light: 0xE8F1F8, dark: 0x10233C)
+    public static let linkBlue = adaptive(light: 0x32628D, dark: 0x38BDF8)
+    public static let linkBlueSoft = adaptive(light: 0xE8F1F8, dark: 0x0F2636)
 
     public static let emerald = adaptive(light: 0x1E8E3E, dark: 0x22C55E)
-    public static let emeraldSoft = adaptive(light: 0xE6F4EA, dark: 0x0F291A)
+    public static let emeraldSoft = adaptive(light: 0xE6F4EA, dark: 0x102A1B)
 
-    public static let amber = adaptive(light: 0xB06000, dark: 0xF59E0B)
-    public static let amberSoft = adaptive(light: 0xFEF7E0, dark: 0x2C200A)
+    public static let amber = adaptive(light: 0xB87300, dark: 0xF59E0B)
+    public static let amberSoft = adaptive(light: 0xFEF7DF, dark: 0x2B210B)
+
+    public static let violetAi = adaptive(light: 0x6750A4, dark: 0xA78BFA)
+    public static let violetAiSoft = adaptive(light: 0xF3EEFA, dark: 0x231B36)
 
     public static let goldStar = Color(hex: 0xFCC934)
-    public static let tonalPill = adaptive(light: 0xF0F4F9, dark: 0x1B212B)
-    public static let tonalPillBorder = adaptive(light: 0xDDE5EE, dark: 0x2A3240)
+    public static let tonalPill = adaptive(light: 0xF0F4F9, dark: 0x1C222C)
+    public static let tonalPillBorder = adaptive(light: 0xDDE5EE, dark: 0x2A3342)
 
-    public static let inkPrimary = adaptive(light: 0x1F1F1F, dark: 0xF2F4F8)
-    public static let inkSecondary = adaptive(light: 0x444746, dark: 0xB6C0CF)
-    public static let inkMuted = adaptive(light: 0x747775, dark: 0x7D8797)
+    public static let inkPrimary = adaptive(light: 0x1F1F1F, dark: 0xE8ECF2)
+    public static let onInkPrimary = adaptive(light: 0xFFFFFF, dark: 0x0B0D10)
+    public static let inkSecondary = adaptive(light: 0x444746, dark: 0xB4C0D0)
+    public static let inkMuted = adaptive(light: 0x747775, dark: 0x8A99AE)
 
     private static let speakerColors: [Color] = [
-        Color(hex: 0x38BDF8),
-        Color(hex: 0x34D399),
-        Color(hex: 0xFBBF24),
-        Color(hex: 0xA78BFA),
-        Color(hex: 0xF472B6),
-        Color(hex: 0xFB7185)
+        adaptive(light: 0x2563EB, dark: 0x38BDF8),
+        adaptive(light: 0x15803D, dark: 0x34D399),
+        adaptive(light: 0xB45309, dark: 0xFBBF24),
+        adaptive(light: 0x6D28D9, dark: 0xA78BFA),
+        adaptive(light: 0xBE185D, dark: 0xF472B6),
+        adaptive(light: 0xC2410C, dark: 0xFB7185)
     ]
 
     public static func speakerTint(for label: String) -> Color {
@@ -60,6 +82,115 @@ public enum SunboPalette {
     }
 }
 
+/// Editorial typography scale mirroring Android Sovereign Vault's `SecondMindTypography` on iOS,
+/// and calibrated to native desktop HIG proportions on macOS.
+public enum SunboTypography {
+    #if os(macOS)
+    public static let headlineLarge = Font.system(size: 22, weight: .bold)
+    public static let headlineMedium = Font.system(size: 19, weight: .bold)
+    public static let headlineSmall = Font.system(size: 16.5, weight: .semibold)
+    public static let titleLarge = Font.system(size: 15, weight: .semibold)
+    public static let titleMedium = Font.system(size: 14, weight: .semibold)
+    public static let titleSmall = Font.system(size: 13, weight: .semibold)
+    public static let bodyLarge = Font.system(size: 13.5, weight: .regular)
+    public static let bodyMedium = Font.system(size: 13, weight: .regular)
+    public static let bodySmall = Font.system(size: 12, weight: .regular)
+    public static let labelLarge = Font.system(size: 13, weight: .medium)
+    public static let labelMedium = Font.system(size: 11.5, weight: .medium)
+    public static let labelSmall = Font.system(size: 10.5, weight: .medium)
+    public static let monoSmall = Font.system(size: 11, weight: .medium, design: .monospaced)
+    #else
+    public static let headlineLarge = Font.system(size: 30, weight: .bold)
+    public static let headlineMedium = Font.system(size: 26, weight: .bold)
+    public static let headlineSmall = Font.system(size: 21, weight: .semibold)
+    public static let titleLarge = Font.system(size: 19, weight: .semibold)
+    public static let titleMedium = Font.system(size: 16, weight: .semibold)
+    public static let titleSmall = Font.system(size: 14, weight: .semibold)
+    public static let bodyLarge = Font.system(size: 15.5, weight: .regular)
+    public static let bodyMedium = Font.system(size: 14, weight: .regular)
+    public static let bodySmall = Font.system(size: 13, weight: .regular)
+    public static let labelLarge = Font.system(size: 14, weight: .medium)
+    public static let labelMedium = Font.system(size: 12, weight: .medium)
+    public static let labelSmall = Font.system(size: 11, weight: .medium)
+    public static let monoSmall = Font.system(size: 11.5, weight: .medium, design: .monospaced)
+    #endif
+}
+
+public extension View {
+    func sunboHeadlineLarge() -> some View {
+        #if os(macOS)
+        self
+            .font(SunboTypography.headlineLarge)
+            .tracking(-0.3)
+            .lineSpacing(2)
+        #else
+        self
+            .font(SunboTypography.headlineLarge)
+            .tracking(-0.4)
+            .lineSpacing(4)
+        #endif
+    }
+
+    func sunboHeadlineMedium() -> some View {
+        #if os(macOS)
+        self
+            .font(SunboTypography.headlineMedium)
+            .tracking(-0.2)
+            .lineSpacing(2)
+        #else
+        self
+            .font(SunboTypography.headlineMedium)
+            .tracking(-0.3)
+            .lineSpacing(3)
+        #endif
+    }
+
+    func sunboHeadlineSmall() -> some View {
+        self
+            .font(SunboTypography.headlineSmall)
+            .tracking(-0.2)
+            .lineSpacing(2)
+    }
+
+    func sunboTitleLarge() -> some View {
+        self
+            .font(SunboTypography.titleLarge)
+            .tracking(-0.1)
+            .lineSpacing(2)
+    }
+
+    func sunboTitleMedium() -> some View {
+        self
+            .font(SunboTypography.titleMedium)
+            .lineSpacing(2)
+    }
+
+    func sunboBodyMedium() -> some View {
+        #if os(macOS)
+        self
+            .font(SunboTypography.bodyMedium)
+            .lineSpacing(2.5)
+        #else
+        self
+            .font(SunboTypography.bodyMedium)
+            .lineSpacing(4)
+        #endif
+    }
+
+    func sunboBodyLarge() -> some View {
+        #if os(macOS)
+        self
+            .font(SunboTypography.bodyLarge)
+            .lineSpacing(3)
+        #else
+        self
+            .font(SunboTypography.bodyLarge)
+            .lineSpacing(5)
+        #endif
+    }
+}
+
+#if canImport(UIKit)
 @MainActor
 public enum SunboHaptics {
     public static func impact(_ style: UIImpactFeedbackGenerator.FeedbackStyle = .medium) {
@@ -88,6 +219,51 @@ public enum SunboClipboard {
         )
     }
 }
+#elseif canImport(AppKit)
+public enum SunboHapticImpactStyle {
+    case light, medium, heavy, soft, rigid
+}
+
+public enum SunboHapticNotificationType {
+    case success, warning, error
+}
+
+@MainActor
+public enum SunboHaptics {
+    public static func impact(_ style: SunboHapticImpactStyle = .medium) {
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+    }
+
+    public static func notification(_ type: SunboHapticNotificationType) {
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+    }
+}
+
+@MainActor
+public enum SunboClipboard {
+    /// Copies text strictly local-only (concealed + transient to avoid Universal Clipboard/history) and clears after expiry.
+    public static func copySensitive(_ text: String, expireAfterSeconds: TimeInterval = 60) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+        let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        item.setData(Data(), forType: concealed)
+        item.setData(Data(), forType: transient)
+        pb.writeObjects([item])
+        let changeCountAtCopy = pb.changeCount
+        if expireAfterSeconds > 0 {
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(expireAfterSeconds))
+                if NSPasteboard.general.changeCount == changeCountAtCopy {
+                    NSPasteboard.general.clearContents()
+                }
+            }
+        }
+    }
+}
+#endif
 
 public extension Color {
     init(hex: UInt32, opacity: Double = 1.0) {

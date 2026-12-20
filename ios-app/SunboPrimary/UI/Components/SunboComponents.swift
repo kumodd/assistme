@@ -32,6 +32,7 @@ public struct MindSurfaceCard<Content: View>: View {
             RoundedRectangle(cornerRadius: 24, style: .continuous)
                 .stroke(borderColor, lineWidth: 1)
         )
+        .shadow(color: Color.black.opacity(0.03), radius: 8, x: 0, y: 2)
     }
 }
 
@@ -68,7 +69,7 @@ public struct StatusPill: View {
                     .font(.caption2.weight(.semibold))
             }
             Text(text)
-                .font(.caption.weight(.semibold))
+                .font(SunboTypography.labelMedium.weight(.semibold))
                 .lineLimit(1)
         }
         .foregroundStyle(fg)
@@ -118,7 +119,7 @@ public struct SoftPillButton: View {
                         .font(.subheadline.weight(.semibold))
                 }
                 Text(title)
-                    .font(.subheadline.weight(.semibold))
+                    .font(SunboTypography.labelLarge.weight(.semibold))
                     .lineLimit(1)
             }
             .foregroundStyle(disabled ? SunboPalette.inkMuted : fg)
@@ -152,7 +153,7 @@ public struct StarEyebrowBadge: View {
                 .font(.caption.weight(.bold))
                 .foregroundStyle(SunboPalette.goldStar)
             Text(text.uppercased())
-                .font(.caption2.weight(.bold))
+                .font(SunboTypography.labelSmall.weight(.bold))
                 .tracking(0.8)
                 .foregroundStyle(SunboPalette.inkSecondary)
         }
@@ -180,11 +181,11 @@ public struct GallerySectionLabel<Trailing: View>: View {
         HStack(alignment: .firstTextBaseline) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.headline.weight(.bold))
+                    .font(SunboTypography.titleMedium.weight(.bold))
                     .foregroundStyle(SunboPalette.inkPrimary)
                 if let subtitle {
                     Text(subtitle)
-                        .font(.caption)
+                        .font(SunboTypography.labelMedium)
                         .foregroundStyle(SunboPalette.inkMuted)
                 }
             }
@@ -220,10 +221,10 @@ public struct MetricTile: View {
                 Spacer()
             }
             Text(value)
-                .font(.title2.weight(.bold).monospacedDigit())
+                .font(SunboTypography.headlineSmall.weight(.bold).monospacedDigit())
                 .foregroundStyle(SunboPalette.inkPrimary)
             Text(label)
-                .font(.caption.weight(.medium))
+                .font(SunboTypography.labelMedium.weight(.medium))
                 .foregroundStyle(SunboPalette.inkSecondary)
         }
         .padding(14)
@@ -245,7 +246,7 @@ public struct MarkdownBlockText: View {
     public var font: Font = .body
     public var onCitationTap: ((String) -> Void)? = nil
 
-    public init(_ text: String, font: Font = .body, onCitationTap: ((String) -> Void)? = nil) {
+    public init(_ text: String, font: Font = SunboTypography.bodyMedium, onCitationTap: ((String) -> Void)? = nil) {
         self.text = text
         self.font = font
         self.onCitationTap = onCitationTap
@@ -287,13 +288,14 @@ public struct MarkdownBlockText: View {
         switch block {
         case .heading(let level, let body):
             let headingFont: Font = switch level {
-            case 1: .title3.weight(.bold)
-            case 2: .headline.weight(.bold)
-            default: .subheadline.weight(.bold)
+            case 1: SunboTypography.titleLarge.weight(.bold)
+            case 2: SunboTypography.titleMedium.weight(.bold)
+            default: SunboTypography.titleSmall.weight(.bold)
             }
             Text(inlineAttributed(body))
                 .font(headingFont)
                 .foregroundStyle(SunboPalette.inkPrimary)
+                .lineSpacing(2)
                 .padding(.top, level <= 2 ? 5 : 3)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -305,6 +307,7 @@ public struct MarkdownBlockText: View {
                     .frame(width: 12, alignment: .center)
                 Text(inlineAttributed(body))
                     .font(font)
+                    .lineSpacing(4)
                     .foregroundStyle(SunboPalette.inkPrimary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -318,6 +321,7 @@ public struct MarkdownBlockText: View {
                     .frame(minWidth: 20, alignment: .trailing)
                 Text(inlineAttributed(body))
                     .font(font)
+                    .lineSpacing(4)
                     .foregroundStyle(SunboPalette.inkPrimary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -331,6 +335,7 @@ public struct MarkdownBlockText: View {
                     .padding(.top, 2)
                 Text(inlineAttributed(body))
                     .font(font)
+                    .lineSpacing(4)
                     .foregroundStyle(checked ? SunboPalette.inkMuted : SunboPalette.inkPrimary)
                     .strikethrough(checked, color: SunboPalette.inkMuted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -621,8 +626,8 @@ public struct QuickCaptureThoughtSheet: View {
                                     }
                                 } label: {
                                     Text(SunboFormatters.formatHumanEnum(cat))
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(selected ? .white : SunboPalette.inkSecondary)
+                                        .font(SunboTypography.labelMedium.weight(.semibold))
+                                        .foregroundStyle(selected ? SunboPalette.onInkPrimary : SunboPalette.inkSecondary)
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 6)
                                         .background(selected ? SunboPalette.inkPrimary : SunboPalette.tonalPill)
@@ -647,7 +652,7 @@ public struct QuickCaptureThoughtSheet: View {
             .scrollContentBackground(.hidden)
             .background(SunboPalette.canvas)
             .navigationTitle("Quick Capture")
-            .navigationBarTitleDisplayMode(.inline)
+            .sunboInlineNavigationBar()
             .onAppear { contentFocused = true }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -669,5 +674,122 @@ public struct QuickCaptureThoughtSheet: View {
                 }
             }
         }
+    }
+}
+
+/// Reusable 2-card appearance selector aligning Companion theme with Android Sovereign Vault:
+/// Editorial Light (`SecondMindColors`) vs Sovereign Dark (`SovereignDarkColors`).
+public struct SunboThemePickerView: View {
+    @Bindable public var controller: RemoteSovereignController
+
+    public init(controller: RemoteSovereignController) {
+        self.controller = controller
+    }
+
+    public var body: some View {
+        let isDark = controller.keyBundle.isStealthDark
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Appearance")
+                .font(SunboTypography.titleSmall)
+                .foregroundStyle(SunboPalette.inkPrimary)
+
+            HStack(spacing: 12) {
+                themeCard(
+                    title: "Editorial Light",
+                    subtitle: "Matches Android Vault",
+                    selected: !isDark,
+                    canvasHex: 0xFFF5F5,
+                    surfaceHex: 0xFFFFFF,
+                    borderHex: 0xECE2E2,
+                    coralHex: 0xDE4A41,
+                    blueHex: 0x32628D,
+                    inkHex: 0x1F1F1F
+                ) {
+                    controller.updatePrivacyPreferences(stealthDark: false)
+                }
+
+                themeCard(
+                    title: "Sovereign Dark",
+                    subtitle: "Boardroom low-glare",
+                    selected: isDark,
+                    canvasHex: 0x0B0D10,
+                    surfaceHex: 0x14181F,
+                    borderHex: 0x28313F,
+                    coralHex: 0xF0645A,
+                    blueHex: 0x38BDF8,
+                    inkHex: 0xE8ECF2
+                ) {
+                    controller.updatePrivacyPreferences(stealthDark: true)
+                }
+            }
+        }
+    }
+
+    private func themeCard(
+        title: String,
+        subtitle: String,
+        selected: Bool,
+        canvasHex: UInt32,
+        surfaceHex: UInt32,
+        borderHex: UInt32,
+        coralHex: UInt32,
+        blueHex: UInt32,
+        inkHex: UInt32,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 10) {
+                ZStack(alignment: .topLeading) {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color(hex: canvasHex))
+                        .frame(height: 52)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(Color(hex: borderHex), lineWidth: 1)
+                        )
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 4) {
+                            Circle().fill(Color(hex: coralHex)).frame(width: 7, height: 7)
+                            Circle().fill(Color(hex: blueHex)).frame(width: 7, height: 7)
+                            Capsule().fill(Color(hex: inkHex).opacity(0.28)).frame(width: 34, height: 5)
+                        }
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(Color(hex: surfaceHex))
+                            .frame(height: 22)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .stroke(Color(hex: borderHex), lineWidth: 0.75)
+                            )
+                    }
+                    .padding(7)
+                }
+
+                HStack(alignment: .center, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(title)
+                            .font(SunboTypography.titleSmall)
+                            .foregroundStyle(SunboPalette.inkPrimary)
+                            .lineLimit(1)
+                        Text(subtitle)
+                            .font(SunboTypography.labelSmall)
+                            .foregroundStyle(SunboPalette.inkMuted)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(selected ? SunboPalette.linkBlue : SunboPalette.inkMuted.opacity(0.5))
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(selected ? SunboPalette.linkBlueSoft.opacity(0.55) : SunboPalette.surfaceMuted)
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(selected ? SunboPalette.linkBlue : SunboPalette.border, lineWidth: selected ? 1.5 : 1)
+            )
+        }
+        .buttonStyle(.plain)
     }
 }

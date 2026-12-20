@@ -236,6 +236,8 @@ class SovereignPipelineCoordinator @Inject constructor(
         toolPolicyMode: String? = null,
         thinkingBudget: Int? = null,
         preferredModelId: String? = null,
+        generalChatMode: Boolean = false,
+        attachedDocumentsContext: String? = null,
         onStageChanged: ((String) -> Unit)? = null,
         onActivityEvent: ((com.personalai.primary.memory.AskActivityEvent) -> Unit)? = null,
         onPartial: (String) -> Unit
@@ -249,11 +251,15 @@ class SovereignPipelineCoordinator @Inject constructor(
                 toolPolicyMode = toolPolicyMode,
                 thinkingBudget = thinkingBudget,
                 preferredModelId = preferredModelId,
+                generalChatMode = generalChatMode,
+                attachedDocumentsContext = attachedDocumentsContext,
                 onStageChanged = onStageChanged,
                 onActivityEvent = onActivityEvent,
                 onStreamToken = onPartial
             )
-            syncExporter.notifyVaultMutated("ask_completed")
+            if (!generalChatMode) {
+                syncExporter.notifyVaultMutated("ask_completed")
+            }
             answer
         }
     }

@@ -50,12 +50,18 @@ class ModelDownloadService : LifecycleService() {
         }
 
         val initial = buildNotification(title = "Sunbo Model Download", detail = "Preparing HTTPS transfer...", progressPct = 0, indeterminate = true)
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            initial,
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0
-        )
+        val started = runCatching {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                initial,
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0
+            )
+        }.onFailure { err ->
+            Log.w(TAG, "Unable to promote ModelDownloadService to foreground: ${err.javaClass.simpleName}: ${err.message}")
+            stopSelf()
+        }.isSuccess
+        if (!started) return START_NOT_STICKY
 
         if (observerJob == null) {
             val manager = EntryPointAccessors.fromApplication(applicationContext, ModelDownloadServiceEntryPoint::class.java)
@@ -100,9 +106,19 @@ class ModelDownloadService : LifecycleService() {
         return START_NOT_STICKY
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "ModelDownloadService hit Android FGS dataSync timeout (startId=$startId, fgsType=$fgsType); stopping cleanly.")
+        observerJob?.cancel()
+        observerJob = null
+        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+        stopSelf(startId)
+    }
+
     override fun onDestroy() {
         observerJob?.cancel()
         observerJob = null
+        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+        runCatching { getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID) }
         super.onDestroy()
     }
 

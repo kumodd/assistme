@@ -242,8 +242,9 @@ public final class IphoneAudioTransferManager {
                             }
                         },
                         onSegmentCommitted: { [weak self] segId, committedBytes in
+                            guard let self else { return }
+                            try? self.database.markSegmentCommittedOnAndroid(segmentId: segId, wavSizeBytes: committedBytes)
                             Task { @MainActor [weak self] in
-                                try? self?.database.markSegmentCommittedOnAndroid(segmentId: segId, wavSizeBytes: committedBytes)
                                 self?.activeProgressBySegment[segId] = 1.0
                                 self?.recordingManager.refreshSnapshot()
                             }

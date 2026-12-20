@@ -1259,6 +1259,12 @@ private fun EnrollVoiceProfileDialog(
                         color = SecondMindColors.HeroCoral
                     )
                 }
+                val micContext = androidx.compose.ui.platform.LocalContext.current
+                val micPermLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+                    contract = androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+                ) { granted ->
+                    if (granted) onRecordSample()
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     SoftPillButton(
                         text = if (uiState.isRecordingSample) "Recording…" else "Record 5s Sample",
@@ -1267,7 +1273,17 @@ private fun EnrollVoiceProfileDialog(
                         enabled = uiState.canEmbedVoices && !uiState.isRecordingSample && !uiState.isEnrolling,
                         containerColor = SecondMindColors.HeroCoral,
                         contentColor = Color.White,
-                        onClick = onRecordSample
+                        onClick = {
+                            val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
+                                micContext,
+                                android.Manifest.permission.RECORD_AUDIO
+                            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                            if (hasMic) {
+                                onRecordSample()
+                            } else {
+                                micPermLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
+                            }
+                        }
                     )
                     if (uiState.recordedSampleCount > 0) {
                         TextButton(onClick = onClearSamples) { Text("Clear") }

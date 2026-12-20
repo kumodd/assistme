@@ -92,7 +92,8 @@ class ChiefOfStaffTools @Inject constructor(
         nowMs: Long,
         sessionId: String?,
         classified: ClassifiedExecutiveQuery,
-        customInstructions: String = ""
+        customInstructions: String = "",
+        includeVaultDirectory: Boolean = true
     ): AskPromptContext {
         val clockBanner = buildClockBanner(nowMs)
         val scopedId = sessionId?.takeIf { it.isNotBlank() }
@@ -130,7 +131,7 @@ class ChiefOfStaffTools @Inject constructor(
             "[ACTIVE SCOPE: GLOBAL VAULT]\n$modeFilterLabel$temporalNote"
         }
 
-        val vaultCatalogBanner = if (scopedId == null) {
+        val vaultCatalogBanner = if (scopedId == null && includeVaultDirectory) {
             val byMode = recentSessions.groupingBy { it.captureMode }.eachCount()
             val topSessions = recentSessions.take(6).joinToString("\n") { s ->
                 val title = s.title.ifBlank { s.userContext.ifBlank { s.captureMode.displayName } }
@@ -163,10 +164,52 @@ class ChiefOfStaffTools @Inject constructor(
             "remind me", "create task", "add task", "add a task", "make a task",
             "mark ", "complete task", "check off", "save note", "save a note", "add note",
             "rename speaker", "was speaking", "speaker 1", "speaker 2", "speaker 3",
-            "list sessions", "list meetings", "what meetings", "how many meetings",
-            "what day is today", "what is today's date", "what date is it", "what time is it"
+            "list sessions", "list all sessions", "list all my sessions",
+            "list meetings", "list all meetings", "list all my meetings", "list my meetings",
+            "what meetings", "how many meetings", "how many sessions", "how many recordings",
+            "what day is today", "what day is it", "what day, date", "what is today's date",
+            "what's today's date", "what date is it", "what date is today", "what time is it",
+            "date and time"
         )
         return actionPhrases.any { q.contains(it) }
+    }
+
+    fun isCasualGreetingOrStatus(question: String): Boolean {
+        val q = question.lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9\\s']"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (q.isEmpty()) return false
+        val exactSet = setOf(
+            "hi", "hii", "hiii", "hello", "hey", "hey sunbo", "hi sunbo", "hello sunbo",
+            "good morning", "good afternoon", "good evening", "gm", "yo", "namaste",
+            "thanks", "thank you", "thank u", "thx", "ok", "okay", "cool", "great",
+            "nice", "got it", "how are you", "who are you", "what can you do",
+            "help", "status", "vault status", "are you there", "are you ready", "test", "ping"
+        )
+        if (q in exactSet) return true
+        return q.length <= 28 && (
+            q.startsWith("hi ") || q.startsWith("hey ") || q.startsWith("hello ") ||
+                q.startsWith("good morning") || q.startsWith("good afternoon") || q.startsWith("good evening")
+            ) && !q.contains("meeting") && !q.contains("task") && !q.contains("summary") &&
+            !q.contains("summarize") && !q.contains("decision") && !q.contains("note")
+    }
+
+    fun isPureOpenTasksQuery(question: String): Boolean {
+        val q = question.lowercase(Locale.US).trim()
+        val phrases = listOf(
+            "what tasks do i have", "list my tasks", "list all my tasks", "list tasks",
+            "my open tasks", "show my tasks", "show tasks", "open tasks",
+            "what am i supposed to do", "my to-do list", "my todo list", "what's on my to-do",
+            "what is on my to-do", "any pending tasks", "pending tasks"
+        )
+        return phrases.any { q.contains(it) }
+    }
+
+    fun isDeterministicFastPathCandidate(question: String): Boolean {
+        return isCasualGreetingOrStatus(question) ||
+            isPureOpenTasksQuery(question) ||
+            looksLikeToolAction(question)
     }
 
     suspend fun tryDeterministicMetaReply(
@@ -179,14 +222,62 @@ class ChiefOfStaffTools @Inject constructor(
         val cal = Calendar.getInstance().apply { timeInMillis = nowMs }
         val weekOfYear = cal.get(Calendar.WEEK_OF_YEAR)
 
-        if (listOf("what day is today", "what day is it", "what's today's date", "what is today's date", "what date is today", "what time is it", "which day of the week").any { q.contains(it) }) {
+        if (isCasualGreetingOrStatus(question)) {
+            val sessions = runCatching { executiveDao.getRecentConversations(30) }.getOrDefault(emptyList())
+            val openTasks = runCatching { memoryDao.getOpenTasks() }.getOrDefault(emptyList())
+            return when {
+                q.contains("thank") || q.contains("thx") ->
+                    "You're welcome! Ask anytime about your meetings, transcripts, decisions, or open tasks."
+                q == "ok" || q == "okay" || q == "cool" || q == "great" || q == "nice" || q == "got it" ->
+                    "Ready whenever you are — I have ${sessions.size} session(s) and ${openTasks.size} open task(s) indexed locally."
+                q.contains("what can you do") || q == "help" -> buildString {
+                    appendLine("I'm **Sunbo**, your offline Chief of Staff running on Sovereign Vault.")
+                    appendLine()
+                    appendLine("Currently indexed: **${sessions.size}** session(s) · **${openTasks.size}** open task(s).")
+                    appendLine()
+                    appendLine("Quick things you can ask:")
+                    appendLine("- \"Summarize my latest meeting\"")
+                    appendLine("- \"What tasks do I have?\"")
+                    appendLine("- \"List my meetings this week\"")
+                    appendLine("- \"What day, date, and time is it?\"")
+                    appendLine("- \"Add task: Follow up with Rahul tomorrow\"")
+                }.trim()
+                q.contains("status") || q == "ping" || q == "test" ->
+                    "**Vault Online & Ready** — ${fullClockFmt.format(Date(nowMs))}. Indexed **${sessions.size}** session(s) and **${openTasks.size}** open task(s). Zero cloud calls."
+                else ->
+                    "Hi! I'm **Sunbo**, ready offline on your Sovereign Vault with **${sessions.size}** session(s) and **${openTasks.size}** open task(s). Ask for a meeting summary, open tasks, decisions, or a quick note."
+            }
+        }
+
+        if (listOf("what day is today", "what day is it", "what day, date", "what's today's date", "what is today's date", "what's the date", "what is the date", "what date is today", "what date is it", "what time is it", "date and time", "which day of the week").any { q.contains(it) }) {
             return "Today is **${fullClockFmt.format(Date(nowMs))}** (Week $weekOfYear)."
         }
 
-        if (sessionId.isNullOrBlank() && listOf("how many meetings", "how many sessions", "how many recordings", "list my meetings", "list meetings", "list sessions", "what meetings did i").any { q.contains(it) }) {
+        if (sessionId.isNullOrBlank() && isPureOpenTasksQuery(question)) {
+            val openTasks = runCatching { memoryDao.getOpenTasks() }.getOrDefault(emptyList())
+            if (openTasks.isEmpty()) {
+                return "You have **0 open tasks** in your Vault right now."
+            }
+            return buildString {
+                appendLine("You have **${openTasks.size}** open task(s):")
+                appendLine()
+                openTasks.take(12).forEach { t ->
+                    val pri = if (t.priority >= 2) " **[High]**" else ""
+                    val due = t.dueLabel?.takeIf { it.isNotBlank() }?.let { " • Due: $it" }.orEmpty()
+                    appendLine("- ${t.title}$pri$due")
+                }
+                if (openTasks.size > 12) {
+                    appendLine()
+                    appendLine("_Showing first 12 of ${openTasks.size} open tasks._")
+                }
+            }.trim()
+        }
+
+        if (sessionId.isNullOrBlank() && listOf("how many meetings", "how many sessions", "how many recordings", "list my meetings", "list all my meetings", "list all meetings", "list meetings", "list my sessions", "list all my sessions", "list all sessions", "list sessions", "what meetings did i").any { q.contains(it) }) {
             val win = DueTimeParser.parseTemporalQueryWindowLabeled(question, nowMs)
             val allSessions = runCatching { executiveDao.getRecentConversations(150) }.getOrDefault(emptyList())
-            val wantMeetingsOnly = q.contains("meeting")
+            val wantMeetingsOnly = q.contains("meeting") &&
+                !q.contains("journal") && !q.contains("note") && !q.contains("quick capture") && !q.contains("session")
             val filtered = allSessions.filter { s ->
                 (!wantMeetingsOnly || s.captureMode == CaptureMode.MEETING) &&
                     (win == null || (s.updatedAtMs in win.first..win.second) || (s.createdAtMs in win.first..win.second))
@@ -209,6 +300,56 @@ class ChiefOfStaffTools @Inject constructor(
         }
 
         return null
+    }
+
+    /**
+     * Returns only the 1–2 OpenAPI tools relevant to [question] instead of all 8 schemas,
+     * cutting ~1,200–1,600 prefill tokens during CPU/GPU inference.
+     */
+    fun buildToolsForQuery(
+        question: String,
+        nowMs: Long,
+        activeSessionId: String?,
+        readOnly: Boolean = false,
+        onVaultMutated: (String) -> Unit
+    ): List<LlmToolDefinition> {
+        val q = question.lowercase(Locale.US)
+        val wanted = LinkedHashSet<String>()
+        if (listOf("remind", "create task", "add task", "add a task", "make a task").any { q.contains(it) }) {
+            wanted += "create_task_or_reminder"
+        }
+        if (listOf("complete task", "mark ", "check off").any { q.contains(it) }) {
+            wanted += "list_tasks"
+            wanted += "update_task_status"
+        }
+        if (listOf("save note", "save a note", "add note").any { q.contains(it) }) {
+            wanted += "add_note"
+        }
+        if (listOf("rename speaker", "was speaking", "speaker 1", "speaker 2", "speaker 3").any { q.contains(it) }) {
+            wanted += "rename_speaker"
+        }
+        if (wanted.isEmpty() && listOf("task", "todo", "to-do", "pending").any { q.contains(it) }) {
+            wanted += "list_tasks"
+        }
+        if (wanted.isEmpty() && listOf("meeting", "session", "overview", "outline", "week", "yesterday", "today", "recordings").any { q.contains(it) }) {
+            wanted += "list_sessions"
+            wanted += "get_session_overview"
+        }
+        if (wanted.isEmpty()) {
+            wanted += "search_vault"
+            wanted += "list_sessions"
+        }
+        val cappedWanted = wanted.take(2).toSet()
+        val nameRegex = Regex("\"name\"\\s*:\\s*\"([^\"]+)\"")
+        return buildTools(
+            nowMs = nowMs,
+            activeSessionId = activeSessionId,
+            readOnly = readOnly,
+            onVaultMutated = onVaultMutated
+        ).filter { def ->
+            val toolName = nameRegex.find(def.openApiSchemaJson)?.groupValues?.getOrNull(1)
+            toolName != null && toolName in cappedWanted
+        }
     }
 
     fun buildTools(

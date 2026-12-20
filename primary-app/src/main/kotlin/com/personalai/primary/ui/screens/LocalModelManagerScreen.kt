@@ -616,7 +616,7 @@ private fun CompactRamStatusStrip(
                         color = SecondMindColors.PrimaryInk
                     )
                     Text(
-                        text = "· ${residency.activeProfile.label.substringBefore(" ")} (${"%.0f".format(residency.detectedRamGb)}GB)",
+                        text = "· ${residency.activeProfile.label.substringBefore(" •")} (${"%.0f".format(residency.detectedRamGb)}GB)",
                         style = MaterialTheme.typography.labelSmall,
                         color = SecondMindColors.MutedText,
                         maxLines = 1,
@@ -765,7 +765,7 @@ private fun formatModelSize(status: LocalModelStatus?): String {
     return when {
         status.sizeBytes >= 1024L * 1024L * 1024L -> "%.2f GB".format(status.sizeBytes / (1024.0 * 1024.0 * 1024.0))
         status.sizeBytes > 0L -> "%.1f MB".format(status.sizeBytes / (1024.0 * 1024.0))
-        else -> if (status.spec.approxDownloadSizeMb > 0) "~${status.spec.approxDownloadSizeMb} MB" else "Shared"
+        else -> if (status.spec.approxDownloadSizeMb > 0) "~${status.spec.approxDownloadSizeMb} MB" else if (status.isPresent) "Shared" else "Needs Gemma 4"
     }
 }
 
@@ -794,7 +794,7 @@ private fun LocalModelSlotCard(
     val (stateLabel, dotColor) = when {
         isDownloading -> "Downloading" to SecondMindColors.CyanAccent
         isLoadedInRam -> "Loaded" to SecondMindColors.EmeraldPrivacy
-        status.spec.isVirtualSharedLlm -> "Shared" to SecondMindColors.MutedText
+        status.spec.isVirtualSharedLlm -> (if (status.isPresent) "Shared" else "Requires Gemma 4") to SecondMindColors.MutedText
         status.isPresent -> "Ready" to SecondMindColors.EmeraldPrivacy
         else -> "Not installed" to SecondMindColors.AmberHighlight
     }
@@ -864,7 +864,7 @@ private fun LocalModelSlotCard(
                     }
                     status.spec.isVirtualSharedLlm -> {
                         StatusPill(
-                            label = "Shared",
+                            label = if (status.isPresent) "Shared" else "Unavailable",
                             dotColor = SecondMindColors.CyanAccent,
                             containerColor = SecondMindColors.BlueSoftContainer
                         )

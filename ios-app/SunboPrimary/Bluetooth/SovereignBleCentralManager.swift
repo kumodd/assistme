@@ -9,11 +9,20 @@ public struct L2capChannelBox: @unchecked Sendable {
 }
 
 public struct DiscoveredSovereignVault: Sendable, Equatable, Identifiable {
-    public var id: UUID { peripheralUuid }
+    public var id: String { stableId }
+    public let stableId: String
     public let peripheralUuid: UUID
     public let name: String
     public let rssi: Int
     public let deviceTagHex: String?
+
+    public init(stableId: String, peripheralUuid: UUID, name: String, rssi: Int, deviceTagHex: String?) {
+        self.stableId = stableId
+        self.peripheralUuid = peripheralUuid
+        self.name = name
+        self.rssi = rssi
+        self.deviceTagHex = deviceTagHex
+    }
 }
 
 public struct PendingSovereignSas: Sendable, Equatable {
@@ -43,7 +52,12 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
     private var central: CBCentralManager!
 
     private var discoveredPeripherals: [UUID: CBPeripheral] = [:]
-    private var discoveredModels: [UUID: DiscoveredSovereignVault] = [:]
+    private var discoveryDeduplicator = SovereignVaultDiscoveryDeduplicator()
+    private var lastDiscoveryEmitTime: Date = .distantPast
+    private var stalePruneWorkItem: DispatchWorkItem?
+    private var pairingInFlight = false
+    private var approvalWaitWorkItem: DispatchWorkItem?
+    private var rpaScanTimeoutWorkItem: DispatchWorkItem?
     private var activePeripheral: CBPeripheral?
     private var charCommand: CBCharacteristic?
     private var charStatus: CBCharacteristic?
@@ -92,6 +106,7 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
     public var onBleStateChanged: (@Sendable (BleConnectionState) -> Void)?
     public var onScanningChanged: (@Sendable (Bool) -> Void)?
     public var onDiscoveredChanged: (@Sendable ([DiscoveredSovereignVault]) -> Void)?
+    public var onPairingBusyChanged: (@Sendable (String?) -> Void)?
     public var onPendingSasChanged: (@Sendable (PendingSovereignSas?) -> Void)?
     public var onError: (@Sendable (String) -> Void)?
     public var onLiveStatusPush: (@Sendable (SovereignLiveStatusPayload) -> Void)?
@@ -137,14 +152,17 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
                 self.onError?("Turn on Bluetooth to discover your Sovereign Vault.")
                 return
             }
-            self.discoveredModels.removeAll()
+            self.discoveredPeripherals.removeAll()
+            self.discoveryDeduplicator.removeAll()
+            self.lastDiscoveryEmitTime = .distantPast
             self.onDiscoveredChanged?([])
             self.isScanning = true
             self.onScanningChanged?(true)
             self.central.scanForPeripherals(
                 withServices: [self.serviceUuid],
-                options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
+                options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
             )
+            self.scheduleStalePruneTickLocked()
             self.scanStopWorkItem?.cancel()
             let stopItem = DispatchWorkItem { [weak self] in self?.stopScanLocked() }
             self.scanStopWorkItem = stopItem
@@ -156,25 +174,51 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
         queue.async { [weak self] in self?.stopScanLocked() }
     }
 
-    public func beginPairing(peripheralUuid: UUID) {
+    public func beginPairing(peripheralUuid: UUID, deviceTagHex: String? = nil) {
+        let stableId = deviceTagHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().nilIfEmpty
+            ?? peripheralUuid.uuidString.lowercased()
+        let acquired: Bool = queue.sync {
+            if self.pairingInFlight { return false }
+            self.pairingInFlight = true
+            return true
+        }
+        guard acquired else { return }
+        onPairingBusyChanged?(stableId)
+
         Task { [weak self] in
             guard let self else { return }
+            defer {
+                self.queue.async { [weak self] in self?.pairingInFlight = false }
+                self.onPairingBusyChanged?(nil)
+            }
             self.stopScan()
-            let peripheral: CBPeripheral? = self.queue.sync {
+            var targetPeripheral: CBPeripheral? = self.queue.sync {
                 self.manualDisconnect = false
                 self.pendingSas = nil
                 self.onPendingSasChanged?(nil)
                 return self.discoveredPeripherals[peripheralUuid]
                     ?? self.central.retrievePeripherals(withIdentifiers: [peripheralUuid]).first
             }
-            guard let peripheral else {
-                self.onError?("Selected Sovereign Vault is no longer available. Scan again.")
-                return
+
+            var ready = false
+            if let p = targetPeripheral {
+                ready = await self.connectAndSetup(peripheral: p, timeoutSeconds: 6.5)
+            }
+            // If Android rotated its BLE RPA MAC between scan and tap, re-discover by deterministic deviceTagHex.
+            if !ready, let tag = deviceTagHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !tag.isEmpty {
+                if let freshUuid = await self.scanForDeviceTag(tag, timeoutSeconds: 6.0) {
+                    targetPeripheral = self.queue.sync {
+                        self.discoveredPeripherals[freshUuid]
+                            ?? self.central.retrievePeripherals(withIdentifiers: [freshUuid]).first
+                    }
+                    if let fresh = targetPeripheral {
+                        ready = await self.connectAndSetup(peripheral: fresh, timeoutSeconds: 6.5)
+                    }
+                }
             }
 
-            let ready = await self.connectAndSetup(peripheral: peripheral)
-            guard ready else {
-                self.onError?("Could not connect to Sovereign Vault over Bluetooth.")
+            guard let peripheral = targetPeripheral, ready else {
+                self.onError?("Could not connect to Sovereign Vault over Bluetooth. Keep both phones close and tap Scan again.")
                 return
             }
 
@@ -269,12 +313,52 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
             }
             if let queuedChallenge {
                 await self.respondToAuthChallenge(queuedChallenge)
+            } else {
+                self.startApprovalWaitWatchdog()
             }
+        }
+    }
+
+    private func startApprovalWaitWatchdog() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.approvalWaitWorkItem?.cancel()
+            // At 4s: cycle CHAR_STATUS CCCD once in case Android missed the initial subscribe.
+            let cccdItem = DispatchWorkItem { [weak self] in
+                guard let self,
+                      self.currentBleState == .connected,
+                      self.sessionKeys == nil,
+                      let p = self.activePeripheral,
+                      let st = self.charStatus else { return }
+                p.setNotifyValue(false, for: st)
+                let targetUuid = p.identifier
+                self.queue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                    guard let self,
+                          self.activePeripheral?.identifier == targetUuid,
+                          self.currentBleState == .connected,
+                          let statusChar = self.charStatus else { return }
+                    self.activePeripheral?.setNotifyValue(true, for: statusChar)
+                }
+            }
+            self.queue.asyncAfter(deadline: .now() + 4.0, execute: cccdItem)
+
+            // At 30s: if still unauthenticated, reset and retry connect cleanly.
+            let fallbackItem = DispatchWorkItem { [weak self] in
+                guard let self,
+                      self.sessionKeys == nil,
+                      !self.manualDisconnect,
+                      self.credentialsStore.getOrCreateIdentity().isPaired else { return }
+                self.connectToPairedVault(forceReset: true)
+            }
+            self.approvalWaitWorkItem = fallbackItem
+            self.queue.asyncAfter(deadline: .now() + 30.0, execute: fallbackItem)
         }
     }
 
     public func cancelPendingPairing() {
         queue.async { [weak self] in
+            self?.approvalWaitWorkItem?.cancel()
+            self?.approvalWaitWorkItem = nil
             self?.pendingSas = nil
             self?.pairingPrivateKey = nil
             self?.onPendingSasChanged?(nil)
@@ -364,6 +448,7 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
                     alreadyOwnedByCentral: isRestoredConnected
                 )
                 if ok {
+                    self.credentialsStore.updatePeripheralUuid(alreadyConnected.identifier)
                     self.startAuthWatchdog()
                     return
                 }
@@ -627,18 +712,30 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
                     continuation.resume(returning: nil)
                     return
                 }
-                self.rpaTargetTagHex = expectedTagHex
+                self.rpaScanTimeoutWorkItem?.cancel()
+                self.rpaScanTimeoutWorkItem = nil
+                if let prev = self.rpaScanContinuation {
+                    self.rpaScanContinuation = nil
+                    prev.resume(returning: nil)
+                }
+                self.rpaTargetTagHex = expectedTagHex.lowercased()
                 self.rpaScanContinuation = continuation
-                self.central.scanForPeripherals(withServices: [self.serviceUuid], options: nil)
-                self.queue.asyncAfter(deadline: .now() + timeoutSeconds) { [weak self] in
+                self.central.scanForPeripherals(
+                    withServices: [self.serviceUuid],
+                    options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
+                )
+                let timeout = DispatchWorkItem { [weak self] in
                     guard let self, let cont = self.rpaScanContinuation else { return }
                     self.rpaScanContinuation = nil
                     self.rpaTargetTagHex = nil
+                    self.rpaScanTimeoutWorkItem = nil
                     if !self.isScanning {
                         self.central.stopScan()
                     }
                     cont.resume(returning: nil)
                 }
+                self.rpaScanTimeoutWorkItem = timeout
+                self.queue.asyncAfter(deadline: .now() + timeoutSeconds, execute: timeout)
             }
         }
     }
@@ -904,24 +1001,34 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
 
         switch evType {
         case .svLiveStatusPush:
-            if let status = try? JSONDecoder().decode(SovereignLiveStatusPayload.self, from: plainPayload) {
-                onLiveStatusPush?(status)
+            do {
+                onLiveStatusPush?(try JSONDecoder().decode(SovereignLiveStatusPayload.self, from: plainPayload))
+            } catch {
+                print("[SunboBLE] Failed to decode svLiveStatusPush: \(error)")
             }
         case .svLiveCaptionPush:
-            if let caption = try? JSONDecoder().decode(SovereignLiveCaptionPayload.self, from: plainPayload) {
-                onLiveCaptionPush?(caption)
+            do {
+                onLiveCaptionPush?(try JSONDecoder().decode(SovereignLiveCaptionPayload.self, from: plainPayload))
+            } catch {
+                print("[SunboBLE] Failed to decode svLiveCaptionPush: \(error)")
             }
         case .svAskStreamEvent:
-            if let askEv = try? JSONDecoder().decode(SovereignAskStreamEventPayload.self, from: plainPayload) {
-                onAskStreamEvent?(askEv)
+            do {
+                onAskStreamEvent?(try JSONDecoder().decode(SovereignAskStreamEventPayload.self, from: plainPayload))
+            } catch {
+                print("[SunboBLE] Failed to decode svAskStreamEvent: \(error)")
             }
         case .svVaultRevisionPush:
-            if let rev = try? JSONDecoder().decode(SovereignVaultRevisionPayload.self, from: plainPayload) {
-                onVaultRevisionPush?(rev)
+            do {
+                onVaultRevisionPush?(try JSONDecoder().decode(SovereignVaultRevisionPayload.self, from: plainPayload))
+            } catch {
+                print("[SunboBLE] Failed to decode svVaultRevisionPush: \(error)")
             }
         case .svModelsStatePush:
-            if let modelsState = try? JSONDecoder().decode(SovereignModelsStatePayload.self, from: plainPayload) {
-                onModelsStatePush?(modelsState)
+            do {
+                onModelsStatePush?(try JSONDecoder().decode(SovereignModelsStatePayload.self, from: plainPayload))
+            } catch {
+                print("[SunboBLE] Failed to decode svModelsStatePush: \(error)")
             }
         default:
             break
@@ -941,7 +1048,13 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
         } else {
             plainPayload = env.payload
         }
-        guard let ack = try? JSONDecoder().decode(AcknowledgementPayload.self, from: plainPayload) else { return }
+        let ack: AcknowledgementPayload
+        do {
+            ack = try JSONDecoder().decode(AcknowledgementPayload.self, from: plainPayload)
+        } catch {
+            print("[SunboBLE] Failed to decode AcknowledgementPayload: \(error)")
+            return
+        }
         pendingAckTimeouts.removeValue(forKey: ack.commandId)?.cancel()
         if let waiter = pendingAcks.removeValue(forKey: ack.commandId) {
             waiter.resume(returning: ack)
@@ -951,11 +1064,52 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
     private func stopScanLocked() {
         scanStopWorkItem?.cancel()
         scanStopWorkItem = nil
+        stalePruneWorkItem?.cancel()
+        stalePruneWorkItem = nil
         if isScanning {
-            central.stopScan()
+            if rpaScanContinuation == nil {
+                central.stopScan()
+            }
             isScanning = false
             onScanningChanged?(false)
         }
+    }
+
+    private func scheduleStalePruneTickLocked() {
+        stalePruneWorkItem?.cancel()
+        guard isScanning else { return }
+        let tick = DispatchWorkItem { [weak self] in
+            guard let self, self.isScanning else { return }
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let pruned = self.discoveryDeduplicator.pruneStale(nowMs: nowMs, maxAgeMs: 15_000)
+            if !pruned.isEmpty {
+                for uuid in pruned {
+                    self.discoveredPeripherals.removeValue(forKey: uuid)
+                }
+                self.emitDiscoveredLocked(force: true)
+            }
+            self.scheduleStalePruneTickLocked()
+        }
+        stalePruneWorkItem = tick
+        queue.asyncAfter(deadline: .now() + 3.0, execute: tick)
+    }
+
+    private func emitDiscoveredLocked(force: Bool) {
+        let now = Date()
+        if !force && now.timeIntervalSince(lastDiscoveryEmitTime) < 0.45 {
+            return
+        }
+        lastDiscoveryEmitTime = now
+        let mapped = discoveryDeduplicator.sortedResults().map { rec in
+            DiscoveredSovereignVault(
+                stableId: rec.stableId,
+                peripheralUuid: rec.peripheralUuid,
+                name: rec.name,
+                rssi: rec.rssi,
+                deviceTagHex: rec.deviceTagHex
+            )
+        }
+        onDiscoveredChanged?(mapped)
     }
 
     private func resetSessionLocked() {
@@ -964,6 +1118,8 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
         connectAttemptToken = nil
         authWatchdogWorkItem?.cancel()
         authWatchdogWorkItem = nil
+        approvalWaitWorkItem?.cancel()
+        approvalWaitWorkItem = nil
         sessionKeys = nil
         sessionContext = Data()
         pendingAuthChallenge = nil
@@ -1023,6 +1179,10 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
     }
 }
 
+private extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
+}
+
 // MARK: - CBCentralManagerDelegate & CBPeripheralDelegate
 
 extension SovereignBleCentralManager: CBCentralManagerDelegate, CBPeripheralDelegate {
@@ -1069,7 +1229,9 @@ extension SovereignBleCentralManager: CBCentralManagerDelegate, CBPeripheralDele
         // Strictly filter to Sovereign Vault hosts (role tag 0x02) — ignore Secondary Recorders!
         guard parsed?.role == .sovereignVault else { return }
 
-        if let targetHex = rpaTargetTagHex, parsed?.deviceTagHex == targetHex, let cont = rpaScanContinuation {
+        if let targetHex = rpaTargetTagHex, parsed?.deviceTagHex?.lowercased() == targetHex, let cont = rpaScanContinuation {
+            rpaScanTimeoutWorkItem?.cancel()
+            rpaScanTimeoutWorkItem = nil
             rpaScanContinuation = nil
             rpaTargetTagHex = nil
             if !isScanning { central.stopScan() }
@@ -1081,15 +1243,19 @@ extension SovereignBleCentralManager: CBCentralManagerDelegate, CBPeripheralDele
         let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
             ?? peripheral.name
             ?? "Sunbo Sovereign Vault"
-        discoveredPeripherals[peripheral.identifier] = peripheral
-        discoveredModels[peripheral.identifier] = DiscoveredSovereignVault(
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let outcome = discoveryDeduplicator.upsert(
             peripheralUuid: peripheral.identifier,
             name: name,
             rssi: RSSI.intValue,
-            deviceTagHex: parsed?.deviceTagHex
+            deviceTagHex: parsed?.deviceTagHex,
+            nowMs: nowMs
         )
-        let sorted = discoveredModels.values.sorted { $0.rssi > $1.rssi }
-        onDiscoveredChanged?(sorted)
+        if let oldUuid = outcome.replacedPeripheralUuid, oldUuid != peripheral.identifier {
+            discoveredPeripherals.removeValue(forKey: oldUuid)
+        }
+        discoveredPeripherals[peripheral.identifier] = peripheral
+        emitDiscoveredLocked(force: outcome.changedStructure)
     }
 
     public func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {

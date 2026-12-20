@@ -31,6 +31,19 @@ public struct SovereignPairingScreen: View {
             }
             .background(SunboPalette.canvas.ignoresSafeArea())
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                if controller.bluetoothState == .poweredOn &&
+                    !controller.isScanning &&
+                    controller.pendingSas == nil &&
+                    controller.discoveredVaults.isEmpty {
+                    controller.startScan()
+                }
+            }
+            .onDisappear {
+                if controller.isScanning {
+                    controller.stopScan()
+                }
+            }
         }
     }
 
@@ -43,7 +56,7 @@ public struct SovereignPairingScreen: View {
                 .foregroundStyle(SunboPalette.inkPrimary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            Text("Ambient & Meeting capture, offline ASR, extraction, and Gemma 4 AI stay private on Android. Executive Voice Journal & Quick Capture record natively on iPhone and sync securely over Bluetooth.")
+            Text("Ambient & Meeting capture, offline ASR, extraction, and on-device LLM AI stay private on Android. Executive Voice Journal & Quick Capture record natively on iPhone and sync securely over Bluetooth.")
                 .font(.subheadline)
                 .foregroundStyle(SunboPalette.inkSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -75,13 +88,26 @@ public struct SovereignPairingScreen: View {
                     Image(systemName: "hand.raised.circle.fill")
                         .font(.title2)
                         .foregroundStyle(SunboPalette.heroCoral)
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 6) {
                         Text("Bluetooth Permission Needed")
                             .font(.subheadline.weight(.bold))
                             .foregroundStyle(SunboPalette.inkPrimary)
                         Text("Allow Sunbo to use Bluetooth in iOS Settings → Sunbo to link with your Sovereign Vault.")
                             .font(.caption)
                             .foregroundStyle(SunboPalette.inkSecondary)
+                        Button {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        } label: {
+                            Label("Open iOS Settings", systemImage: "gear")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(SunboPalette.heroCoral, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -163,7 +189,16 @@ public struct SovereignPairingScreen: View {
     }
 
     private func discoveredVaultRow(_ vault: DiscoveredSovereignVault) -> some View {
-        HStack(spacing: 12) {
+        let isThisConnecting = controller.pairingVaultStableId == vault.id
+        let anyConnecting = controller.pairingVaultStableId != nil
+        let signalColor: Color = vault.rssi >= -65
+            ? SunboPalette.emerald
+            : (vault.rssi >= -82 ? SunboPalette.amber : SunboPalette.heroCoral)
+        let signalIcon = vault.rssi >= -65
+            ? "wifi"
+            : (vault.rssi >= -82 ? "antenna.radiowaves.left.and.right" : "wifi.exclamationmark")
+
+        return HStack(spacing: 12) {
             Image(systemName: "cpu.fill")
                 .font(.title3)
                 .foregroundStyle(SunboPalette.heroCoral)
@@ -175,14 +210,20 @@ public struct SovereignPairingScreen: View {
                 Text(vault.name)
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(SunboPalette.inkPrimary)
+                    .lineLimit(1)
                 HStack(spacing: 6) {
-                    StatusPill("Sovereign Vault • AI", fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft)
-                    Text("\(vault.rssi) dBm")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(SunboPalette.inkMuted)
+                    StatusPill("Sovereign Vault", fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft)
+                    HStack(spacing: 3) {
+                        Image(systemName: signalIcon)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(signalColor)
+                        Text("\(vault.rssi) dBm")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(SunboPalette.inkMuted)
+                    }
                 }
                 if let tag = vault.deviceTagHex {
-                    Text("Tag \(tag.prefix(8).uppercased())")
+                    Text("ID \(tag.prefix(8).uppercased())")
                         .font(.caption2.monospaced())
                         .foregroundStyle(SunboPalette.inkMuted)
                 }
@@ -190,13 +231,28 @@ public struct SovereignPairingScreen: View {
 
             Spacer()
 
-            SoftPillButton(
-                "Pair",
-                fg: .white,
-                bg: SunboPalette.linkBlue,
-                border: nil
-            ) {
-                controller.beginPairing(vault)
+            if isThisConnecting {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(.white)
+                    Text("Linking…")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(SunboPalette.linkBlue, in: Capsule())
+            } else {
+                SoftPillButton(
+                    "Pair",
+                    fg: .white,
+                    bg: SunboPalette.linkBlue,
+                    border: nil,
+                    disabled: anyConnecting
+                ) {
+                    controller.beginPairing(vault)
+                }
             }
         }
         .padding(12)
@@ -204,7 +260,7 @@ public struct SovereignPairingScreen: View {
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(SunboPalette.borderSubtle, lineWidth: 1)
+                .stroke(isThisConnecting ? SunboPalette.linkBlue.opacity(0.55) : SunboPalette.borderSubtle, lineWidth: 1)
         )
     }
 

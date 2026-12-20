@@ -89,7 +89,16 @@ object ExecutiveQueryClassifier {
         "opportunities", "risk", "risks", "problem", "problems", "issue", "issues", "blocker",
         "blockers", "project", "projects", "meeting", "meetings", "unresolved", "postponed",
         "deferred", "recurring", "attention", "important", "waiting", "response", "kya", "kisne",
-        "kab", "kaha", "kaun", "kitna", "batao", "baat", "hui", "maine", "humne"
+        "kab", "kaha", "kaun", "kitna", "batao", "baat", "hui", "maine", "humne",
+        // Prompt-formatting & timeline-action words that must never trigger entity-constraint filtering
+        "all", "every", "everything", "key", "takeaway", "takeaways", "transcript", "transcripts",
+        "crisp", "concise", "brief", "detailed", "structured", "format", "formatted",
+        "markdown", "bullet", "bullets", "heading", "headings", "checklist", "table", "json", "csv",
+        "action", "actions", "item", "items", "owner", "owners", "deadline", "deadlines",
+        "email", "draft", "quote", "quotes", "verbatim", "timeline", "note", "notes", "session", "sessions",
+        "recap", "overview", "highlights", "highlight", "confirmed", "tentative", "idea", "ideas",
+        "objection", "objections", "next", "step", "steps", "follow", "up", "date", "dates", "time",
+        "separate", "extract", "pull", "focusing", "regarding", "explain", "context", "including"
     )
 
     private val PRONOUN_FOLLOW_UP_WORDS = setOf(
@@ -305,10 +314,12 @@ object ExecutiveQueryClassifier {
         val includeManualNotesOnly = listOf("manual note", "typed note", "written note", "text note").any { qLower.contains(it) }
 
         val isCalendarOrCatalogMetaQuery = listOf(
-            "what day is today", "what's the date", "what date is it", "what time is it",
+            "what day is today", "what day is it", "what day, date", "what's the date", "what is the date",
+            "what date is it", "what date is today", "what time is it", "date and time",
             "which week", "which day", "how many meetings", "how many notes",
-            "how many recordings", "how many sessions", "list my meetings", "list meetings",
-            "list sessions", "which meetings did i", "what meetings did i"
+            "how many recordings", "how many sessions", "list my meetings", "list all my meetings",
+            "list meetings", "list sessions", "list all sessions", "list all my sessions",
+            "which meetings did i", "what meetings did i"
         ).any { qLower.contains(it) }
 
         val carrySessions = if (isFollowUp) {
@@ -446,12 +457,14 @@ object ExecutiveQueryClassifier {
         val candidates = linkedSetOf<String>()
 
         fun scanText(src: String) {
-            // Skip sentence-initial words like "What", "Which", "Who"
+            // Skip sentence-initial words like "What", "Which", "Who" and formatting/stopwords
             for (match in CAPITALIZED_ENTITY_REGEX.findAll(src)) {
                 val raw = match.groupValues[1].trim().trimEnd('.', ',', '?', '!', '\'', '"')
                 if (raw.length < 2) continue
                 val parts = raw.split(Regex("\\s+"))
-                val cleanedParts = parts.dropWhile { it.lowercase() in QUERY_STOPWORDS }
+                val cleanedParts = parts
+                    .dropWhile { it.lowercase() in QUERY_STOPWORDS }
+                    .dropLastWhile { it.lowercase() in QUERY_STOPWORDS }
                 val cleaned = cleanedParts.joinToString(" ")
                 if (cleaned.length >= 2 &&
                     cleaned.lowercase() !in QUERY_STOPWORDS &&
@@ -463,12 +476,14 @@ object ExecutiveQueryClassifier {
             for (match in PREP_ENTITY_REGEX.findAll(src)) {
                 val raw = match.groupValues[1].trim().trimEnd('.', ',', '?', '!', '\'', '"')
                 val lower = raw.lowercase()
+                val rawTokens = lower.split(Regex("\\s+"))
                 if (raw.length >= 2 &&
                     lower !in QUERY_STOPWORDS &&
+                    rawTokens.any { it !in QUERY_STOPWORDS } &&
                     !EntityNormalizer.isJunkName(raw)
                 ) {
                     // Preserve hints after prepositions when lowercase (e.g. "what did i promise rahul")
-                    val firstWord = raw.split(" ").firstOrNull()?.lowercase().orEmpty()
+                    val firstWord = rawTokens.firstOrNull().orEmpty()
                     if (firstWord !in QUERY_STOPWORDS) {
                         candidates += raw
                     }

@@ -597,7 +597,7 @@ public struct SecondMindHubTab: View {
                         .buttonStyle(.plain)
                     }
                 } else {
-                    Text("Run an on-device Gemma 4 analysis on your Sovereign Vault to synthesize focus themes, priority actions, and commitments.")
+                    Text("Run an on-device AI analysis on your Sovereign Vault to synthesize focus themes, priority actions, and commitments.")
                         .font(.footnote)
                         .foregroundStyle(SunboPalette.inkMuted)
                     if !controller.isReady {

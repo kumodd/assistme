@@ -147,21 +147,35 @@ class LiteRtLmEngine(
 
             val t0 = SystemClock.elapsedRealtime()
             ExperimentalFlags.enableBenchmark = true
-            ExperimentalFlags.enableSpeculativeDecoding = enableMtp && preferGpu
 
             val chosenBackend: Backend
             val chosenKind: LlmBackendKind
             var loadedEngine: Engine? = null
             var loadError: Throwable? = null
 
-            val candidateOrder = if (preferGpu) {
-                listOf(Backend.GPU() to LlmBackendKind.GPU_MTP, Backend.CPU(threadCount = 4) to LlmBackendKind.CPU)
+            val backendPrefs = context.getSharedPreferences(BACKEND_CACHE_PREFS, Context.MODE_PRIVATE)
+            val gpuCacheKey = "gpu_unsupported_${modelId}_${android.os.Build.FINGERPRINT}"
+            val skipGpu = preferGpu && backendPrefs.getBoolean(gpuCacheKey, false)
+            if (skipGpu) {
+                Log.i(TAG, "Skipping GPU_MTP for $modelId (cached unsupported on ${android.os.Build.MODEL}); loading CPU directly")
+            }
+
+            ExperimentalFlags.enableSpeculativeDecoding = enableMtp && preferGpu && !skipGpu
+
+            // Pin to 4 threads to stay on the performance cluster on 4+4 big.LITTLE SoCs (e.g. SM7635)
+            // and avoid barrier spin-wait contention on efficiency cores.
+            val cpuThreads = 4
+            val candidateOrder = if (preferGpu && !skipGpu) {
+                listOf(Backend.GPU() to LlmBackendKind.GPU_MTP, Backend.CPU(threadCount = cpuThreads) to LlmBackendKind.CPU)
             } else {
-                listOf(Backend.CPU(threadCount = 4) to LlmBackendKind.CPU)
+                listOf(Backend.CPU(threadCount = cpuThreads) to LlmBackendKind.CPU)
             }
 
             var resolvedKind = LlmBackendKind.CPU
             for ((backend, kind) in candidateOrder) {
+                if (kind == LlmBackendKind.CPU) {
+                    ExperimentalFlags.enableSpeculativeDecoding = false
+                }
                 val cfg = EngineConfig(
                     modelPath = modelFile.absolutePath,
                     backend = backend,
@@ -185,6 +199,10 @@ class LiteRtLmEngine(
                 } catch (t: Throwable) {
                     loadError = t
                     Log.w(TAG, "LiteRT-LM init failed on $kind for $modelId: ${t.message}")
+                    if (kind == LlmBackendKind.GPU_MTP) {
+                        backendPrefs.edit().putBoolean(gpuCacheKey, true).apply()
+                        Log.i(TAG, "Cached gpu_unsupported for $modelId so next cold load jumps straight to CPU")
+                    }
                     if (candidate.isInitialized()) {
                         runCatching { candidate.close() }
                     }
@@ -493,7 +511,8 @@ class LiteRtLmEngine(
         priorTurns: List<AskConversationTurn>,
         thinkingConfig: LlmThinkingConfig,
         promptContext: AskPromptContext,
-        tools: List<LlmToolDefinition>
+        tools: List<LlmToolDefinition>,
+        onToolExecuting: ((String) -> Unit)?
     ): Flow<LlmStreamChunk> = callbackFlow {
         val contextHeaders = listOf(
             promptContext.clockBanner,
@@ -507,57 +526,84 @@ class LiteRtLmEngine(
             ?.let { "\n\n[USER CUSTOM INSTRUCTIONS]\n$it\n(Follow these formatting/style instructions strictly WITHOUT breaking factual grounding.)" }
             .orEmpty()
 
-        val systemPrompt = buildString {
-            appendLine("You are Sunbo, an executive Chief-of-Staff and 100% offline Personal AI Executive Intelligence Assistant.")
-            if (contextHeaders.isNotBlank()) {
+        val systemPrompt = if (tools.isEmpty()) {
+            buildString {
+                appendLine("You are Sunbo, an offline AI Chief of Staff. Answer concisely and accurately using ONLY the provided sources and prior turns. Never invent facts. Cite [S1], [S2] when quoting evidence. Respond in the user's language.")
+                if (contextHeaders.isNotBlank()) {
+                    appendLine()
+                    appendLine(contextHeaders)
+                }
+                if (customBlock.isNotBlank()) {
+                    append(customBlock)
+                }
+            }.trim()
+        } else {
+            buildString {
+                appendLine("You are Sunbo, an executive Chief-of-Staff and 100% offline Personal AI Executive Intelligence Assistant.")
+                if (contextHeaders.isNotBlank()) {
+                    appendLine()
+                    appendLine(contextHeaders)
+                }
+                if (customBlock.isNotBlank()) {
+                    append(customBlock)
+                    appendLine()
+                }
                 appendLine()
-                appendLine(contextHeaders)
-            }
-            if (customBlock.isNotBlank()) {
-                append(customBlock)
-                appendLine()
-            }
-            appendLine()
-            appendLine("Answer the user's question concisely, directly, and accurately using the numbered sources below, prior conversation turns, and your Vault tools when helpful.")
-            appendLine("Rules:")
-            appendLine("1. Lead with the direct factual answer or structured bulleted takeaways — skip filler introductions.")
-            appendLine("2. TEMPORAL & SOURCE DISTINCTION: Use [CLOCK & CALENDAR] to resolve relative dates (today, this week, last week, Monday..Sunday). Always distinguish capture modes ([Meeting], [Voice Journal], [Quick Capture], [Ambient], [Manual Note]), speakers, and Agenda/Context.")
-            appendLine("3. MULTI-TURN THREAD CONTINUITY: Resolve pronouns ('that meeting', 'he', 'point 2', 'same company') from the conversation history and active scope.")
-            appendLine("4. TOOLS: Use available tools when the user asks for date/session listings, full meeting outlines, task lookup, creating reminders/tasks, marking tasks done, saving notes, or renaming speakers. Only state tool results that actually returned.")
-            appendLine("5. STRICT GROUNDING: NEVER fabricate people, companies, speaker identities, numbers, valuations, deadlines, or decisions. Keep [Tentative], [Claimed], [IDEA], [SUGGESTION], or [UNCERTAIN] qualifiers intact.")
-            appendLine("6. Cite retrieved source tags like [S1], [S2] inline when quoting evidence. Respond in the user's language (English, Hindi, or Hinglish).")
-        }.trim()
+                appendLine("Answer the user's question concisely, directly, and accurately using the numbered sources below, prior conversation turns, and your Vault tools when helpful.")
+                appendLine("Rules:")
+                appendLine("1. Lead with the direct factual answer or structured bulleted takeaways — skip filler introductions.")
+                appendLine("2. TEMPORAL & SOURCE DISTINCTION: Use [CLOCK & CALENDAR] to resolve relative dates (today, this week, last week, Monday..Sunday).")
+                appendLine("3. TOOLS: Only state tool results that actually returned.")
+                appendLine("4. STRICT GROUNDING: NEVER fabricate people, companies, numbers, or decisions. Cite [S1], [S2] inline. Respond in the user's language.")
+            }.trim()
+        }
 
         val initialMessages = buildList {
-            for (turn in priorTurns.takeLast(5)) {
+            for (turn in priorTurns.takeLast(3)) {
                 add(Message.user(turn.question))
                 val carryMeta = buildList {
                     if (turn.temporalLabel?.isNotBlank() == true) add("Window: ${turn.temporalLabel}")
                     if (turn.citedSessionIds.isNotEmpty()) add("Sessions: ${turn.citedSessionIds.joinToString(",")}")
                 }.takeIf { it.isNotEmpty() }?.joinToString(" | ")
                 val answerBody = if (carryMeta != null) {
-                    "${turn.answer.take(700)}\n[$carryMeta]"
+                    "${turn.answer.take(360)}\n[$carryMeta]"
                 } else {
-                    turn.answer.take(750)
+                    turn.answer.take(400)
                 }
                 add(Message.model(answerBody))
             }
         }
         val context = buildBoundedSourceContext(sources, computeMaxSourceChars())
-        val userPrompt = if (context.isNotBlank()) {
+        val baseUserPrompt = if (context.isNotBlank()) {
             "Question: $question\n\nGrounded Sources:\n$context"
         } else {
-            "Question: $question\n\n(No pre-matched transcript snippets; use [CLOCK & CALENDAR], [VAULT DIRECTORY], or Vault tools if needed.)"
+            "Question: $question\n\n(No pre-matched transcript snippets; use [CLOCK & CALENDAR]${if (tools.isNotEmpty()) ", [VAULT DIRECTORY], or Vault tools" else ""} if needed.)"
+        }
+        val userPrompt = if (!thinkingConfig.enableThinking && currentModelId?.contains("qwen3", ignoreCase = true) == true) {
+            "$baseUserPrompt\n/no_think"
+        } else {
+            baseUserPrompt
         }
 
+        val toolNameRegex = Regex("\"name\"\\s*:\\s*\"([^\"]+)\"")
         val toolProviders: List<ToolProvider> = tools.map { def ->
+            val toolName = toolNameRegex.find(def.openApiSchemaJson)?.groupValues?.getOrNull(1) ?: "vault_tool"
             tool(object : OpenApiTool {
                 override fun getToolDescriptionJsonString(): String = def.openApiSchemaJson
-                override fun execute(paramsJsonString: String): String = runBlocking(Dispatchers.IO) {
-                    withTimeoutOrNull(8_000L) {
-                        runCatching { def.execute(paramsJsonString) }
-                            .getOrElse { err -> "{\"error\":\"${err.message?.replace("\"", "'") ?: "Tool failed"}\"}" }
-                    } ?: "{\"error\":\"Tool execution timed out\"}"
+                override fun execute(paramsJsonString: String): String = try {
+                    runBlocking(Dispatchers.IO) {
+                        runCatching { onToolExecuting?.invoke(toolName) }
+                        withTimeoutOrNull(8_000L) {
+                            try {
+                                def.execute(paramsJsonString)
+                            } catch (err: Throwable) {
+                                "{\"error\":\"${err.message?.replace("\"", "'") ?: "Tool failed"}\"}"
+                            }
+                        } ?: "{\"error\":\"Tool execution timed out\"}"
+                    }
+                } catch (err: Throwable) {
+                    Log.e(TAG, "Native tool callback failed for $toolName: ${err.message}", err)
+                    "{\"error\":\"${err.message?.replace("\"", "'") ?: "Tool execution error"}\"}"
                 }
             })
         }
@@ -573,6 +619,11 @@ class LiteRtLmEngine(
             activeStreamDoneDeferred = doneDeferred
             state.set(EngineState.STREAMING)
 
+            val maxOutTokens = if (currentBackendKind == LlmBackendKind.CPU) {
+                320
+            } else {
+                minOf(1_536, (currentMaxTokens / 2).coerceAtLeast(512))
+            }
             val conv = try {
                 if (toolProviders.isNotEmpty()) {
                     try {
@@ -583,7 +634,7 @@ class LiteRtLmEngine(
                                 tools = toolProviders,
                                 samplerConfig = SamplerConfig(topK = 40, topP = 0.95, temperature = 0.15, seed = 0),
                                 automaticToolCalling = true,
-                                maxOutputToken = minOf(1_536, (currentMaxTokens / 2).coerceAtLeast(512)),
+                                maxOutputToken = maxOutTokens,
                                 thinkingConfig = ThinkingConfig(
                                     enableThinking = thinkingConfig.enableThinking,
                                     thinkingTokenBudget = thinkingConfig.thinkingTokenBudget
@@ -597,7 +648,7 @@ class LiteRtLmEngine(
                                 systemInstruction = Contents.of(systemPrompt),
                                 initialMessages = initialMessages,
                                 samplerConfig = SamplerConfig(topK = 40, topP = 0.95, temperature = 0.15, seed = 0),
-                                maxOutputToken = minOf(1_536, (currentMaxTokens / 2).coerceAtLeast(512)),
+                                maxOutputToken = maxOutTokens,
                                 thinkingConfig = ThinkingConfig(
                                     enableThinking = thinkingConfig.enableThinking,
                                     thinkingTokenBudget = thinkingConfig.thinkingTokenBudget
@@ -611,7 +662,7 @@ class LiteRtLmEngine(
                             systemInstruction = Contents.of(systemPrompt),
                             initialMessages = initialMessages,
                             samplerConfig = SamplerConfig(topK = 40, topP = 0.95, temperature = 0.15, seed = 0),
-                            maxOutputToken = minOf(1_536, (currentMaxTokens / 2).coerceAtLeast(512)),
+                            maxOutputToken = maxOutTokens,
                             thinkingConfig = ThinkingConfig(
                                 enableThinking = thinkingConfig.enableThinking,
                                 thinkingTokenBudget = thinkingConfig.thinkingTokenBudget
@@ -631,6 +682,7 @@ class LiteRtLmEngine(
             var firstTokenNs = 0L
             var approxOutputChars = 0
             var approxThoughtChars = 0
+            val thinkSplitter = ThinkTagStreamSplitter()
 
             val sdkThinking = ThinkingConfig(
                 enableThinking = thinkingConfig.enableThinking,
@@ -642,8 +694,11 @@ class LiteRtLmEngine(
                     Contents.of(userPrompt),
                     object : MessageCallback {
                         override fun onMessage(message: Message) {
-                            val delta = extractAnswerText(message)
-                            val thought = message.channels["thought"].orEmpty()
+                            val rawDelta = extractAnswerText(message)
+                            val split = thinkSplitter.push(rawDelta)
+                            val channelThought = message.channels["thought"].orEmpty()
+                            val delta = split.answerDelta
+                            val thought = channelThought + split.thoughtDelta
                             if (firstTokenNs == 0L && (delta.isNotEmpty() || thought.isNotEmpty())) {
                                 firstTokenNs = SystemClock.elapsedRealtimeNanos()
                             }
@@ -655,12 +710,22 @@ class LiteRtLmEngine(
                         }
 
                         override fun onDone() {
+                            val tail = thinkSplitter.flush()
+                            approxOutputChars += tail.answerDelta.length
+                            approxThoughtChars += tail.thoughtDelta.length
+                            if (tail.answerDelta.isNotEmpty() || tail.thoughtDelta.isNotEmpty()) {
+                                trySend(LlmStreamChunk(deltaText = tail.answerDelta, thoughtDelta = tail.thoughtDelta))
+                            }
                             val metrics = buildMetrics(
                                 conv = conv,
                                 startNs = startNs,
                                 firstTokenNs = firstTokenNs,
                                 approxOutputChars = approxOutputChars,
                                 approxThoughtChars = approxThoughtChars
+                            )
+                            Log.i(
+                                TAG,
+                                "Completed $currentModelId ($currentBackendKind): total=${metrics.totalMs}ms ttft=${metrics.ttftMs}ms in=${metrics.inputTokens}tok (${"%.1f".format(metrics.prefillTokensPerSec)}/s) out=${metrics.outputTokens}tok (${"%.1f".format(metrics.decodeTokensPerSec)}/s) thoughtTok=${metrics.thoughtTokens}"
                             )
                             trySend(LlmStreamChunk(isDone = true, metrics = metrics))
                             doneDeferred.complete(Unit)
@@ -730,16 +795,33 @@ class LiteRtLmEngine(
 
         val answerBuf = StringBuilder()
         val thoughtBuf = StringBuilder()
+        val thinkSplitter = ThinkTagStreamSplitter()
         val startNs = SystemClock.elapsedRealtimeNanos()
         var firstTokenNs = 0L
 
+        val isQwen3NoThink = !thinkingConfig.enableThinking && currentModelId?.contains("qwen3", ignoreCase = true) == true
+        val effectiveUserContent = if (isQwen3NoThink) {
+            val parts = userContent.contents
+            if (parts.isNotEmpty() && parts.all { it is Content.Text }) {
+                val merged = parts.joinToString("\n") { (it as Content.Text).text }
+                Contents.of("$merged\n/no_think")
+            } else {
+                userContent
+            }
+        } else {
+            userContent
+        }
+
         try {
             conv.sendMessageAsync(
-                userContent,
+                effectiveUserContent,
                 object : MessageCallback {
                     override fun onMessage(message: Message) {
-                        val delta = extractAnswerText(message)
-                        val thought = message.channels["thought"].orEmpty()
+                        val rawDelta = extractAnswerText(message)
+                        val split = thinkSplitter.push(rawDelta)
+                        val channelThought = message.channels["thought"].orEmpty()
+                        val delta = split.answerDelta
+                        val thought = channelThought + split.thoughtDelta
                         if (firstTokenNs == 0L && (delta.isNotEmpty() || thought.isNotEmpty())) {
                             firstTokenNs = SystemClock.elapsedRealtimeNanos()
                         }
@@ -748,6 +830,9 @@ class LiteRtLmEngine(
                     }
 
                     override fun onDone() {
+                        val tail = thinkSplitter.flush()
+                        if (tail.answerDelta.isNotEmpty()) answerBuf.append(tail.answerDelta)
+                        if (tail.thoughtDelta.isNotEmpty()) thoughtBuf.append(tail.thoughtDelta)
                         doneDeferred.complete(Unit)
                     }
 
@@ -820,8 +905,14 @@ class LiteRtLmEngine(
     }
 
     private fun computeMaxSourceChars(): Int {
+        if (currentBackendKind == LlmBackendKind.CPU) {
+            return 1_200
+        }
+        if (currentMaxTokens <= 4_096) {
+            return 4_200
+        }
         val availableTokens = (currentMaxTokens - 1_536).coerceAtLeast(768)
-        return (availableTokens * 3).coerceAtMost(24_000)
+        return (availableTokens * 3).coerceAtMost(18_000)
     }
 
     private fun buildBoundedSourceContext(
@@ -865,5 +956,6 @@ class LiteRtLmEngine(
 
     companion object {
         private const val TAG = "LiteRtLmEngine"
+        private const val BACKEND_CACHE_PREFS = "sunbo_litert_backend_cache"
     }
 }

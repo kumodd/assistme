@@ -404,11 +404,12 @@ class DeviceTierManager @Inject constructor(
             return Result.success(spec.id)
         }
 
-        val ctxTokens = if (profile.isModeA || isNightDeepBrief) {
-            spec.defaultContextTokens.coerceAtLeast(8_192)
+        val targetCtx = if (profile.isModeA || isNightDeepBrief) {
+            8_192
         } else {
-            minOf(maxOf(spec.defaultContextTokens, 6_144), 8_192)
+            6_144
         }
+        val ctxTokens = minOf(targetCtx, spec.defaultContextTokens)
 
         return llmEngine.loadModel(
             modelId = spec.id,
@@ -482,7 +483,7 @@ class DeviceTierManager @Inject constructor(
 
     companion object {
         private const val TAG = "DeviceTierManager"
-        private const val MODE_B_IDLE_UNLOAD_DELAY_MS = 90_000L
+        private const val MODE_B_IDLE_UNLOAD_DELAY_MS = 300_000L
 
         fun formatThermalStatus(status: Int): String = when (status) {
             PowerManager.THERMAL_STATUS_NONE -> "Nominal"

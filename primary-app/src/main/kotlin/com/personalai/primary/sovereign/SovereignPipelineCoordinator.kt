@@ -234,7 +234,10 @@ class SovereignPipelineCoordinator @Inject constructor(
         sessionId: String? = null,
         customSystemPrompt: String? = null,
         toolPolicyMode: String? = null,
+        thinkingBudget: Int? = null,
+        preferredModelId: String? = null,
         onStageChanged: ((String) -> Unit)? = null,
+        onActivityEvent: ((com.personalai.primary.memory.AskActivityEvent) -> Unit)? = null,
         onPartial: (String) -> Unit
     ): AskAiAnswer {
         return arbiter.withInteractivePriority {
@@ -244,7 +247,10 @@ class SovereignPipelineCoordinator @Inject constructor(
                 sessionId = sessionId,
                 customInstructions = customSystemPrompt,
                 toolPolicyMode = toolPolicyMode,
+                thinkingBudget = thinkingBudget,
+                preferredModelId = preferredModelId,
                 onStageChanged = onStageChanged,
+                onActivityEvent = onActivityEvent,
                 onStreamToken = onPartial
             )
             syncExporter.notifyVaultMutated("ask_completed")

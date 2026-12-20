@@ -576,4 +576,440 @@ final class SunboProtocolTests: XCTestCase {
         XCTAssertEqual(mutDecoded.type, .renameSpeakerCluster)
         XCTAssertEqual(mutDecoded.ownerName, "Meera")
     }
+
+    func testThinkingTelemetryFieldsRoundTripAndDecodeLegacyJson() throws {
+        let req = SovereignAskRequestPayload(
+            queryId: "q-think",
+            question: "Compare Q3 and Q4 pipeline risks",
+            thinkingBudget: 512,
+            preferredModelId: "qwen3-1.7b"
+        )
+        let reqDecoded = try JSONDecoder().decode(SovereignAskRequestPayload.self, from: try JSONEncoder().encode(req))
+        XCTAssertEqual(reqDecoded.thinkingBudget, 512)
+        XCTAssertEqual(reqDecoded.preferredModelId, "qwen3-1.7b")
+
+        let ev = SovereignAskStreamEventPayload(
+            queryId: "q-think",
+            deltaText: "",
+            isFinal: false,
+            stageLabel: "Thinking…",
+            stageCode: "THINKING",
+            activeModelId: "qwen3-1.7b",
+            activeToolName: "search_commitments",
+            thinkingTokens: 96,
+            thinkingDurationMs: 3_400,
+            elapsedMs: 5_200
+        )
+        let evDecoded = try JSONDecoder().decode(SovereignAskStreamEventPayload.self, from: try JSONEncoder().encode(ev))
+        XCTAssertEqual(evDecoded.stageCode, "THINKING")
+        XCTAssertEqual(evDecoded.activeModelId, "qwen3-1.7b")
+        XCTAssertEqual(evDecoded.activeToolName, "search_commitments")
+        XCTAssertEqual(evDecoded.thinkingTokens, 96)
+        XCTAssertEqual(evDecoded.thinkingDurationMs, 3_400)
+        XCTAssertEqual(evDecoded.elapsedMs, 5_200)
+
+        let model = RemoteModelItemDto(
+            modelId: "qwen3-1.7b",
+            categoryName: "LLM",
+            displayName: "Qwen3 1.7B",
+            recommendedTier: "Tier 0",
+            isPresent: true,
+            isLoaded: true,
+            sizeBytes: 931_900_000,
+            approxDownloadMb: 932,
+            supportsThinking: true
+        )
+        let modelDecoded = try JSONDecoder().decode(RemoteModelItemDto.self, from: try JSONEncoder().encode(model))
+        XCTAssertTrue(modelDecoded.supportsThinking)
+
+        let legacyReq = try JSONDecoder().decode(
+            SovereignAskRequestPayload.self,
+            from: Data(#"{"queryId":"q-legacy","question":"Hi"}"#.utf8)
+        )
+        XCTAssertNil(legacyReq.thinkingBudget)
+        XCTAssertNil(legacyReq.preferredModelId)
+
+        let legacyEv = try JSONDecoder().decode(
+            SovereignAskStreamEventPayload.self,
+            from: Data(#"{"queryId":"q-legacy","deltaText":"Hi","isFinal":true}"#.utf8)
+        )
+        XCTAssertNil(legacyEv.stageCode)
+        XCTAssertNil(legacyEv.activeModelId)
+        XCTAssertNil(legacyEv.activeToolName)
+        XCTAssertEqual(legacyEv.thinkingTokens, 0)
+        XCTAssertEqual(legacyEv.thinkingDurationMs, 0)
+        XCTAssertEqual(legacyEv.elapsedMs, 0)
+
+        let legacyModel = try JSONDecoder().decode(
+            RemoteModelItemDto.self,
+            from: Data(#"{"modelId":"gemma-3-1b","categoryName":"LLM","displayName":"Gemma 3 1B","recommendedTier":"Tier 0","isPresent":true,"isLoaded":false,"sizeBytes":0,"approxDownloadMb":600}"#.utf8)
+        )
+        XCTAssertFalse(legacyModel.supportsThinking)
+    }
+
+    func testVaultModelAdvisorCoversAllDecisionStatesAndRamProfiles() {
+        let qwen = RemoteModelItemDto(
+            modelId: "qwen3-1.7b",
+            categoryName: "LLM",
+            displayName: "Qwen3 1.7B",
+            recommendedTier: "Tier 0 (6GB)",
+            isPresent: false,
+            isLoaded: false,
+            sizeBytes: 0,
+            approxDownloadMb: 932,
+            supportsThinking: true
+        )
+        let gemmaE2b = RemoteModelItemDto(
+            modelId: "gemma-4-e2b",
+            categoryName: "LLM",
+            displayName: "Gemma 4 E2B",
+            recommendedTier: "Tier 1 (12GB)",
+            isPresent: false,
+            isLoaded: false,
+            sizeBytes: 0,
+            approxDownloadMb: 2468,
+            supportsThinking: true
+        )
+        let gemmaE4b = RemoteModelItemDto(
+            modelId: "gemma-4-e4b",
+            categoryName: "LLM",
+            displayName: "Gemma 4 E4B",
+            recommendedTier: "Tier 2 (16GB)",
+            isPresent: false,
+            isLoaded: false,
+            sizeBytes: 0,
+            approxDownloadMb: 4200,
+            supportsThinking: true
+        )
+
+        func makeState(ram: Float, models: [RemoteModelItemDto]) -> SovereignModelsStatePayload {
+            SovereignModelsStatePayload(
+                activeProfileLabel: "Test",
+                tierOverrideName: "AUTO",
+                detectedRamGb: ram,
+                totalPssMb: 400,
+                hardPssLimitMb: 3750,
+                freeStorageBytes: 20_000_000_000,
+                preferredLlmModelId: "auto",
+                activeAsrBackendId: "whisper_tiny",
+                activeEmbeddingBackendId: "multilingual-e5-small",
+                models: models
+            )
+        }
+
+        // 1. Offline
+        if case .offline = VaultModelAdvisor.evaluate(prompt: "Hi", modelsState: makeState(ram: 5.3, models: [qwen]), isBleReady: false) {
+            // ok
+        } else {
+            XCTFail("Expected .offline when BLE not ready")
+        }
+
+        // 2. Not downloaded — 5 GB recommends Qwen3 1.7B
+        if case .notDownloaded(let rec, _, _, _) = VaultModelAdvisor.evaluate(prompt: "Compare options", modelsState: makeState(ram: 5.3, models: [qwen, gemmaE2b, gemmaE4b]), isBleReady: true) {
+            XCTAssertEqual(rec?.modelId, "qwen3-1.7b")
+        } else {
+            XCTFail("Expected .notDownloaded recommending qwen3-1.7b on 5.3 GB")
+        }
+
+        // Not downloaded — 12 GB recommends Gemma 4 E2B
+        if case .notDownloaded(let rec, _, _, _) = VaultModelAdvisor.evaluate(prompt: "Analyze tradeoffs", modelsState: makeState(ram: 12.0, models: [qwen, gemmaE2b, gemmaE4b]), isBleReady: true) {
+            XCTAssertEqual(rec?.modelId, "gemma-4-e2b")
+        } else {
+            XCTFail("Expected .notDownloaded recommending gemma-4-e2b on 12 GB")
+        }
+
+        // Not downloaded — 16 GB recommends Gemma 4 E4B
+        if case .notDownloaded(let rec, _, _, _) = VaultModelAdvisor.evaluate(prompt: "Analyze tradeoffs", modelsState: makeState(ram: 16.0, models: [qwen, gemmaE2b, gemmaE4b]), isBleReady: true) {
+            XCTAssertEqual(rec?.modelId, "gemma-4-e4b")
+        } else {
+            XCTFail("Expected .notDownloaded recommending gemma-4-e4b on 16 GB")
+        }
+
+        // 3. Downloading
+        let qwenDownloading = RemoteModelItemDto(
+            modelId: "qwen3-1.7b",
+            categoryName: "LLM",
+            displayName: "Qwen3 1.7B",
+            recommendedTier: "Tier 0",
+            isPresent: false,
+            isLoaded: false,
+            sizeBytes: 0,
+            approxDownloadMb: 932,
+            downloadState: "DOWNLOADING",
+            downloadProgress: 0.45,
+            supportsThinking: true
+        )
+        if case .downloading(let m, _, let prog, _) = VaultModelAdvisor.evaluate(prompt: "Summarize today", modelsState: makeState(ram: 5.3, models: [qwenDownloading]), isBleReady: true) {
+            XCTAssertEqual(m.modelId, "qwen3-1.7b")
+            XCTAssertEqual(prog, 0.45, accuracy: 0.01)
+        } else {
+            XCTFail("Expected .downloading")
+        }
+
+        // 4. Downloaded but not loaded
+        let qwenPresent = RemoteModelItemDto(
+            modelId: "qwen3-1.7b",
+            categoryName: "LLM",
+            displayName: "Qwen3 1.7B",
+            recommendedTier: "Tier 0",
+            isPresent: true,
+            isLoaded: false,
+            sizeBytes: 931_900_000,
+            approxDownloadMb: 932,
+            supportsThinking: true
+        )
+        if case .downloadedNotLoaded(let m, _, _, _) = VaultModelAdvisor.evaluate(prompt: "Summarize meeting", modelsState: makeState(ram: 5.3, models: [qwenPresent]), isBleReady: true) {
+            XCTAssertEqual(m.modelId, "qwen3-1.7b")
+        } else {
+            XCTFail("Expected .downloadedNotLoaded")
+        }
+
+        // 5. Ready loaded
+        let qwenLoaded = RemoteModelItemDto(
+            modelId: "qwen3-1.7b",
+            categoryName: "LLM",
+            displayName: "Qwen3 1.7B",
+            recommendedTier: "Tier 0",
+            isPresent: true,
+            isLoaded: true,
+            sizeBytes: 931_900_000,
+            approxDownloadMb: 932,
+            supportsThinking: true
+        )
+        if case .readyLoaded(let m, let profile, _, _) = VaultModelAdvisor.evaluate(prompt: "Why did revenue drop and compare plans?", modelsState: makeState(ram: 5.3, models: [qwenLoaded]), isBleReady: true) {
+            XCTAssertEqual(m.modelId, "qwen3-1.7b")
+            XCTAssertEqual(profile, AskTaskProfile.multiStepComparison)
+            XCTAssertEqual(ThinkingModePreference.auto.resolvedBudget(for: m, profile: profile), 256)
+            XCTAssertEqual(ThinkingModePreference.off.resolvedBudget(for: m, profile: profile), 0)
+            XCTAssertEqual(ThinkingModePreference.deep.resolvedBudget(for: m, profile: profile), 512)
+        } else {
+            XCTFail("Expected .readyLoaded")
+        }
+
+        XCTAssertTrue(VaultModelAdvisor.isLikelyDeterministicFastPath(prompt: "What day, date, and time is it right now?"))
+        XCTAssertTrue(VaultModelAdvisor.isLikelyDeterministicFastPath(prompt: "hi"))
+        XCTAssertTrue(VaultModelAdvisor.isLikelyDeterministicFastPath(prompt: "Hey Sunbo!"))
+        XCTAssertTrue(VaultModelAdvisor.isLikelyDeterministicFastPath(prompt: "What can you do?"))
+        XCTAssertTrue(VaultModelAdvisor.isLikelyDeterministicFastPath(prompt: "Vault status"))
+        XCTAssertTrue(VaultModelAdvisor.isLikelyDeterministicFastPath(prompt: "What tasks do I have?"))
+        XCTAssertTrue(VaultModelAdvisor.isLikelyDeterministicFastPath(prompt: "List my meetings this week"))
+        XCTAssertFalse(VaultModelAdvisor.isLikelyDeterministicFastPath(prompt: "Summarize my last meeting"))
+        XCTAssertFalse(VaultModelAdvisor.isLikelyDeterministicFastPath(prompt: "Analyze why Q4 revenue dropped"))
+    }
+
+    func testSovereignVaultDiscoveryDeduplicatorHandlesRpaRotationAndStalePruning() {
+        var dedup = SovereignVaultDiscoveryDeduplicator()
+        let uuid1 = UUID(uuidString: "11111111-1111-1111-1111-111111111111")!
+        let uuid2 = UUID(uuidString: "22222222-2222-2222-2222-222222222222")!
+        let uuid3 = UUID(uuidString: "33333333-3333-3333-3333-333333333333")!
+        let otherUuid = UUID(uuidString: "44444444-4444-4444-4444-444444444444")!
+
+        // Initial discovery with specific name
+        let r1 = dedup.upsert(peripheralUuid: uuid1, name: "Motorola Vault", rssi: -68, deviceTagHex: "AABBCCDDEEFF0011", nowMs: 1_000)
+        XCTAssertNil(r1.replacedPeripheralUuid)
+        XCTAssertTrue(r1.changedStructure)
+
+        // Android rotates RPA MAC (uuid2), emits generic fallback name + sentinel RSSI 127
+        let r2 = dedup.upsert(peripheralUuid: uuid2, name: "Sunbo Sovereign Vault", rssi: 127, deviceTagHex: "aabbccddeeff0011", nowMs: 2_000)
+        XCTAssertEqual(r2.replacedPeripheralUuid, uuid1)
+        XCTAssertTrue(r2.changedStructure)
+
+        // Android rotates RPA MAC again (uuid3) with valid stronger RSSI
+        let r3 = dedup.upsert(peripheralUuid: uuid3, name: "", rssi: -55, deviceTagHex: "AABBCCDDEEFF0011", nowMs: 3_000)
+        XCTAssertEqual(r3.replacedPeripheralUuid, uuid2)
+        XCTAssertTrue(r3.changedStructure)
+
+        // Distinct second Vault with weaker RSSI
+        dedup.upsert(peripheralUuid: otherUuid, name: "Office Vault", rssi: -79, deviceTagHex: "9988776655443322", nowMs: 18_000)
+
+        let results = dedup.sortedResults()
+        XCTAssertEqual(results.count, 2)
+        XCTAssertEqual(results[0].peripheralUuid, uuid3)
+        XCTAssertEqual(results[0].name, "Motorola Vault")
+        XCTAssertEqual(results[0].rssi, -55)
+        XCTAssertEqual(results[1].peripheralUuid, otherUuid)
+        XCTAssertEqual(results[1].name, "Office Vault")
+
+        // Prune stale (>15s old) -> first Vault removed, second remains
+        let pruned = dedup.pruneStale(nowMs: 20_000, maxAgeMs: 15_000)
+        XCTAssertEqual(pruned, [uuid3])
+        XCTAssertEqual(dedup.sortedResults().map(\.peripheralUuid), [otherUuid])
+    }
+
+    func testMarkdownBlockParserCoversRichBlocksAndStreamingCodeFence() {
+        let md = """
+        # Executive Recap
+        Key summary line one.
+        Continued summary line two.
+
+        - Top bullet [S1]
+          - Nested bullet [01:15]
+        1. First step
+        2. Second step
+        - [ ] Open task
+        - [x] Done task
+
+        > Important quote line 1
+        > Important quote line 2
+
+        | Owner | Item |
+        | --- | --- |
+        | Maya | Ship build |
+        | Sam | Verify BLE |
+
+        ---
+
+        ```swift
+        let x = 42
+        ```
+
+        ```json
+        {"streaming": true
+        """
+
+        let blocks = MarkdownBlockParser.parse(md)
+        XCTAssertTrue(blocks.contains(.heading(level: 1, text: "Executive Recap")))
+        XCTAssertTrue(blocks.contains(.paragraph(text: "Key summary line one.\nContinued summary line two.")))
+        XCTAssertTrue(blocks.contains(.bullet(indent: 0, text: "Top bullet [S1]")))
+        XCTAssertTrue(blocks.contains(.bullet(indent: 1, text: "Nested bullet [01:15]")))
+        XCTAssertTrue(blocks.contains(.numbered(index: "1", indent: 0, text: "First step")))
+        XCTAssertTrue(blocks.contains(.numbered(index: "2", indent: 0, text: "Second step")))
+        XCTAssertTrue(blocks.contains(.checkbox(checked: false, indent: 0, text: "Open task")))
+        XCTAssertTrue(blocks.contains(.checkbox(checked: true, indent: 0, text: "Done task")))
+        XCTAssertTrue(blocks.contains(.blockquote(text: "Important quote line 1\nImportant quote line 2")))
+        XCTAssertTrue(blocks.contains(.table(headers: ["Owner", "Item"], rows: [["Maya", "Ship build"], ["Sam", "Verify BLE"]])))
+        XCTAssertTrue(blocks.contains(.divider))
+        XCTAssertTrue(blocks.contains(.codeBlock(language: "swift", code: "let x = 42")))
+        XCTAssertTrue(blocks.contains(.codeBlock(language: "json", code: "{\"streaming\": true")))
+
+        let citations = MarkdownBlockParser.extractCitationTokens(from: md)
+        XCTAssertEqual(citations, ["S1", "01:15"])
+    }
+
+    func testTimelineAiPromptsClassifyAndRenderStructuredMarkdown() {
+        let gemma = RemoteModelItemDto(
+            modelId: "gemma-4-e2b",
+            categoryName: "LLM",
+            displayName: "Gemma 4 E2B",
+            recommendedTier: "Mode B",
+            isPresent: true,
+            isLoaded: true,
+            sizeBytes: 2_300_000_000,
+            approxDownloadMb: 2300,
+            supportsThinking: false
+        )
+        let qwen = RemoteModelItemDto(
+            modelId: "qwen3-1.7b",
+            categoryName: "LLM",
+            displayName: "Qwen3 1.7B",
+            recommendedTier: "Tier 0",
+            isPresent: true,
+            isLoaded: false,
+            sizeBytes: 932_000_000,
+            approxDownloadMb: 932,
+            supportsThinking: true
+        )
+        let state = SovereignModelsStatePayload(
+            activeProfileLabel: "Mode B",
+            tierOverrideName: "AUTO",
+            detectedRamGb: 7.6,
+            totalPssMb: 877,
+            hardPssLimitMb: 3750,
+            freeStorageBytes: 32_000_000_000,
+            preferredLlmModelId: "gemma-4-e2b",
+            activeAsrBackendId: "whisper_base",
+            activeEmbeddingBackendId: "minilm",
+            models: [gemma, qwen]
+        )
+
+        let prompts: [(String, AskTaskProfile)] = [
+            ("Summarize key takeaways from all transcripts in crisp Markdown bullets with headings.", .summary),
+            ("List all action items, owners, and deadlines from all transcripts as a Markdown checklist or table.", .summary),
+            ("Separate confirmed decisions from tentative ideas in all transcripts.", .fastFact),
+            ("Highlight risks, objections, and unresolved blockers mentioned in all transcripts.", .summary),
+            ("Draft a concise follow-up email summarizing all transcripts and next steps.", .fastFact)
+        ]
+
+        for (prompt, expectedProfile) in prompts {
+            XCTAssertFalse(VaultModelAdvisor.isLikelyDeterministicFastPath(prompt: prompt), "Prompt should hit LLM: \(prompt)")
+            if case .readyLoaded(let model, let profile, _, _) = VaultModelAdvisor.evaluate(prompt: prompt, modelsState: state, isBleReady: true) {
+                XCTAssertEqual(model.modelId, "gemma-4-e2b")
+                XCTAssertEqual(profile, expectedProfile)
+            } else {
+                XCTFail("Expected .readyLoaded for \(prompt)")
+            }
+        }
+        XCTAssertTrue(VaultModelAdvisor.isLikelyDeterministicFastPath(prompt: "Vault status"))
+
+        // Verify realistic Summary + Action Items Markdown parses cleanly
+        let aiSummary = """
+        ### Key Takeaways
+        - Shipped BLE deduplication across RPA rotations [S1]
+        - Reduced Qwen3 CPU summarize latency to 34s [S2]
+
+        ### Action Items
+        - [ ] Verify iPhone pairing flow on hardware
+        - [x] Fix notification shedding on Android
+
+        | Owner | Task | Due |
+        | --- | --- | --- |
+        | Maya | Test Timeline AI | Today |
+        | Sam | Confirm BLE reconnect | Mon |
+        """
+        let parsed = MarkdownBlockParser.parse(aiSummary)
+        XCTAssertTrue(parsed.contains(.heading(level: 3, text: "Key Takeaways")))
+        XCTAssertTrue(parsed.contains(.checkbox(checked: false, indent: 0, text: "Verify iPhone pairing flow on hardware")))
+        XCTAssertTrue(parsed.contains(.checkbox(checked: true, indent: 0, text: "Fix notification shedding on Android")))
+        XCTAssertTrue(parsed.contains(.table(headers: ["Owner", "Task", "Due"], rows: [["Maya", "Test Timeline AI", "Today"], ["Sam", "Confirm BLE reconnect", "Mon"]])))
+        XCTAssertEqual(MarkdownBlockParser.extractCitationTokens(from: aiSummary), ["S1", "S2"])
+    }
+
+    func testPacketReassemblerHandlesLargeMarkdownOverMinAttMtu() throws {
+        let encKey = ProtocolCrypto.randomBytes(count: 32)
+        let hmacKey = ProtocolCrypto.randomBytes(count: 32)
+        let ctx = Data("ble-summary-ctx".utf8)
+        let largeBody = String(repeating: "- Action item owner Maya due Friday with detailed evidence [S1].\n", count: 40)
+        XCTAssertGreaterThan(largeBody.utf8.count, 2_500)
+
+        let ev = SovereignAskStreamEventPayload(
+            queryId: "q-large-summary",
+            chunkSeq: 12,
+            deltaText: "",
+            isFinal: true,
+            fullAnswer: largeBody,
+            providerUsed: "LiteRT-LM (gemma-4-e2b)",
+            grounded: true
+        )
+        let payload = try JSONEncoder().encode(ev)
+        let wire = try ProtocolEnvelope(
+            flags: ProtocolEnvelope.flagAuthenticated,
+            msgType: .statusEvent,
+            opCode: StatusEventType.svAskStreamEvent.rawValue,
+            commandId: UUID().uuidString.lowercased(),
+            sequenceNumber: 0,
+            timestampMs: 1_700_000_000_000,
+            ttlMs: 30_000,
+            payload: payload
+        )
+        .encryptPayload(sessionEncryptionKey: encKey)
+        .signedWith(hmacKey: hmacKey, sessionContext: ctx)
+        .encode()
+
+        let frames = BleChunkFraming.split(messageBytes: wire, maxWriteBytes: BleChunkFraming.minAttMtu - 3, msgId: 99)
+        XCTAssertGreaterThan(frames.count, 100)
+
+        let reassembler = PacketReassembler()
+        var out: Data?
+        let baseMs: Int64 = 1_000_000
+        // Simulate slow delivery across 20s (exceeds old 15s timeout, passes new 45s timeout)
+        for (idx, frame) in frames.enumerated() {
+            out = reassembler.acceptFrame(frame, nowMs: baseMs + Int64(idx) * 150)
+        }
+        XCTAssertEqual(out, wire)
+        let decoded = try ProtocolEnvelope.decode(try XCTUnwrap(out))
+        XCTAssertTrue(decoded.verifyHmac(hmacKey: hmacKey, sessionContext: ctx))
+        let decrypted = try decoded.decryptPayload(sessionEncryptionKey: encKey)
+        let roundTrip = try JSONDecoder().decode(SovereignAskStreamEventPayload.self, from: decrypted.payload)
+        XCTAssertEqual(roundTrip.fullAnswer, largeBody)
+    }
 }

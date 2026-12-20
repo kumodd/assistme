@@ -42,6 +42,7 @@ class PrimaryAiApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        com.personalai.primary.security.BiometricAppLockManager.init(this)
         audioRetentionManager.schedulePeriodicCleanup()
         NightBriefWorker.schedule(this)
         appScope.launch {

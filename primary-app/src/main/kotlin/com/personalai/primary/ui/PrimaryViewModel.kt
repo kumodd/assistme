@@ -847,6 +847,7 @@ class PrimaryViewModel @Inject constructor(
     fun stopAskAi() {
         activeAskJob?.cancel()
         activeAskJob = null
+        memoryCoordinator.cancelActiveGeneration()
     }
 
     fun refreshLocalAiRuntime() {

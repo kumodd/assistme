@@ -144,6 +144,9 @@ data class SovereignVaultUiState(
     val freeStorageBytes: Long = 0L,
     val totalStorageBytes: Long = 0L,
     val thermalStatus: Int = 0,
+    val askStageLabel: String? = null,
+    val askStartedAtMs: Long? = null,
+    val askError: String? = null,
     // Clean read-only adapter so Sovereign Vault reuses AskAiTab & MemoryHubTab with zero duplicated UI!
     val sharedMemoryUiState: PrimaryUiState = PrimaryUiState(
         permissions = PrimaryPermissionsSnapshot(canUseBle = true, items = emptyList())
@@ -194,6 +197,12 @@ class SovereignVaultViewModel @Inject constructor(
     private val _latestAskAnswer = MutableStateFlow<AskAiAnswer?>(null)
     private val _askSessionTurns = MutableStateFlow<List<AskAiAnswer>>(emptyList())
     private val _streamingAskText = MutableStateFlow("")
+    private val _askStageLabel = MutableStateFlow<String?>(null)
+    private val _askStartedAtMs = MutableStateFlow<Long?>(null)
+    private val _askError = MutableStateFlow<String?>(null)
+    private val askTelemetryFlow = combine(_askStageLabel, _askStartedAtMs, _askError) { stage, started, err ->
+        Triple(stage, started, err)
+    }
     private val _highlightedTranscriptId = MutableStateFlow<String?>(null)
     private val _localAiNotice = MutableStateFlow<String?>(null)
     private val _aiBrief = MutableStateFlow<String?>(null)
@@ -387,9 +396,11 @@ class SovereignVaultViewModel @Inject constructor(
         _latestAskAnswer,
         _askSessionTurns,
         memoryDao.observeAskAiHistory(40),
-        _streamingAskText
+        _streamingAskText,
+        askTelemetryFlow
     ) { v ->
         @Suppress("UNCHECKED_CAST")
+        val askMeta = v[18] as Triple<String?, Long?, String?>
         MemoryBundle(
             status = v[0] as MemoryEngineStatusSnapshot,
             memories = v[1] as List<MemoryItemEntity>,
@@ -408,7 +419,10 @@ class SovereignVaultViewModel @Inject constructor(
             latestAsk = v[14] as AskAiAnswer?,
             sessionTurns = v[15] as List<AskAiAnswer>,
             askHistory = v[16] as List<AskAiAuditEntity>,
-            streamingAsk = v[17] as String
+            streamingAsk = v[17] as String,
+            askStageLabel = askMeta.first,
+            askStartedAtMs = askMeta.second,
+            askError = askMeta.third
         )
     }
 
@@ -584,6 +598,9 @@ class SovereignVaultViewModel @Inject constructor(
             freeStorageBytes = hw.freeBytes,
             totalStorageBytes = hw.totalBytes,
             thermalStatus = hw.thermalStatus,
+            askStageLabel = memB.askStageLabel,
+            askStartedAtMs = memB.askStartedAtMs,
+            askError = memB.askError,
             sharedMemoryUiState = sharedPrimaryAdapter
         )
     }.stateIn(
@@ -1052,16 +1069,31 @@ class SovereignVaultViewModel @Inject constructor(
         }
     }
 
-    fun askAi(question: String) {
+    fun askAi(question: String, sessionId: String? = null) {
         if (question.isBlank()) return
         activeAskJob?.cancel()
+        memoryCoordinator.cancelActiveGeneration()
         _streamingAskText.value = ""
-        val prior = _askSessionTurns.value.takeLast(3).map {
+        _askError.value = null
+        _askStageLabel.value = "Searching Vault…"
+        _askStartedAtMs.value = System.currentTimeMillis()
+        val prior = _askSessionTurns.value.takeLast(2).map {
             com.personalai.primary.memory.AskConversationTurn(it.question, it.answer)
         }
         activeAskJob = viewModelScope.launch(Dispatchers.IO) {
             try {
-                val ans = pipelineCoordinator.runInteractiveAsk(question, prior) { partial ->
+                val ans = pipelineCoordinator.runInteractiveAsk(
+                    question = question,
+                    priorTurns = prior,
+                    sessionId = sessionId,
+                    onActivityEvent = { ev ->
+                        _askStageLabel.value = if (ev.stageCode == "THINKING" && ev.thinkingTokens > 0) {
+                            "${ev.label} (${ev.thinkingTokens} tok)"
+                        } else {
+                            ev.label
+                        }
+                    }
+                ) { partial ->
                     _streamingAskText.value = partial
                 }
                 _latestAskAnswer.value = ans
@@ -1071,6 +1103,12 @@ class SovereignVaultViewModel @Inject constructor(
                 val partial = _streamingAskText.value
                 _streamingAskText.value = ""
                 if (partial.isNotBlank()) _localAiNotice.value = "Generation stopped."
+            } catch (t: Throwable) {
+                _streamingAskText.value = ""
+                _askError.value = t.message?.takeIf { it.isNotBlank() } ?: "Unable to complete AI request on Vault."
+            } finally {
+                _askStageLabel.value = null
+                _askStartedAtMs.value = null
             }
         }
     }
@@ -1079,6 +1117,18 @@ class SovereignVaultViewModel @Inject constructor(
         stopAskAi()
         _latestAskAnswer.value = null
         _askSessionTurns.value = emptyList()
+        _streamingAskText.value = ""
+        _askError.value = null
+        _askStageLabel.value = null
+        _askStartedAtMs.value = null
+    }
+
+    fun clearLatestAskAnswer() {
+        _latestAskAnswer.value = null
+        _streamingAskText.value = ""
+        _askError.value = null
+        _askStageLabel.value = null
+        _askStartedAtMs.value = null
     }
 
     fun deleteSummary(summaryId: String) {
@@ -1113,6 +1163,7 @@ class SovereignVaultViewModel @Inject constructor(
     fun stopAskAi() {
         activeAskJob?.cancel()
         activeAskJob = null
+        memoryCoordinator.cancelActiveGeneration()
     }
 
     fun updateTaskStatus(taskId: String, status: TaskReminderStatus) {
@@ -1274,7 +1325,10 @@ class SovereignVaultViewModel @Inject constructor(
         val latestAsk: AskAiAnswer?,
         val sessionTurns: List<AskAiAnswer>,
         val askHistory: List<AskAiAuditEntity>,
-        val streamingAsk: String
+        val streamingAsk: String,
+        val askStageLabel: String? = null,
+        val askStartedAtMs: Long? = null,
+        val askError: String? = null
     )
 
     private data class RuntimeBundle(

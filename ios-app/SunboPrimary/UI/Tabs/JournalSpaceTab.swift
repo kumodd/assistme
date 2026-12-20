@@ -331,19 +331,36 @@ public struct JournalSpaceTab: View {
             if let err = iosRecorder.lastError ?? iosTransfer.lastTransferError,
                !err.isEmpty,
                dismissedError != err {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(SunboPalette.heroCoral)
-                    Text(err)
-                        .font(.caption)
-                        .foregroundStyle(SunboPalette.heroCoral)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer()
-                    Button { dismissedError = err; iosRecorder.clearError() } label: {
-                        Image(systemName: "xmark").font(.caption2.weight(.bold))
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(SunboPalette.heroCoral)
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(SunboPalette.heroCoral)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button { dismissedError = err; iosRecorder.clearError() } label: {
+                            Image(systemName: "xmark").font(.caption2.weight(.bold))
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
+                    if !iosRecorder.micPermissionAuthorized && err.localizedCaseInsensitiveContains("permission") {
+                        Button {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        } label: {
+                            Label("Open iOS Settings", systemImage: "gear")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(SunboPalette.heroCoral, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(8)
                 .background(SunboPalette.heroCoralSoft)

@@ -131,7 +131,8 @@ class DynamicLlmEngine @Inject constructor(
         priorTurns: List<AskConversationTurn>,
         thinkingConfig: LlmThinkingConfig,
         promptContext: AskPromptContext,
-        tools: List<LlmToolDefinition>
+        tools: List<LlmToolDefinition>,
+        onToolExecuting: ((String) -> Unit)?
     ): Flow<LlmStreamChunk> {
         val delegate = delegateOrNull()
         return if (delegate != null) {
@@ -141,7 +142,8 @@ class DynamicLlmEngine @Inject constructor(
                 priorTurns = priorTurns,
                 thinkingConfig = thinkingConfig,
                 promptContext = promptContext,
-                tools = tools
+                tools = tools,
+                onToolExecuting = onToolExecuting
             )
         } else {
             flow { throw bridge.requireInstallError("Ask AI local LLM inference") }

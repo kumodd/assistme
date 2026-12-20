@@ -630,6 +630,11 @@ class MemoryCoordinator @Inject constructor(
         }
     }
 
+    fun cancelActiveGeneration() {
+        llmEngine.cancelActiveGeneration()
+        _status.value = _status.value.copy(isAnswering = false)
+    }
+
     suspend fun askQuestion(
         question: String,
         nowMs: Long = System.currentTimeMillis(),
@@ -637,21 +642,44 @@ class MemoryCoordinator @Inject constructor(
         sessionId: String? = null,
         customInstructions: String? = null,
         toolPolicyMode: String? = null,
+        thinkingBudget: Int? = null,
+        preferredModelId: String? = null,
         onStageChanged: ((String) -> Unit)? = null,
+        onActivityEvent: ((AskActivityEvent) -> Unit)? = null,
         onStreamToken: (String) -> Unit = {}
     ): AskAiAnswer {
         val cleaned = question.trim()
+        val askStartMs = android.os.SystemClock.elapsedRealtime()
+        fun emitActivity(
+            stageCode: String,
+            label: String,
+            activeModelId: String? = llmEngine.activeModelId(),
+            activeToolName: String? = null,
+            thinkingTokens: Int = 0,
+            thinkingDurationMs: Long = 0L
+        ) {
+            onStageChanged?.invoke(label)
+            onActivityEvent?.invoke(
+                AskActivityEvent(
+                    stageCode = stageCode,
+                    label = label,
+                    activeModelId = activeModelId,
+                    activeToolName = activeToolName,
+                    thinkingTokens = thinkingTokens,
+                    thinkingDurationMs = thinkingDurationMs,
+                    elapsedMs = (android.os.SystemClock.elapsedRealtime() - askStartMs).coerceAtLeast(0L)
+                )
+            )
+        }
+
         _status.value = _status.value.copy(isAnswering = true, lastError = null)
         return try {
-            onStageChanged?.invoke("Searching Vault...")
+            emitActivity("SEARCHING_VAULT", "Searching Vault transcripts, memories & commitments…")
             val settings = settingsRepo.getSettings()
-            if (settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM) {
-                deviceTierManager.ensureEmbeddingReady()
-            }
             val retrievalResult = hybridRetriever.retrieve(
                 question = cleaned,
                 nowMs = nowMs,
-                maxSources = if (!sessionId.isNullOrBlank()) 16 else 12,
+                maxSources = if (!sessionId.isNullOrBlank()) 12 else 6,
                 priorTurns = priorTurns,
                 sessionId = sessionId
             )
@@ -659,6 +687,63 @@ class MemoryCoordinator @Inject constructor(
             val detectedIntentLabel = retrievalResult.classified.primaryIntent.displayLabel
             val channelsUsed = retrievalResult.channelsWithHits.map { it.displayLabel }
             val queryId = UUID.randomUUID().toString()
+
+            // Deterministic Fast-Path: answer greetings, status/help, clock/date, session catalog,
+            // and pure open-task queries instantly (<50ms) instead of cold-loading a 1.7B LLM.
+            val qLower = cleaned.lowercase(Locale.US)
+            val isMutatingAction = listOf("remind me", "create task", "add task", "add a task", "make a task", "mark ", "complete task", "check off", "save note", "save a note", "add note", "rename speaker").any { qLower.contains(it) }
+            val isGreetingOrStatus = chiefOfStaffTools.isCasualGreetingOrStatus(cleaned)
+            val isFastPathCandidate = !isMutatingAction && !retrievalResult.classified.isFollowUpTurn && (
+                retrievalResult.classified.isCalendarOrCatalogMetaQuery ||
+                    isGreetingOrStatus ||
+                    chiefOfStaffTools.isPureOpenTasksQuery(cleaned)
+                )
+            if (isFastPathCandidate) {
+                val fastReply = chiefOfStaffTools.tryDeterministicMetaReply(cleaned, nowMs, sessionId)
+                if (fastReply != null) {
+                    memoryDao.insertAskAiAudit(
+                        AskAiAuditEntity(
+                            queryId = queryId,
+                            question = cleaned,
+                            answer = fastReply,
+                            citedTranscriptIdsJson = "[]",
+                            citedMemoryIdsJson = "[]",
+                            providerUsed = "Vault Instant Reply",
+                            createdAtMs = System.currentTimeMillis()
+                        )
+                    )
+                    emitActivity("COMPLETED", "Answered instantly from Vault")
+                    _status.value = _status.value.copy(isAnswering = false, lastProviderUsed = "Vault Instant Reply")
+                    return AskAiAnswer(
+                        queryId = queryId,
+                        question = cleaned,
+                        answer = fastReply,
+                        citedSources = emptyList(),
+                        providerUsed = "Vault Instant Reply",
+                        grounded = true,
+                        followUpSuggestions = listOf(
+                            "What am I supposed to do today?",
+                            "Summarize my latest meeting",
+                            "What decisions did we make this week?"
+                        ),
+                        detectedIntentLabel = detectedIntentLabel,
+                        retrievalChannelsUsed = listOf("Vault Instant Reply")
+                    )
+                }
+            }
+
+            emitActivity("CHECKING_MODEL", "Checking Vault model availability…")
+            if (settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM) {
+                val cleanPref = preferredModelId?.trim()?.takeIf { it.isNotEmpty() && !it.equals("auto", ignoreCase = true) }
+                if (cleanPref != null && !cleanPref.equals(settings.preferredLlmModelId, ignoreCase = true)) {
+                    settingsRepo.setPreferredLlmModelId(cleanPref)
+                }
+                val needsLoad = !llmEngine.isLoaded() || (cleanPref != null && !llmEngine.activeModelId().equals(cleanPref, ignoreCase = true))
+                if (needsLoad) {
+                    val labelId = cleanPref ?: settings.preferredLlmModelId.takeIf { it != "auto" } ?: "local LLM"
+                    emitActivity("LOADING_MODEL", "Loading $labelId into Vault RAM…", activeModelId = labelId)
+                }
+            }
 
             val llmReady = settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM &&
                 deviceTierManager.ensureLlmReady(isNightDeepBrief = false).isSuccess
@@ -684,6 +769,7 @@ class MemoryCoordinator @Inject constructor(
                         createdAtMs = nowMs
                     )
                 )
+                emitActivity("COMPLETED", "No matching records found")
                 _status.value = _status.value.copy(isAnswering = false)
                 return AskAiAnswer(
                     queryId = queryId,
@@ -707,23 +793,61 @@ class MemoryCoordinator @Inject constructor(
             val effectiveToolPolicy = (toolPolicyMode?.trim()?.takeIf { it.isNotEmpty() }
                 ?: settings.askToolPolicyMode).uppercase(Locale.US)
 
-            onStageChanged?.invoke("Generating...")
+            val activeModelId = if (llmReady) llmEngine.activeModelId() else null
+            val activeModelSpec = activeModelId?.let { id ->
+                com.personalai.primary.ai.models.LocalModelScanner.CATALOG.firstOrNull { it.id.equals(id, ignoreCase = true) }
+            }
+            val modelSupportsThinking = activeModelSpec?.supportsThinking == true
+            val ramGb = deviceTierManager.snapshot.value.detectedRamGb
+            val isAnalyticalQuery = retrievalResult.classified.primaryIntent in setOf(
+                com.personalai.primary.executive.ExecutiveQueryIntent.STRATEGIC_DECISIONS,
+                com.personalai.primary.executive.ExecutiveQueryIntent.INVESTMENT_PIPELINE,
+                com.personalai.primary.executive.ExecutiveQueryIntent.FINANCIAL_NUMERIC
+            )
+            val resolvedThinkingBudget = when {
+                !modelSupportsThinking -> 0
+                thinkingBudget == 0 -> 0
+                thinkingBudget != null && thinkingBudget > 0 -> thinkingBudget.coerceAtMost(2_048)
+                isAnalyticalQuery -> if (ramGb >= 10f) 512 else 256
+                else -> 0
+            }
+            val thinkingCfg = LlmThinkingConfig(
+                enableThinking = resolvedThinkingBudget > 0,
+                thinkingTokenBudget = resolvedThinkingBudget
+            )
+
+            emitActivity(
+                if (resolvedThinkingBudget > 0) "THINKING" else "GENERATING",
+                if (resolvedThinkingBudget > 0) "Reasoning with ${activeModelId ?: "local AI"}…" else "Generating response with ${activeModelId ?: "local AI"}…",
+                activeModelId = activeModelId
+            )
+
             var vaultMutatedByTool = false
+            val needsMetaDirectory = retrievalResult.classified.isCalendarOrCatalogMetaQuery ||
+                chiefOfStaffTools.looksLikeToolAction(cleaned)
             val promptContext = chiefOfStaffTools.buildPromptContext(
                 nowMs = nowMs,
                 sessionId = sessionId,
                 classified = retrievalResult.classified,
-                customInstructions = effectiveCustomInstructions
+                customInstructions = effectiveCustomInstructions,
+                includeVaultDirectory = needsMetaDirectory
             )
-            val vaultTools = when (effectiveToolPolicy) {
-                "NO_TOOLS" -> emptyList()
-                "READ_ONLY" -> chiefOfStaffTools.buildTools(
+            // Attach OpenAPI tools only when the query actually warrants tool calling;
+            // omitting 8 unused schemas saves ~1,200-1,800 prefill tokens per simple question.
+            val shouldAttachTools = effectiveToolPolicy != "NO_TOOLS" && (
+                needsMetaDirectory || (sources.isEmpty() && !isGreetingOrStatus)
+                )
+            val vaultTools = when {
+                !shouldAttachTools -> emptyList()
+                effectiveToolPolicy == "READ_ONLY" -> chiefOfStaffTools.buildToolsForQuery(
+                    question = cleaned,
                     nowMs = nowMs,
                     activeSessionId = sessionId,
                     readOnly = true,
                     onVaultMutated = { vaultMutatedByTool = true }
                 )
-                else -> chiefOfStaffTools.buildTools(
+                else -> chiefOfStaffTools.buildToolsForQuery(
+                    question = cleaned,
                     nowMs = nowMs,
                     activeSessionId = sessionId,
                     readOnly = false,
@@ -732,10 +856,16 @@ class MemoryCoordinator @Inject constructor(
             }
 
             var usedProviderName = if (llmReady) {
-                "LiteRT-LM (${llmEngine.activeModelId() ?: "local"})"
+                "LiteRT-LM (${activeModelId ?: "local"})"
             } else {
                 offlineLlm.providerName
             }
+
+            var totalThoughtChars = 0
+            var thinkingStartMs = 0L
+            var thinkingDurationMs = 0L
+            var lastThinkingEmitMs = 0L
+            var hasEmittedGenerating = false
 
             val answerText = if (llmReady) {
                 val streamed = StringBuilder()
@@ -744,11 +874,48 @@ class MemoryCoordinator @Inject constructor(
                         question = cleaned,
                         sources = sources,
                         priorTurns = priorTurns,
-                        thinkingConfig = LlmThinkingConfig(enableThinking = false, thinkingTokenBudget = 0),
+                        thinkingConfig = thinkingCfg,
                         promptContext = promptContext,
-                        tools = vaultTools
+                        tools = vaultTools,
+                        onToolExecuting = { toolName ->
+                            emitActivity(
+                                "EXECUTING_TOOL",
+                                "Running Vault tool: ${toolName.replace('_', ' ')}…",
+                                activeModelId = activeModelId,
+                                activeToolName = toolName
+                            )
+                        }
                     ).collect { chunk ->
+                        if (chunk.thoughtDelta.isNotEmpty()) {
+                            val now = android.os.SystemClock.elapsedRealtime()
+                            if (thinkingStartMs == 0L) thinkingStartMs = now
+                            totalThoughtChars += chunk.thoughtDelta.length
+                            thinkingDurationMs = (now - thinkingStartMs).coerceAtLeast(1L)
+                            if (now - lastThinkingEmitMs >= 500L) {
+                                lastThinkingEmitMs = now
+                                emitActivity(
+                                    "THINKING",
+                                    "Reasoning with ${activeModelId ?: "local AI"}…",
+                                    activeModelId = activeModelId,
+                                    thinkingTokens = (totalThoughtChars / 4).coerceAtLeast(1),
+                                    thinkingDurationMs = thinkingDurationMs
+                                )
+                            }
+                        }
                         if (chunk.deltaText.isNotEmpty()) {
+                            if (!hasEmittedGenerating) {
+                                hasEmittedGenerating = true
+                                if (thinkingStartMs > 0L) {
+                                    thinkingDurationMs = (android.os.SystemClock.elapsedRealtime() - thinkingStartMs).coerceAtLeast(1L)
+                                }
+                                emitActivity(
+                                    "GENERATING",
+                                    "Generating response with ${activeModelId ?: "local AI"}…",
+                                    activeModelId = activeModelId,
+                                    thinkingTokens = if (totalThoughtChars > 0) (totalThoughtChars / 4).coerceAtLeast(1) else 0,
+                                    thinkingDurationMs = thinkingDurationMs
+                                )
+                            }
                             streamed.append(chunk.deltaText)
                             onStreamToken(streamed.toString())
                         }
@@ -773,6 +940,15 @@ class MemoryCoordinator @Inject constructor(
                     ?: offlineLlm.answerGroundedQuestion(cleaned, sources, priorTurns)
                         .getOrElse { "Unable to generate answer right now: ${it.message}" }
             }
+
+            val finalThoughtTokens = if (totalThoughtChars > 0) (totalThoughtChars / 4).coerceAtLeast(1) else 0
+            emitActivity(
+                "COMPLETED",
+                "Completed",
+                activeModelId = activeModelId,
+                thinkingTokens = finalThoughtTokens,
+                thinkingDurationMs = thinkingDurationMs
+            )
 
             val precisionSources = filterPrecisionCitedSources(answerText, sources)
             val followUps = buildContextualFollowUps(
@@ -807,7 +983,10 @@ class MemoryCoordinator @Inject constructor(
                 followUpSuggestions = followUps,
                 detectedIntentLabel = detectedIntentLabel,
                 retrievalChannelsUsed = channelsUsed,
-                vaultMutated = vaultMutatedByTool
+                vaultMutated = vaultMutatedByTool,
+                thinkingTokens = finalThoughtTokens,
+                thinkingDurationMs = thinkingDurationMs,
+                activeModelId = activeModelId
             )
         } finally {
             _status.value = _status.value.copy(isAnswering = false)

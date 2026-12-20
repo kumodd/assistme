@@ -707,6 +707,8 @@ public struct SovereignAskRequestPayload: Codable, Sendable, Equatable {
     public let sessionId: String?
     public let customSystemPrompt: String?
     public let toolPolicyMode: String?
+    public let thinkingBudget: Int?
+    public let preferredModelId: String?
 
     public init(
         queryId: String,
@@ -714,7 +716,9 @@ public struct SovereignAskRequestPayload: Codable, Sendable, Equatable {
         priorTurns: [AskPriorTurnDto] = [],
         sessionId: String? = nil,
         customSystemPrompt: String? = nil,
-        toolPolicyMode: String? = nil
+        toolPolicyMode: String? = nil,
+        thinkingBudget: Int? = nil,
+        preferredModelId: String? = nil
     ) {
         self.queryId = queryId
         self.question = question
@@ -722,6 +726,8 @@ public struct SovereignAskRequestPayload: Codable, Sendable, Equatable {
         self.sessionId = sessionId
         self.customSystemPrompt = customSystemPrompt
         self.toolPolicyMode = toolPolicyMode
+        self.thinkingBudget = thinkingBudget
+        self.preferredModelId = preferredModelId
     }
 
     public init(from decoder: Decoder) throws {
@@ -732,6 +738,8 @@ public struct SovereignAskRequestPayload: Codable, Sendable, Equatable {
         self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
         self.customSystemPrompt = try c.decodeIfPresent(String.self, forKey: .customSystemPrompt)
         self.toolPolicyMode = try c.decodeIfPresent(String.self, forKey: .toolPolicyMode)
+        self.thinkingBudget = try c.decodeIfPresent(Int.self, forKey: .thinkingBudget)
+        self.preferredModelId = try c.decodeIfPresent(String.self, forKey: .preferredModelId)
     }
 }
 
@@ -827,6 +835,12 @@ public struct SovereignAskStreamEventPayload: Codable, Sendable, Equatable {
     public let detectedIntentLabel: String?
     public let retrievalChannelsUsed: [String]
     public let stageLabel: String?
+    public let stageCode: String?
+    public let activeModelId: String?
+    public let activeToolName: String?
+    public let thinkingTokens: Int
+    public let thinkingDurationMs: Int64
+    public let elapsedMs: Int64
 
     public init(
         queryId: String,
@@ -842,7 +856,13 @@ public struct SovereignAskStreamEventPayload: Codable, Sendable, Equatable {
         vaultRevision: Int64 = 0,
         detectedIntentLabel: String? = nil,
         retrievalChannelsUsed: [String] = [],
-        stageLabel: String? = nil
+        stageLabel: String? = nil,
+        stageCode: String? = nil,
+        activeModelId: String? = nil,
+        activeToolName: String? = nil,
+        thinkingTokens: Int = 0,
+        thinkingDurationMs: Int64 = 0,
+        elapsedMs: Int64 = 0
     ) {
         self.queryId = queryId
         self.chunkSeq = chunkSeq
@@ -858,6 +878,12 @@ public struct SovereignAskStreamEventPayload: Codable, Sendable, Equatable {
         self.detectedIntentLabel = detectedIntentLabel
         self.retrievalChannelsUsed = retrievalChannelsUsed
         self.stageLabel = stageLabel
+        self.stageCode = stageCode
+        self.activeModelId = activeModelId
+        self.activeToolName = activeToolName
+        self.thinkingTokens = thinkingTokens
+        self.thinkingDurationMs = thinkingDurationMs
+        self.elapsedMs = elapsedMs
     }
 
     public init(from decoder: Decoder) throws {
@@ -876,6 +902,12 @@ public struct SovereignAskStreamEventPayload: Codable, Sendable, Equatable {
         self.detectedIntentLabel = try c.decodeIfPresent(String.self, forKey: .detectedIntentLabel)
         self.retrievalChannelsUsed = try c.decodeIfPresent([String].self, forKey: .retrievalChannelsUsed) ?? []
         self.stageLabel = try c.decodeIfPresent(String.self, forKey: .stageLabel)
+        self.stageCode = try c.decodeIfPresent(String.self, forKey: .stageCode)
+        self.activeModelId = try c.decodeIfPresent(String.self, forKey: .activeModelId)
+        self.activeToolName = try c.decodeIfPresent(String.self, forKey: .activeToolName)
+        self.thinkingTokens = try c.decodeIfPresent(Int.self, forKey: .thinkingTokens) ?? 0
+        self.thinkingDurationMs = try c.decodeIfPresent(Int64.self, forKey: .thinkingDurationMs) ?? 0
+        self.elapsedMs = try c.decodeIfPresent(Int64.self, forKey: .elapsedMs) ?? 0
     }
 }
 
@@ -2474,6 +2506,7 @@ public struct RemoteModelItemDto: Codable, Sendable, Equatable, Identifiable {
     public let bytesDownloaded: Int64
     public let totalBytes: Int64
     public let errorMessage: String?
+    public let supportsThinking: Bool
 
     public init(
         modelId: String,
@@ -2490,7 +2523,8 @@ public struct RemoteModelItemDto: Codable, Sendable, Equatable, Identifiable {
         downloadProgress: Float = 0,
         bytesDownloaded: Int64 = 0,
         totalBytes: Int64 = 0,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        supportsThinking: Bool = false
     ) {
         self.modelId = modelId
         self.categoryName = categoryName
@@ -2507,6 +2541,27 @@ public struct RemoteModelItemDto: Codable, Sendable, Equatable, Identifiable {
         self.bytesDownloaded = bytesDownloaded
         self.totalBytes = totalBytes
         self.errorMessage = errorMessage
+        self.supportsThinking = supportsThinking
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.modelId = try c.decode(String.self, forKey: .modelId)
+        self.categoryName = try c.decode(String.self, forKey: .categoryName)
+        self.displayName = try c.decode(String.self, forKey: .displayName)
+        self.recommendedTier = try c.decode(String.self, forKey: .recommendedTier)
+        self.isPresent = try c.decode(Bool.self, forKey: .isPresent)
+        self.isLoaded = try c.decode(Bool.self, forKey: .isLoaded)
+        self.sizeBytes = try c.decode(Int64.self, forKey: .sizeBytes)
+        self.approxDownloadMb = try c.decode(Int.self, forKey: .approxDownloadMb)
+        self.requiresHfToken = try c.decodeIfPresent(Bool.self, forKey: .requiresHfToken) ?? false
+        self.isVirtualSharedLlm = try c.decodeIfPresent(Bool.self, forKey: .isVirtualSharedLlm) ?? false
+        self.downloadState = try c.decodeIfPresent(String.self, forKey: .downloadState) ?? "IDLE"
+        self.downloadProgress = try c.decodeIfPresent(Float.self, forKey: .downloadProgress) ?? 0
+        self.bytesDownloaded = try c.decodeIfPresent(Int64.self, forKey: .bytesDownloaded) ?? 0
+        self.totalBytes = try c.decodeIfPresent(Int64.self, forKey: .totalBytes) ?? 0
+        self.errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
+        self.supportsThinking = try c.decodeIfPresent(Bool.self, forKey: .supportsThinking) ?? false
     }
 }
 

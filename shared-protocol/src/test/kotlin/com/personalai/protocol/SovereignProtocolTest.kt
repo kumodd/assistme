@@ -451,4 +451,73 @@ class SovereignProtocolTest {
         )
         assertEquals(4, v3Mutations.size)
     }
+
+    @Test
+    fun `thinking metadata and activity telemetry fields round-trip and decode legacy JSON`() {
+        val askReq = SovereignAskRequestPayload(
+            queryId = "q-think-1",
+            question = "Analyze our Q4 hiring tradeoffs",
+            thinkingBudget = 512,
+            preferredModelId = "qwen3-1.7b"
+        )
+        val decodedReq = json.decodeFromString<SovereignAskRequestPayload>(json.encodeToString(askReq))
+        assertEquals(512, decodedReq.thinkingBudget)
+        assertEquals("qwen3-1.7b", decodedReq.preferredModelId)
+
+        val streamEv = SovereignAskStreamEventPayload(
+            queryId = "q-think-1",
+            deltaText = "",
+            isFinal = false,
+            stageLabel = "Thinking…",
+            stageCode = "THINKING",
+            activeModelId = "qwen3-1.7b",
+            activeToolName = "search_commitments",
+            thinkingTokens = 128,
+            thinkingDurationMs = 4_250L,
+            elapsedMs = 6_100L
+        )
+        val decodedEv = json.decodeFromString<SovereignAskStreamEventPayload>(json.encodeToString(streamEv))
+        assertEquals("THINKING", decodedEv.stageCode)
+        assertEquals("qwen3-1.7b", decodedEv.activeModelId)
+        assertEquals("search_commitments", decodedEv.activeToolName)
+        assertEquals(128, decodedEv.thinkingTokens)
+        assertEquals(4_250L, decodedEv.thinkingDurationMs)
+        assertEquals(6_100L, decodedEv.elapsedMs)
+
+        val modelDto = RemoteModelItemDto(
+            modelId = "qwen3-1.7b",
+            categoryName = "LLM",
+            displayName = "Qwen3 1.7B",
+            recommendedTier = "Tier 0",
+            isPresent = true,
+            isLoaded = true,
+            sizeBytes = 931_900_000L,
+            approxDownloadMb = 932,
+            supportsThinking = true
+        )
+        val decodedModel = json.decodeFromString<RemoteModelItemDto>(json.encodeToString(modelDto))
+        assertTrue(decodedModel.supportsThinking)
+
+        // Legacy JSON missing new optional fields must decode cleanly with safe defaults
+        val legacyReq = json.decodeFromString<SovereignAskRequestPayload>(
+            """{"queryId":"q-old","question":"Hi"}"""
+        )
+        assertEquals(null, legacyReq.thinkingBudget)
+        assertEquals(null, legacyReq.preferredModelId)
+
+        val legacyEv = json.decodeFromString<SovereignAskStreamEventPayload>(
+            """{"queryId":"q-old","deltaText":"Hello","isFinal":true}"""
+        )
+        assertEquals(null, legacyEv.stageCode)
+        assertEquals(null, legacyEv.activeModelId)
+        assertEquals(null, legacyEv.activeToolName)
+        assertEquals(0, legacyEv.thinkingTokens)
+        assertEquals(0L, legacyEv.thinkingDurationMs)
+        assertEquals(0L, legacyEv.elapsedMs)
+
+        val legacyModel = json.decodeFromString<RemoteModelItemDto>(
+            """{"modelId":"gemma-3-1b","categoryName":"LLM","displayName":"Gemma 3 1B","recommendedTier":"Tier 0","isPresent":true,"isLoaded":false,"sizeBytes":0,"approxDownloadMb":600}"""
+        )
+        assertFalse(legacyModel.supportsThinking)
+    }
 }

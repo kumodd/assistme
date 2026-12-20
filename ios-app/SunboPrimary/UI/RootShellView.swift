@@ -4,6 +4,7 @@ import SwiftUI
 public enum SunboRoute: Hashable {
     case sessions
     case sessionDetail(String)
+    case transcriptTimeline(String?)
     case actions
     case secondMind
 }
@@ -156,6 +157,14 @@ public struct RootShellView: View {
         .sheet(item: $evidenceTarget) { target in
             TranscriptEvidenceSheet(controller: controller, target: target)
         }
+        .sheet(item: $controller.pendingModelReadiness) { req in
+            ModelReadinessSheet(
+                controller: controller,
+                request: req,
+                onDismiss: { controller.pendingModelReadiness = nil },
+                onOpenSettings: { showSettingsSheet = true }
+            )
+        }
         .alert("Stop Vault Mic?", isPresented: $showStopVaultAlert) {
             Button("Pause to Standby") {
                 controller.controlCapture(.pauseStandby)
@@ -176,7 +185,7 @@ public struct RootShellView: View {
             }
             Button("Cancel", role: .cancel) { namedMeetingTitle = "" }
         } message: {
-            Text("Captures structured speakers & executive brief on Sovereign Vault.")
+            Text("Captures structured speakers & executive brief on Sovereign Vault. Ensure participants have consented to recording.")
         }
         .onChange(of: controller.latestAskAnswer?.queryId) { _, _ in
             if let q = pendingPromptText,
@@ -197,6 +206,9 @@ public struct RootShellView: View {
             NavigationStack(path: $navPath) {
                 VStack(spacing: 0) {
                     chatTopBar
+                    BackgroundOperationsBanner(controller: controller) {
+                        showSettingsSheet = true
+                    }
                     chatScrollCanvas
                     activeCaptureOrPipelineStrip
                     activeChatContextBar
@@ -214,6 +226,8 @@ public struct RootShellView: View {
                         )
                     case .sessionDetail(let sid):
                         SessionDetailView(controller: controller, sessionId: sid)
+                    case .transcriptTimeline(let sid):
+                        TranscriptChatTimelineView(controller: controller, initialSessionId: sid)
                     case .actions:
                         ActionsTriageTab(controller: controller)
                     case .secondMind:
@@ -327,7 +341,25 @@ public struct RootShellView: View {
 
             Spacer()
 
-            HStack(spacing: 2) {
+            HStack(spacing: 4) {
+                Button {
+                    composerFocused = false
+                    navPath = [.transcriptTimeline(controller.activeChatSessionId)]
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "bubble.left.and.text.bubble.right")
+                            .font(.caption.weight(.semibold))
+                        Text("Timeline")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(SunboPalette.linkBlue)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(SunboPalette.linkBlueSoft, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Transcript Timeline")
+
                 Button {
                     composerFocused = false
                     showFaqToolsSheet = true
@@ -382,7 +414,11 @@ public struct RootShellView: View {
     // MARK: - Chat Canvas
 
     private var hasActiveThread: Bool {
-        !controller.askSessionTurns.isEmpty || controller.isAskingRemote || controller.askPartialInterrupted || pendingPromptText != nil
+        !controller.askSessionTurns.isEmpty ||
+        controller.isAskingRemote ||
+        controller.askPartialInterrupted ||
+        controller.liveAskActivity.phase == .failed ||
+        pendingPromptText != nil
     }
 
     private var chatScrollCanvas: some View {
@@ -400,7 +436,7 @@ public struct RootShellView: View {
                             )
                         }
 
-                        if controller.isAskingRemote || controller.askPartialInterrupted {
+                        if controller.isAskingRemote || controller.askPartialInterrupted || controller.liveAskActivity.phase == .failed {
                             if let pending = pendingPromptText {
                                 userBubble(pending)
                             }
@@ -469,16 +505,20 @@ public struct RootShellView: View {
                     .font(.title2.weight(.bold))
                     .foregroundStyle(SunboPalette.inkPrimary)
 
+                let activeLlm = controller.liveStatus?.activeLlmModelName ?? "On-Device LLM"
                 Text(controller.isReady
-                    ? "Local Gemma 4 · Calendar, Voice & Custom Tools Ready"
+                    ? "\(activeLlm) · Calendar, Voice & Custom Tools Ready"
                     : "Vault out of range · Past sessions & tasks in sidebar")
                     .font(.caption)
                     .foregroundStyle(SunboPalette.inkMuted)
                     .multilineTextAlignment(.center)
             }
 
-            // 4 sleek one-tap Quick Built-In Tools (ChatGPT action strip style)
+            // One-tap Quick Built-In Tools (ChatGPT action strip style)
             HStack(spacing: 8) {
+                quickWelcomeToolButton(title: "Timeline", systemImage: "bubble.left.and.text.bubble.right", tint: SunboPalette.heroCoral) {
+                    navPath = [.transcriptTimeline(controller.activeChatSessionId)]
+                }
                 quickWelcomeToolButton(title: "FAQs", systemImage: "sparkles.rectangle.stack", tint: SunboPalette.linkBlue) {
                     showFaqToolsSheet = true
                 }
@@ -605,6 +645,8 @@ public struct RootShellView: View {
         VStack(alignment: .leading, spacing: 10) {
             MarkdownBlockText(turn.answer)
 
+            CompletedTurnMetadataBar(turn: turn)
+
             HStack(spacing: 16) {
                 Button {
                     SunboClipboard.copySensitive("\(turn.question)\n\n\(turn.answer)")
@@ -684,27 +726,14 @@ public struct RootShellView: View {
     }
 
     private var streamingAssistantView: some View {
-        let stage = controller.askStageLabel ?? "Generating…"
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(controller.askPartialInterrupted ? SunboPalette.amber : SunboPalette.heroCoral)
-                    .frame(width: 7, height: 7)
-                Text(controller.askPartialInterrupted ? "Connection dropped — partial reply preserved" : stage)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(controller.askPartialInterrupted ? SunboPalette.amber : SunboPalette.inkMuted)
-            }
-
-            if controller.streamingAskText.isEmpty {
-                VStack(alignment: .leading, spacing: 7) {
-                    SkeletonBlock(height: 12, widthFraction: 0.90)
-                    SkeletonBlock(height: 12, widthFraction: 0.72)
-                    SkeletonBlock(height: 12, widthFraction: 0.48)
-                }
-            } else {
-                MarkdownBlockText(controller.streamingAskText)
-            }
-        }
+        LiveAskActivityCard(
+            activity: controller.liveAskActivity,
+            streamingText: controller.streamingAskText,
+            partialInterrupted: controller.askPartialInterrupted,
+            onStop: { controller.stopAskAi() },
+            onRetry: { controller.retryLastAsk() },
+            onOpenModels: { showSettingsSheet = true }
+        )
     }
 
     // MARK: - Conditional Live Capture / Pipeline Strip Above Composer
@@ -862,11 +891,33 @@ public struct RootShellView: View {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .isEmpty
         let toolMode = controller.keyBundle.effectiveAskToolPolicyMode
+        let thinkingPref = controller.thinkingModePreference
 
-        if scopedSession != nil || hasCustomPrompt || toolMode != "AUTO_ALL" {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    if let sess = scopedSession {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Menu {
+                    ForEach(ThinkingModePreference.allCases) { mode in
+                        Button {
+                            controller.thinkingModePreference = mode
+                        } label: {
+                            HStack {
+                                Text(mode.displayName)
+                                if controller.thinkingModePreference == mode {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Label("Think: \(thinkingPref.shortLabel)", systemImage: "brain")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(thinkingPref == .off ? SunboPalette.inkMuted : SunboPalette.amber)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(thinkingPref == .off ? SunboPalette.surfaceMuted : SunboPalette.amberSoft, in: Capsule())
+                }
+
+                if let sess = scopedSession {
                         let label = sess.title.isEmpty
                             ? (UnifiedRecordingMode.fromWire(sess.captureModeName)?.displayName ?? "Session")
                             : sess.title
@@ -921,10 +972,9 @@ public struct RootShellView: View {
                         .padding(.vertical, 5)
                         .background(SunboPalette.surfaceMuted, in: Capsule())
                     }
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 6)
             }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 6)
         }
     }
 
@@ -1167,6 +1217,15 @@ public struct RootShellView: View {
                         pendingPromptText = nil
                         controller.startNewAskSession()
                         closeSidebar()
+                    }
+
+                    drawerNavRow(
+                        title: "Transcript Timeline",
+                        systemImage: "bubble.left.and.text.bubble.right",
+                        badge: controller.snapshot.segmentsWithTranscripts.isEmpty ? nil : "\(controller.snapshot.segmentsWithTranscripts.count)"
+                    ) {
+                        closeSidebar()
+                        navPath = [.transcriptTimeline(nil)]
                     }
 
                     drawerNavRow(

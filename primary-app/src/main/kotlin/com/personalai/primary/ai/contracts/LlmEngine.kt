@@ -124,7 +124,8 @@ interface LlmEngine {
         priorTurns: List<AskConversationTurn> = emptyList(),
         thinkingConfig: LlmThinkingConfig = LlmThinkingConfig(enableThinking = false, thinkingTokenBudget = 0),
         promptContext: AskPromptContext = AskPromptContext(),
-        tools: List<LlmToolDefinition> = emptyList()
+        tools: List<LlmToolDefinition> = emptyList(),
+        onToolExecuting: ((String) -> Unit)? = null
     ): Flow<LlmStreamChunk>
 
     suspend fun extractActionItemsToolCall(transcriptText: String): Result<String>

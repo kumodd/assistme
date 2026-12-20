@@ -16,6 +16,7 @@ val keystoreProps = Properties().apply {
 }
 
 val enableAbiSplits = project.findProperty("enableAbiSplits")?.toString()?.toBoolean() == true
+val enableVaultLockOverride = project.findProperty("enableVaultLock")?.toString()?.toBooleanStrictOrNull()
 
 android {
     namespace = "com.personalai.primary"
@@ -53,8 +54,10 @@ android {
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
+            buildConfigField("boolean", "ENABLE_VAULT_LOCK", (enableVaultLockOverride ?: false).toString())
         }
         release {
+            buildConfigField("boolean", "ENABLE_VAULT_LOCK", (enableVaultLockOverride ?: false).toString())
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

@@ -34,7 +34,9 @@
 		A1B2C3D4E5F6010100000002 /* TranscriptEvidenceSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000002 /* TranscriptEvidenceSheet.swift */; };
 		A1B2C3D4E5F6010100000003 /* SessionExportHelper.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000003 /* SessionExportHelper.swift */; };
 		A1B2C3D4E5F6010100000004 /* SessionDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000004 /* SessionDetailView.swift */; };
+		A1B2C3D4E5F6010100000007 /* TranscriptChatTimelineView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000007 /* TranscriptChatTimelineView.swift */; };
 		A1B2C3D4E5F6010100000005 /* ActionsTriageTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000005 /* ActionsTriageTab.swift */; };
+		A1B2C3D4E5F6010100000006 /* LiveActivityComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000006 /* LiveActivityComponents.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -66,7 +68,9 @@
 		A1B2C3D4E5F6010200000002 /* TranscriptEvidenceSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptEvidenceSheet.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F6010200000003 /* SessionExportHelper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionExportHelper.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F6010200000004 /* SessionDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionDetailView.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6010200000007 /* TranscriptChatTimelineView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptChatTimelineView.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F6010200000005 /* ActionsTriageTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActionsTriageTab.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6010200000006 /* LiveActivityComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveActivityComponents.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -168,6 +172,7 @@
 				C05155AD18664703E3F81E35 /* SunboComponents.swift */,
 				A1B2C3D4E5F6010200000002 /* TranscriptEvidenceSheet.swift */,
 				A1B2C3D4E5F6010200000003 /* SessionExportHelper.swift */,
+				A1B2C3D4E5F6010200000006 /* LiveActivityComponents.swift */,
 			);
 			path = Components;
 			sourceTree = "<group>";
@@ -191,6 +196,7 @@
 				ECF58C12DF124B924724FBCD /* VaultAudioTab.swift */,
 				7D93167850D03C771D14AFA2 /* VaultSettingsTab.swift */,
 				A1B2C3D4E5F6010200000004 /* SessionDetailView.swift */,
+				A1B2C3D4E5F6010200000007 /* TranscriptChatTimelineView.swift */,
 				A1B2C3D4E5F6010200000005 /* ActionsTriageTab.swift */,
 			);
 			path = Tabs;
@@ -304,7 +310,9 @@
 				A1B2C3D4E5F6010100000002 /* TranscriptEvidenceSheet.swift in Sources */,
 				A1B2C3D4E5F6010100000003 /* SessionExportHelper.swift in Sources */,
 				A1B2C3D4E5F6010100000004 /* SessionDetailView.swift in Sources */,
+				A1B2C3D4E5F6010100000007 /* TranscriptChatTimelineView.swift in Sources */,
 				A1B2C3D4E5F6010100000005 /* ActionsTriageTab.swift in Sources */,
+				A1B2C3D4E5F6010100000006 /* LiveActivityComponents.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

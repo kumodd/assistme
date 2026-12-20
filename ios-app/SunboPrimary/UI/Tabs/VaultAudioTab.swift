@@ -118,6 +118,12 @@ public struct VaultAudioTab: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 HStack(spacing: 12) {
+                    NavigationLink {
+                        TranscriptChatTimelineView(controller: controller)
+                    } label: {
+                        Image(systemName: "bubble.left.and.text.bubble.right")
+                    }
+                    .accessibilityLabel("Transcript Timeline")
                     Button(action: onOpenJournal) {
                         Image(systemName: "book.closed")
                     }

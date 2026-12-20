@@ -4,6 +4,112 @@ import Observation
 import SunboProtocol
 @preconcurrency import UserNotifications
 
+public enum CompanionActivityPhase: String, Sendable, Equatable {
+    case idle = "IDLE"
+    case checkingModel = "CHECKING_MODEL"
+    case downloadingModel = "DOWNLOADING_MODEL"
+    case loadingModel = "LOADING_MODEL"
+    case waitingForVault = "WAITING_FOR_VAULT"
+    case searchingVault = "SEARCHING_VAULT"
+    case executingTool = "EXECUTING_TOOL"
+    case thinking = "THINKING"
+    case generating = "GENERATING"
+    case completed = "COMPLETED"
+    case failed = "FAILED"
+
+    public var title: String {
+        switch self {
+        case .idle: return "Ready"
+        case .checkingModel: return "Checking model availability…"
+        case .downloadingModel: return "Downloading model on Vault…"
+        case .loadingModel: return "Loading model into RAM…"
+        case .waitingForVault: return "Waiting for Sovereign Vault…"
+        case .searchingVault: return "Searching Vault memory…"
+        case .executingTool: return "Running Vault tool…"
+        case .thinking: return "Reasoning…"
+        case .generating: return "Writing answer…"
+        case .completed: return "Done"
+        case .failed: return "Action needed"
+        }
+    }
+
+    public var stepIndex: Int {
+        switch self {
+        case .idle: return 0
+        case .checkingModel, .downloadingModel, .loadingModel: return 0
+        case .waitingForVault, .searchingVault: return 1
+        case .executingTool, .thinking: return 2
+        case .generating, .completed: return 3
+        case .failed: return 0
+        }
+    }
+
+    public var isActive: Bool {
+        switch self {
+        case .idle, .completed, .failed: return false
+        default: return true
+        }
+    }
+
+    public static func fromStageCode(_ code: String?) -> CompanionActivityPhase? {
+        switch code?.uppercased() {
+        case "CHECKING_MODEL": return .checkingModel
+        case "DOWNLOADING_MODEL": return .downloadingModel
+        case "LOADING_MODEL": return .loadingModel
+        case "WAITING_FOR_VAULT": return .waitingForVault
+        case "SEARCHING_VAULT": return .searchingVault
+        case "EXECUTING_TOOL": return .executingTool
+        case "THINKING": return .thinking
+        case "GENERATING": return .generating
+        case "COMPLETED": return .completed
+        case "FAILED": return .failed
+        default: return nil
+        }
+    }
+}
+
+public struct LiveAskActivityState: Sendable, Equatable {
+    public var phase: CompanionActivityPhase = .idle
+    public var detail: String = ""
+    public var startedAt: Date = Date()
+    public var activeModelId: String?
+    public var activeToolName: String?
+    public var thinkingTokens: Int = 0
+    public var thinkingDurationMs: Int64 = 0
+    public var elapsedMs: Int64 = 0
+    public var errorMessage: String?
+
+    public static let idle = LiveAskActivityState()
+}
+
+public struct PendingModelReadinessRequest: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let sessionId: String?
+    public let question: String
+    public let extraInstruction: String?
+    public let decision: ModelReadinessDecision
+    public var isWaitingForDownload: Bool = false
+    public let isTimelineAsk: Bool
+
+    public init(
+        id: String = UUID().uuidString.lowercased(),
+        sessionId: String?,
+        question: String,
+        extraInstruction: String?,
+        decision: ModelReadinessDecision,
+        isWaitingForDownload: Bool = false,
+        isTimelineAsk: Bool = false
+    ) {
+        self.id = id
+        self.sessionId = sessionId
+        self.question = question
+        self.extraInstruction = extraInstruction
+        self.decision = decision
+        self.isWaitingForDownload = isWaitingForDownload
+        self.isTimelineAsk = isTimelineAsk
+    }
+}
+
 public struct AskAnswerState: Sendable, Equatable, Identifiable {
     public var id: String { queryId }
     public let queryId: String
@@ -15,6 +121,10 @@ public struct AskAnswerState: Sendable, Equatable, Identifiable {
     public let followUpSuggestions: [String]
     public let detectedIntentLabel: String?
     public let retrievalChannelsUsed: [String]
+    public let activeModelId: String?
+    public let thinkingTokens: Int
+    public let thinkingDurationMs: Int64
+    public let elapsedMs: Int64
 
     public init(
         queryId: String,
@@ -25,7 +135,11 @@ public struct AskAnswerState: Sendable, Equatable, Identifiable {
         grounded: Bool,
         followUpSuggestions: [String] = [],
         detectedIntentLabel: String? = nil,
-        retrievalChannelsUsed: [String] = []
+        retrievalChannelsUsed: [String] = [],
+        activeModelId: String? = nil,
+        thinkingTokens: Int = 0,
+        thinkingDurationMs: Int64 = 0,
+        elapsedMs: Int64 = 0
     ) {
         self.queryId = queryId
         self.question = question
@@ -36,6 +150,10 @@ public struct AskAnswerState: Sendable, Equatable, Identifiable {
         self.followUpSuggestions = followUpSuggestions
         self.detectedIntentLabel = detectedIntentLabel
         self.retrievalChannelsUsed = retrievalChannelsUsed
+        self.activeModelId = activeModelId
+        self.thinkingTokens = thinkingTokens
+        self.thinkingDurationMs = thinkingDurationMs
+        self.elapsedMs = elapsedMs
     }
 }
 
@@ -115,6 +233,7 @@ public final class RemoteSovereignController {
     public var bleState: BleConnectionState = .disconnected
     public var isScanning: Bool = false
     public var discoveredVaults: [DiscoveredSovereignVault] = []
+    public var pairingVaultStableId: String? = nil
     public var pendingSas: PendingSovereignSas?
     public var lastBleError: String?
     public var lastPingRttMs: Int?
@@ -135,10 +254,25 @@ public final class RemoteSovereignController {
     public var isAskingRemote: Bool = false
     public var askStageLabel: String?
     public var askPartialInterrupted: Bool = false
+    public var liveAskActivity: LiveAskActivityState = .idle
+    public var pendingModelReadiness: PendingModelReadinessRequest?
     public var latestAskAnswer: AskAnswerState?
+    public var timelineAskAnswer: AskAnswerState?
     public var askSessionTurns: [AskAnswerState] = []
+    private var activeAskIsTimeline: Bool = false
     public var prefillAskQuestion: String?
     public var activeChatSessionId: String?
+
+    // Model Advisor & Thinking Preferences
+    public var autoLoadDownloadedModel: Bool = UserDefaults.standard.object(forKey: "sunbo.companion.autoLoadModel") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoLoadDownloadedModel, forKey: "sunbo.companion.autoLoadModel") }
+    }
+    public var thinkingModePreference: ThinkingModePreference = ThinkingModePreference(rawValue: UserDefaults.standard.string(forKey: "sunbo.companion.thinkingMode") ?? "AUTO") ?? .auto {
+        didSet { UserDefaults.standard.set(thinkingModePreference.rawValue, forKey: "sunbo.companion.thinkingMode") }
+    }
+    private var pendingDownloadWatchModelId: String?
+    private var pendingAskRetryArgs: (sessionId: String?, question: String, extraInstruction: String?, isTimelineAsk: Bool)?
+    private var receivedStreamEventForActiveAsk: Bool = false
 
     // Progressive Sync & Resilience
     public var isSyncingTier2Transcripts: Bool = false
@@ -491,7 +625,10 @@ public final class RemoteSovereignController {
     }
 
     public func stopScan() { bleManager.stopScan() }
-    public func beginPairing(_ vault: DiscoveredSovereignVault) { bleManager.beginPairing(peripheralUuid: vault.peripheralUuid) }
+    public func beginPairing(_ vault: DiscoveredSovereignVault) {
+        lastBleError = nil
+        bleManager.beginPairing(peripheralUuid: vault.peripheralUuid, deviceTagHex: vault.deviceTagHex)
+    }
 
     public func confirmSasAndSavePairing() {
         bleManager.confirmSasAndSavePairing()
@@ -847,20 +984,306 @@ public final class RemoteSovereignController {
         askSessionQuestion(sessionId: activeChatSessionId, question: rawQuestion, extraInstruction: extraInstruction)
     }
 
-    public func askSessionQuestion(sessionId: String?, question rawQuestion: String, extraInstruction: String? = nil) {
+    public func askTimelineQuestion(sessionId: String?, question rawQuestion: String, extraInstruction: String? = nil) {
+        activeAskIsTimeline = true
+        askSessionQuestion(
+            sessionId: sessionId,
+            question: rawQuestion,
+            extraInstruction: extraInstruction,
+            includeMainChatHistory: false
+        )
+    }
+
+    public func clearTimelineAskAnswer() {
+        timelineAskAnswer = nil
+        if activeAskIsTimeline {
+            stopAskAi()
+        }
+    }
+
+    public func askSessionQuestion(
+        sessionId: String?,
+        question rawQuestion: String,
+        extraInstruction: String? = nil,
+        includeMainChatHistory: Bool = true
+    ) {
+        let isTimeline = !includeMainChatHistory
+        activeAskIsTimeline = isTimeline
         let q = rawQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
         guard isReady else {
-            showNotice("Connect to Sovereign Vault over Bluetooth to ask Gemma 4.")
+            liveAskActivity = LiveAskActivityState(
+                phase: .failed,
+                detail: "Vault disconnected",
+                startedAt: Date(),
+                errorMessage: "Connect to Sovereign Vault over Bluetooth to ask your local AI."
+            )
+            showNotice("Connect to Sovereign Vault over Bluetooth to ask your local AI.")
             return
         }
-        let qid = UUID().uuidString.lowercased()
-        activeAskQueryId = qid
-        activeAskQuestion = q
+
+        pendingAskRetryArgs = (sessionId: sessionId, question: q, extraInstruction: extraInstruction, isTimelineAsk: isTimeline)
         streamingAskText = ""
         askPartialInterrupted = false
-        askStageLabel = "Searching Vault…"
         isAskingRemote = true
+        askStageLabel = "Checking model availability…"
+        liveAskActivity = LiveAskActivityState(
+            phase: .checkingModel,
+            detail: "Inspecting local AI models on Sovereign Vault",
+            startedAt: Date()
+        )
+
+        Task {
+            // Fast-path clock/catalog queries bypass model checks & loading completely.
+            if VaultModelAdvisor.isLikelyDeterministicFastPath(prompt: q) {
+                await dispatchAskQuestionOverBle(
+                    sessionId: sessionId,
+                    question: q,
+                    extraInstruction: extraInstruction,
+                    selectedModel: modelsState?.models.first(where: { $0.categoryName.uppercased() == "LLM" && $0.isLoaded })
+                )
+                return
+            }
+
+            if modelsState == nil {
+                await refreshRemoteModelsState()
+            }
+
+            // If model inventory hasn't synced over BLE yet, still dispatch directly —
+            // Android Sovereign Vault handles model checks & loading inside runInteractiveAsk.
+            guard modelsState != nil else {
+                await dispatchAskQuestionOverBle(
+                    sessionId: sessionId,
+                    question: q,
+                    extraInstruction: extraInstruction,
+                    selectedModel: nil
+                )
+                return
+            }
+
+            let decision = VaultModelAdvisor.evaluate(
+                prompt: q,
+                modelsState: modelsState,
+                isBleReady: isReady,
+                preferredModelOverrideId: nil
+            )
+
+            switch decision {
+            case .readyLoaded(let model, _, _, _):
+                await dispatchAskQuestionOverBle(
+                    sessionId: sessionId,
+                    question: q,
+                    extraInstruction: extraInstruction,
+                    selectedModel: model
+                )
+
+            case .downloadedNotLoaded(let model, _, let rationale, _):
+                if autoLoadDownloadedModel {
+                    // Dispatch SV_ASK_QUESTION directly instead of blocking on a separate 90s SV_MANAGE_MODEL RPC:
+                    // Android loads the model inside DeviceTierManager.ensureLlmReady() and streams live LOADING_MODEL stages.
+                    liveAskActivity = LiveAskActivityState(
+                        phase: .loadingModel,
+                        detail: "Loading \(model.displayName) on Sovereign Vault…",
+                        startedAt: Date(),
+                        activeModelId: model.modelId
+                    )
+                    await dispatchAskQuestionOverBle(
+                        sessionId: sessionId,
+                        question: q,
+                        extraInstruction: extraInstruction,
+                        selectedModel: model
+                    )
+                } else {
+                    isAskingRemote = false
+                    askStageLabel = nil
+                    liveAskActivity = .idle
+                    pendingModelReadiness = PendingModelReadinessRequest(
+                        sessionId: sessionId,
+                        question: q,
+                        extraInstruction: extraInstruction,
+                        decision: decision,
+                        isTimelineAsk: isTimeline
+                    )
+                }
+
+            case .downloading(let model, _, let progress, let rationale):
+                isAskingRemote = false
+                askStageLabel = nil
+                liveAskActivity = LiveAskActivityState(
+                    phase: .downloadingModel,
+                    detail: "\(rationale) (\(Int((progress * 100).rounded()))%)",
+                    startedAt: Date(),
+                    activeModelId: model.modelId
+                )
+                pendingDownloadWatchModelId = model.modelId
+                pendingModelReadiness = PendingModelReadinessRequest(
+                    sessionId: sessionId,
+                    question: q,
+                    extraInstruction: extraInstruction,
+                    decision: decision,
+                    isWaitingForDownload: true,
+                    isTimelineAsk: isTimeline
+                )
+
+            case .notDownloaded:
+                isAskingRemote = false
+                askStageLabel = nil
+                liveAskActivity = .idle
+                pendingModelReadiness = PendingModelReadinessRequest(
+                    sessionId: sessionId,
+                    question: q,
+                    extraInstruction: extraInstruction,
+                    decision: decision,
+                    isTimelineAsk: isTimeline
+                )
+
+            case .offline(_, let reason):
+                isAskingRemote = false
+                askStageLabel = nil
+                liveAskActivity = LiveAskActivityState(
+                    phase: .failed,
+                    detail: reason,
+                    startedAt: Date(),
+                    errorMessage: reason
+                )
+                showNotice(reason)
+            }
+        }
+    }
+
+    public func confirmLoadModelForPendingAsk(_ request: PendingModelReadinessRequest, model: RemoteModelItemDto) {
+        pendingModelReadiness = nil
+        activeAskIsTimeline = request.isTimelineAsk
+        isAskingRemote = true
+        Task {
+            await loadModelAndContinueAsk(
+                model: model,
+                sessionId: request.sessionId,
+                question: request.question,
+                extraInstruction: request.extraInstruction
+            )
+        }
+    }
+
+    public func confirmDownloadModelForPendingAsk(_ request: PendingModelReadinessRequest, model: RemoteModelItemDto) {
+        pendingDownloadWatchModelId = model.modelId
+        activeAskIsTimeline = request.isTimelineAsk
+        downloadRemoteModel(model.modelId)
+        var updated = request
+        updated.isWaitingForDownload = true
+        pendingModelReadiness = updated
+        liveAskActivity = LiveAskActivityState(
+            phase: .downloadingModel,
+            detail: "Downloading \(model.displayName) on Sovereign Vault…",
+            startedAt: Date(),
+            activeModelId: model.modelId
+        )
+    }
+
+    public func retryLastAsk() {
+        guard let last = pendingAskRetryArgs else { return }
+        if !isReady {
+            connectNow()
+            showNotice("Reconnecting to Sovereign Vault — tap Retry once linked.")
+            return
+        }
+        askSessionQuestion(
+            sessionId: last.sessionId,
+            question: last.question,
+            extraInstruction: last.extraInstruction,
+            includeMainChatHistory: !last.isTimelineAsk
+        )
+    }
+
+    public func loadRemoteModelAndAwait(_ modelId: String, categoryName: String) async -> (Bool, String?) {
+        guard isReady else { return (false, "Connect to Sovereign Vault first.") }
+        busyModelIds.insert(modelId)
+        defer { busyModelIds.remove(modelId) }
+        let req = SovereignModelActionRequestPayload(action: .loadModel, modelId: modelId, categoryName: categoryName)
+        guard let payloadJson = encodeJson(req) else { return (false, "Failed encoding model load command.") }
+        let ack = await bleManager.sendSovereignCommand(
+            type: .svManageModel,
+            payloadJson: payloadJson,
+            timeoutSeconds: 90,
+            retries: 0
+        )
+        if let dataJson = ack?.dataJson,
+           let updated = try? JSONDecoder().decode(SovereignModelsStatePayload.self, from: Data(dataJson.utf8)) {
+            modelsState = updated
+        }
+        await refreshLiveStatus()
+        if ack?.success == true {
+            return (true, nil)
+        }
+        return (false, ack?.message.nilIfEmpty ?? "Model failed to load on Sovereign Vault.")
+    }
+
+    private func loadModelAndContinueAsk(
+        model: RemoteModelItemDto,
+        sessionId: String?,
+        question: String,
+        extraInstruction: String?
+    ) async {
+        askStageLabel = "Loading \(model.displayName)…"
+        liveAskActivity = LiveAskActivityState(
+            phase: .loadingModel,
+            detail: "Loading \(model.displayName) into Sovereign Vault RAM…",
+            startedAt: Date(),
+            activeModelId: model.modelId
+        )
+        let (ok, err) = await loadRemoteModelAndAwait(model.modelId, categoryName: model.categoryName)
+        if ok {
+            let loadedModel = modelsState?.models.first(where: { $0.modelId == model.modelId }) ?? model
+            await dispatchAskQuestionOverBle(
+                sessionId: sessionId,
+                question: question,
+                extraInstruction: extraInstruction,
+                selectedModel: loadedModel
+            )
+        } else {
+            isAskingRemote = false
+            askStageLabel = nil
+            liveAskActivity = LiveAskActivityState(
+                phase: .failed,
+                detail: "Model load failed",
+                startedAt: Date(),
+                activeModelId: model.modelId,
+                errorMessage: err ?? "Could not load \(model.displayName)."
+            )
+            pendingModelReadiness = PendingModelReadinessRequest(
+                sessionId: sessionId,
+                question: question,
+                extraInstruction: extraInstruction,
+                decision: .downloadedNotLoaded(
+                    model: model,
+                    taskProfile: AskTaskProfile.classify(prompt: question),
+                    rationale: "\(model.displayName) is downloaded, but loading failed. Free RAM or try another model.",
+                    loadError: err
+                )
+            )
+        }
+    }
+
+    private func dispatchAskQuestionOverBle(
+        sessionId: String?,
+        question q: String,
+        extraInstruction: String?,
+        selectedModel: RemoteModelItemDto?
+    ) async {
+        let qid = UUID().uuidString.lowercased()
+        let startAt = Date()
+        activeAskQueryId = qid
+        activeAskQuestion = q
+        receivedStreamEventForActiveAsk = false
+        streamingAskText = ""
+        askPartialInterrupted = false
+        askStageLabel = "Waiting for Sovereign Vault…"
+        liveAskActivity = LiveAskActivityState(
+            phase: .waitingForVault,
+            detail: selectedModel.map { "Sending request to \($0.displayName)…" } ?? "Sending request to Sovereign Vault…",
+            startedAt: startAt,
+            activeModelId: selectedModel?.modelId
+        )
 
         askTimeoutTask?.cancel()
         askTimeoutTask = Task { [weak self] in
@@ -870,10 +1293,17 @@ public final class RemoteSovereignController {
             self.askStageLabel = nil
             self.activeAskQueryId = nil
             self.askPartialInterrupted = !self.streamingAskText.isEmpty
+            self.liveAskActivity = LiveAskActivityState(
+                phase: .failed,
+                detail: "Timed out waiting for Vault",
+                startedAt: startAt,
+                activeModelId: self.liveAskActivity.activeModelId,
+                errorMessage: "Ask Sunbo timed out — verify Local AI runtime on Sovereign Vault."
+            )
             self.showNotice("Ask Sunbo timed out — verify Local AI runtime on Sovereign Vault.")
         }
 
-        let priorTurns = askSessionTurns.suffix(5).map { turn in
+        let priorTurns: [AskPriorTurnDto] = activeAskIsTimeline ? [] : askSessionTurns.suffix(3).map { turn in
             AskPriorTurnDto(
                 question: turn.question,
                 answer: turn.answer,
@@ -887,25 +1317,54 @@ public final class RemoteSovereignController {
         ].filter { !$0.isEmpty }
         let mergedCustomPrompt = mergedInstructionParts.isEmpty ? nil : mergedInstructionParts.joined(separator: "\n")
         let toolPolicy = keyBundle.effectiveAskToolPolicyMode
+        let profile = AskTaskProfile.classify(prompt: q)
+        let resolvedBudget = thinkingModePreference.resolvedBudget(for: selectedModel, profile: profile)
 
-        Task {
-            guard let payloadJson = encodeJson(
-                SovereignAskRequestPayload(
-                    queryId: qid,
-                    question: q,
-                    priorTurns: priorTurns,
-                    sessionId: sessionId,
-                    customSystemPrompt: mergedCustomPrompt,
-                    toolPolicyMode: toolPolicy
-                )
-            ) else { return }
-            let ack = await bleManager.sendSovereignCommand(type: .svAskQuestion, payloadJson: payloadJson, timeoutSeconds: 12)
-            if ack?.success != true {
+        guard let payloadJson = encodeJson(
+            SovereignAskRequestPayload(
+                queryId: qid,
+                question: q,
+                priorTurns: priorTurns,
+                sessionId: sessionId,
+                customSystemPrompt: mergedCustomPrompt,
+                toolPolicyMode: toolPolicy,
+                thinkingBudget: selectedModel?.supportsThinking == true ? resolvedBudget : nil,
+                preferredModelId: selectedModel?.modelId
+            )
+        ) else { return }
+
+        let ack = await bleManager.sendSovereignCommand(type: .svAskQuestion, payloadJson: payloadJson, timeoutSeconds: 20, retries: 1)
+        if ack?.success == false {
+            askTimeoutTask?.cancel()
+            isAskingRemote = false
+            askStageLabel = nil
+            activeAskQueryId = nil
+            let err = ack?.message.nilIfEmpty ?? "Unable to send Ask Sunbo to Sovereign Vault."
+            liveAskActivity = LiveAskActivityState(
+                phase: .failed,
+                detail: err,
+                startedAt: startAt,
+                activeModelId: selectedModel?.modelId,
+                errorMessage: err
+            )
+            showNotice(err)
+        } else if ack == nil {
+            // If stream events already arrived (or the query already finished), Android accepted the ask —
+            // do not clobber a healthy in-flight/completed response due to a delayed BLE ACK notification.
+            if !receivedStreamEventForActiveAsk && activeAskQueryId == qid && isAskingRemote {
                 askTimeoutTask?.cancel()
                 isAskingRemote = false
                 askStageLabel = nil
                 activeAskQueryId = nil
-                showNotice(ack?.message ?? "Unable to send Ask Sunbo to Sovereign Vault.")
+                let err = "Timed out waiting for Sovereign Vault to accept the request. Check Bluetooth proximity and retry."
+                liveAskActivity = LiveAskActivityState(
+                    phase: .failed,
+                    detail: "No response from Vault",
+                    startedAt: startAt,
+                    activeModelId: selectedModel?.modelId,
+                    errorMessage: err
+                )
+                showNotice(err)
             }
         }
     }
@@ -915,6 +1374,7 @@ public final class RemoteSovereignController {
         latestAskAnswer = nil
         askPartialInterrupted = false
         askStageLabel = nil
+        liveAskActivity = .idle
         askSessionTurns = []
     }
 
@@ -1019,16 +1479,18 @@ public final class RemoteSovereignController {
     }
 
     public func stopAskAi() {
-        guard let qid = activeAskQueryId else { return }
+        let qid = activeAskQueryId
         askTimeoutTask?.cancel()
         askTimeoutTask = nil
         activeAskQueryId = nil
         isAskingRemote = false
         askStageLabel = nil
         askPartialInterrupted = false
+        liveAskActivity = .idle
         let hadPartial = !streamingAskText.isEmpty
         streamingAskText = ""
         if hadPartial { showNotice("Generation stopped.") }
+        guard let qid else { return }
         Task {
             guard let payloadJson = encodeJson(SovereignAskCancelPayload(queryId: qid)) else { return }
             _ = await bleManager.sendSovereignCommand(type: .svAskCancel, payloadJson: payloadJson, timeoutSeconds: 5, retries: 1)
@@ -2017,17 +2479,29 @@ public final class RemoteSovereignController {
                     self.iosTransferManager.onBleConnectionStateChanged(st)
                 }
                 if st == .disconnected && self.isAskingRemote {
+                    self.askTimeoutTask?.cancel()
+                    self.askTimeoutTask = nil
                     self.isAskingRemote = false
                     self.askStageLabel = nil
-                    if !self.streamingAskText.isEmpty {
+                    let hasPartial = !self.streamingAskText.isEmpty
+                    if hasPartial {
                         self.askPartialInterrupted = true
-                        self.showNotice("Bluetooth dropped — partial response preserved.")
-                    } else {
-                        self.showNotice("Bluetooth dropped mid-answer — Sovereign Vault will sync it on reconnect.")
                     }
+                    let msg = hasPartial
+                        ? "Bluetooth link dropped mid-answer — partial response preserved. Tap Retry to complete."
+                        : "Bluetooth link dropped while waiting for Sovereign Vault. Reconnect and tap Retry."
+                    self.liveAskActivity = LiveAskActivityState(
+                        phase: .failed,
+                        detail: "Bluetooth disconnected",
+                        startedAt: self.liveAskActivity.startedAt,
+                        activeModelId: self.liveAskActivity.activeModelId,
+                        errorMessage: msg
+                    )
+                    self.showNotice(msg)
                 }
                 if st == .ready {
                     self.isLinkStale = false
+                    self.lastBleError = nil
                 }
             }
         }
@@ -2041,6 +2515,12 @@ public final class RemoteSovereignController {
             Task { @MainActor in
                 guard let self, self.discoveredVaults != list else { return }
                 self.discoveredVaults = list
+            }
+        }
+        bleManager.onPairingBusyChanged = { [weak self] stableId in
+            Task { @MainActor in
+                guard let self, self.pairingVaultStableId != stableId else { return }
+                self.pairingVaultStableId = stableId
             }
         }
         bleManager.onPendingSasChanged = { [weak self] sas in
@@ -2070,6 +2550,7 @@ public final class RemoteSovereignController {
             Task { @MainActor in
                 guard let self, self.modelsState != state else { return }
                 self.modelsState = state
+                self.checkPendingModelDownloadCompletion(state)
             }
         }
         bleManager.onAskStreamEvent = { [weak self] ev in
@@ -2090,14 +2571,81 @@ public final class RemoteSovereignController {
         }
     }
 
+    private func checkPendingModelDownloadCompletion(_ state: SovereignModelsStatePayload) {
+        guard let watchId = pendingDownloadWatchModelId,
+              let model = state.models.first(where: { $0.modelId == watchId }) else { return }
+        let dlState = model.downloadState.uppercased()
+        if dlState == "DOWNLOADING" || dlState == "QUEUED" || dlState == "PREPARING" || dlState == "VERIFYING" {
+            let pct = Int((model.downloadProgress * 100).rounded())
+            liveAskActivity.phase = .downloadingModel
+            liveAskActivity.detail = "Downloading \(model.displayName) (\(pct)%)"
+            liveAskActivity.activeModelId = model.modelId
+            return
+        }
+        if model.isPresent {
+            pendingDownloadWatchModelId = nil
+            if let req = pendingModelReadiness, req.isWaitingForDownload {
+                pendingModelReadiness = nil
+                activeAskIsTimeline = req.isTimelineAsk
+                isAskingRemote = true
+                Task {
+                    await loadModelAndContinueAsk(
+                        model: model,
+                        sessionId: req.sessionId,
+                        question: req.question,
+                        extraInstruction: req.extraInstruction
+                    )
+                }
+            }
+        } else if dlState == "FAILED" || dlState == "CANCELLED" {
+            pendingDownloadWatchModelId = nil
+            let errMsg = model.errorMessage ?? "Download \(dlState.lowercased()) on Sovereign Vault."
+            liveAskActivity = LiveAskActivityState(
+                phase: .failed,
+                detail: errMsg,
+                startedAt: liveAskActivity.startedAt,
+                activeModelId: model.modelId,
+                errorMessage: errMsg
+            )
+            if var req = pendingModelReadiness {
+                req.isWaitingForDownload = false
+                pendingModelReadiness = req
+            }
+        }
+    }
+
     private func handleAskStreamEvent(_ ev: SovereignAskStreamEventPayload) {
         if let active = activeAskQueryId, ev.queryId != active { return }
+        if activeAskQueryId == ev.queryId {
+            receivedStreamEventForActiveAsk = true
+        }
         if !ev.isFinal {
+            if let mappedPhase = CompanionActivityPhase.fromStageCode(ev.stageCode) {
+                liveAskActivity.phase = mappedPhase
+            }
             if let stage = ev.stageLabel, !stage.isEmpty {
                 askStageLabel = stage
+                liveAskActivity.detail = stage
+            }
+            if let modelId = ev.activeModelId, !modelId.isEmpty {
+                liveAskActivity.activeModelId = modelId
+            }
+            if let tool = ev.activeToolName, !tool.isEmpty {
+                liveAskActivity.activeToolName = tool
+            }
+            if ev.thinkingTokens > 0 {
+                liveAskActivity.thinkingTokens = ev.thinkingTokens
+            }
+            if ev.thinkingDurationMs > 0 {
+                liveAskActivity.thinkingDurationMs = ev.thinkingDurationMs
+            }
+            if ev.elapsedMs > 0 {
+                liveAskActivity.elapsedMs = ev.elapsedMs
             }
             if !ev.deltaText.isEmpty {
                 askStageLabel = nil
+                liveAskActivity.phase = .generating
+                liveAskActivity.detail = "Writing answer…"
                 streamingAskText += ev.deltaText
             }
             return
@@ -2111,26 +2659,46 @@ public final class RemoteSovereignController {
         if let err = ev.errorMessage, !err.isEmpty {
             streamingAskText = ""
             activeAskQueryId = nil
+            liveAskActivity = LiveAskActivityState(
+                phase: .failed,
+                detail: err,
+                startedAt: liveAskActivity.startedAt,
+                activeModelId: ev.activeModelId ?? liveAskActivity.activeModelId,
+                errorMessage: err
+            )
             showNotice(err)
             return
         }
 
         let finalAns = (ev.fullAnswer?.isEmpty == false ? ev.fullAnswer! : streamingAskText).trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalElapsedMs: Int64 = ev.elapsedMs > 0
+            ? ev.elapsedMs
+            : Int64(max(0, Date().timeIntervalSince(liveAskActivity.startedAt) * 1000))
         let completed = AskAnswerState(
             queryId: ev.queryId,
             question: activeAskQuestion,
             answer: finalAns,
             citedSources: ev.citedSources,
-            providerUsed: ev.providerUsed ?? "Sovereign Vault • Gemma 4",
+            providerUsed: ev.providerUsed ?? "Sovereign Vault • \(liveStatus?.activeLlmModelName ?? "Local AI")",
             grounded: ev.grounded,
             followUpSuggestions: ev.followUpSuggestions,
             detectedIntentLabel: ev.detectedIntentLabel,
-            retrievalChannelsUsed: ev.retrievalChannelsUsed
+            retrievalChannelsUsed: ev.retrievalChannelsUsed,
+            activeModelId: ev.activeModelId ?? liveAskActivity.activeModelId,
+            thinkingTokens: ev.thinkingTokens > 0 ? ev.thinkingTokens : liveAskActivity.thinkingTokens,
+            thinkingDurationMs: ev.thinkingDurationMs > 0 ? ev.thinkingDurationMs : liveAskActivity.thinkingDurationMs,
+            elapsedMs: finalElapsedMs
         )
-        latestAskAnswer = completed
-        askSessionTurns = Array((askSessionTurns + [completed]).suffix(6))
+        if activeAskIsTimeline {
+            timelineAskAnswer = completed
+            activeAskIsTimeline = false
+        } else {
+            latestAskAnswer = completed
+            askSessionTurns = Array((askSessionTurns + [completed]).suffix(6))
+        }
         streamingAskText = ""
         activeAskQueryId = nil
+        liveAskActivity = .idle
         if ev.vaultRevision > 0 {
             Task { await self.syncDeltaNow(forceFull: false) }
         }
@@ -2144,6 +2712,10 @@ public final class RemoteSovereignController {
                 try? await Task.sleep(for: .seconds(intervalSeconds))
                 guard let self, self.isPaired else { continue }
                 if self.bleState == .ready {
+                    // Never send watchdog pings or force-reset BLE during active AI generation, model loads, or sync.
+                    if self.isAskingRemote || !self.busyModelIds.isEmpty || self.syncStatus.isSyncing {
+                        continue
+                    }
                     let ok = await self.bleManager.watchdogPing()
                     if ok {
                         self.isLinkStale = false
@@ -2152,7 +2724,7 @@ public final class RemoteSovereignController {
                         self.iosTransferManager.triggerUploadDrain()
                     } else {
                         self.consecutiveWatchdogMisses += 1
-                        if self.liveStatus?.isListening == true || self.consecutiveWatchdogMisses >= 2 {
+                        if self.consecutiveWatchdogMisses >= 3 {
                             self.isLinkStale = true
                             self.consecutiveWatchdogMisses = 0
                             self.bleManager.connectToPairedVault(forceReset: true)

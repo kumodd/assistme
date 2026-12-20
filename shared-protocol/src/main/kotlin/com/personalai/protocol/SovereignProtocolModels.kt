@@ -277,7 +277,9 @@ data class SovereignAskRequestPayload(
     val priorTurns: List<AskPriorTurnDto> = emptyList(),
     val sessionId: String? = null,
     val customSystemPrompt: String? = null,
-    val toolPolicyMode: String? = null
+    val toolPolicyMode: String? = null,
+    val thinkingBudget: Int? = null,
+    val preferredModelId: String? = null
 )
 
 @Serializable
@@ -319,7 +321,13 @@ data class SovereignAskStreamEventPayload(
     val vaultRevision: Long = 0L,
     val detectedIntentLabel: String? = null,
     val retrievalChannelsUsed: List<String> = emptyList(),
-    val stageLabel: String? = null
+    val stageLabel: String? = null,
+    val stageCode: String? = null,
+    val activeModelId: String? = null,
+    val activeToolName: String? = null,
+    val thinkingTokens: Int = 0,
+    val thinkingDurationMs: Long = 0L,
+    val elapsedMs: Long = 0L
 )
 
 @Serializable
@@ -935,7 +943,8 @@ data class RemoteModelItemDto(
     val downloadProgress: Float = 0f,
     val bytesDownloaded: Long = 0L,
     val totalBytes: Long = 0L,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val supportsThinking: Boolean = false
 )
 
 @Serializable

@@ -122,19 +122,27 @@ public struct SessionDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Button {
-                        exportSessionMarkdown()
+                HStack(spacing: 12) {
+                    NavigationLink {
+                        TranscriptChatTimelineView(controller: controller, initialSessionId: sessionId)
                     } label: {
-                        Label("Export Markdown", systemImage: "doc.plaintext")
+                        Image(systemName: "bubble.left.and.text.bubble.right")
                     }
-                    Button {
-                        exportSessionPdf()
+                    .accessibilityLabel("Chat Timeline")
+                    Menu {
+                        Button {
+                            exportSessionMarkdown()
+                        } label: {
+                            Label("Export Markdown", systemImage: "doc.plaintext")
+                        }
+                        Button {
+                            exportSessionPdf()
+                        } label: {
+                            Label("Export PDF Brief", systemImage: "doc.richtext")
+                        }
                     } label: {
-                        Label("Export PDF Brief", systemImage: "doc.richtext")
+                        Image(systemName: "square.and.arrow.up")
                     }
-                } label: {
-                    Image(systemName: "square.and.arrow.up")
                 }
             }
         }

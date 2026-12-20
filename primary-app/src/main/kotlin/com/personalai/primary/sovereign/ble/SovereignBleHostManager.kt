@@ -145,6 +145,7 @@ import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -260,6 +261,7 @@ class SovereignBleHostManager @Inject constructor(
         val frame: ByteArray
     )
 
+    private var priorityNotifyChannel = Channel<OutgoingNotify>(capacity = Channel.UNLIMITED)
     private var notifyChannel = Channel<OutgoingNotify>(capacity = Channel.UNLIMITED)
     private var notifyWorkerJob: Job? = null
     @Volatile
@@ -395,6 +397,12 @@ class SovereignBleHostManager @Inject constructor(
 
     fun setPairingWindowOpen(open: Boolean) {
         credentialsStore.setPairingWindowOpen(open)
+        if (open && _hostState.value.isHosting && connectedDevice == null && !_hostState.value.isAdvertising) {
+            bluetoothAdapter?.takeIf { it.isEnabled }?.let { adapter ->
+                Log.i(TAG, "Restarting BLE advertising for pairing window")
+                startAdvertising(adapter)
+            }
+        }
     }
 
     fun approvePendingPairing() {
@@ -402,9 +410,11 @@ class SovereignBleHostManager @Inject constructor(
         val approved = credentialsStore.approvePendingPairing(addr) ?: return
         Log.i(TAG, "Approved Sovereign Vault pairing with Primary=${approved.pairedClientDeviceId}")
         scope.launch {
-            if (connectedDevice != null && cccdSubscriptions.contains(BleProtocolConstants.CHAR_STATUS_UUID)) {
-                sendAuthChallenge(connectedDevice!!)
+            val dev = connectedDevice ?: return@launch
+            if (!cccdSubscriptions.contains(BleProtocolConstants.CHAR_STATUS_UUID)) {
+                Log.w(TAG, "CHAR_STATUS CCCD not recorded yet on approve; sending auth challenge proactively")
             }
+            sendAuthChallenge(dev)
         }
     }
 
@@ -542,10 +552,17 @@ class SovereignBleHostManager @Inject constructor(
 
     private fun startNotifyWorker() {
         notifyWorkerJob?.cancel()
+        priorityNotifyChannel = Channel(capacity = Channel.UNLIMITED)
         notifyChannel = Channel(capacity = Channel.UNLIMITED)
         notifyWorkerJob = scope.launch {
-            for (item in notifyChannel) {
-                sendNotifyFrameBlocking(item)
+            while (true) {
+                val next = priorityNotifyChannel.tryReceive().getOrNull()
+                    ?: notifyChannel.tryReceive().getOrNull()
+                    ?: select<OutgoingNotify> {
+                        priorityNotifyChannel.onReceive { it }
+                        notifyChannel.onReceive { it }
+                    }
+                sendNotifyFrameBlocking(next)
             }
         }
     }
@@ -575,7 +592,8 @@ class SovereignBleHostManager @Inject constructor(
         device: BluetoothDevice,
         characteristic: BluetoothGattCharacteristic,
         envelope: ProtocolEnvelope,
-        encryptIfSessionReady: Boolean
+        encryptIfSessionReady: Boolean,
+        highPriority: Boolean = false
     ) {
         val keys = currentSessionKeys
         val finalEnv = if (keys != null) {
@@ -589,14 +607,16 @@ class SovereignBleHostManager @Inject constructor(
             attMtu = negotiatedMtu,
             msgId = msgIdGenerator.next()
         )
+        val targetChannel = if (highPriority) priorityNotifyChannel else notifyChannel
         for (frame in frames) {
-            notifyChannel.trySend(OutgoingNotify(device, characteristic, frame))
+            targetChannel.trySend(OutgoingNotify(device, characteristic, frame))
         }
     }
 
     private fun startLiveObservers() {
         statusPushJob?.cancel()
         statusPushJob = scope.launch {
+            var lastStatusSentMs = 0L
             combine(
                 stateMachine.captureSnapshot,
                 pipelineCoordinator.pipelineSnapshot.map { it.copy(streamingTranscriptText = "") },
@@ -613,6 +633,11 @@ class SovereignBleHostManager @Inject constructor(
                     if (currentSessionKeys == null || !cccdSubscriptions.contains(BleProtocolConstants.CHAR_STATUS_UUID)) {
                         return@collect
                     }
+                    val now = SystemClock.elapsedRealtime()
+                    if (activeAskJobs.isNotEmpty() && now - lastStatusSentMs < 3_000L) {
+                        return@collect
+                    }
+                    lastStatusSentMs = now
                     pushLiveStatus(dev)
                 }
         }
@@ -631,7 +656,8 @@ class SovereignBleHostManager @Inject constructor(
                     }
                     val now = SystemClock.elapsedRealtime()
                     if (text == lastSent) return@collect
-                    if (text.isNotEmpty() && now - lastSentMs < 240L) return@collect
+                    val minIntervalMs = if (activeAskJobs.isNotEmpty()) 1_500L else 240L
+                    if (text.isNotEmpty() && now - lastSentMs < minIntervalMs) return@collect
                     lastSent = text
                     lastSentMs = now
                     val payload = SovereignLiveCaptionPayload(
@@ -678,6 +704,8 @@ class SovereignBleHostManager @Inject constructor(
 
         modelsPushJob?.cancel()
         modelsPushJob = scope.launch {
+            var lastPushMs = 0L
+            var prevActiveCount = -1
             combine(
                 localModelRegistry.models,
                 modelDownloadManager.downloads,
@@ -687,12 +715,20 @@ class SovereignBleHostManager @Inject constructor(
                 listOf(models, downloads, tier, pri)
             }
                 .distinctUntilChanged()
-                .debounce(750L)
                 .collect {
                     val dev = connectedDevice ?: return@collect
                     if (currentSessionKeys == null || !cccdSubscriptions.contains(BleProtocolConstants.CHAR_STATUS_UUID)) {
                         return@collect
                     }
+                    val activeCount = modelDownloadManager.downloads.value.values.count { it.state.isActive }
+                    val now = SystemClock.elapsedRealtime()
+                    val isTransition = activeCount != prevActiveCount || activeCount == 0
+                    prevActiveCount = activeCount
+                    // Throttle active download updates instead of debouncing (which drops intermediate progress emitted every 350ms).
+                    if (!isTransition && now - lastPushMs < 700L) {
+                        return@collect
+                    }
+                    lastPushMs = now
                     pushModelsState(dev)
                 }
         }
@@ -760,7 +796,7 @@ class SovereignBleHostManager @Inject constructor(
             ttlMs = 30_000,
             payload = json.encodeToString(payload).toByteArray(Charsets.UTF_8)
         )
-        enqueueEnvelopeNotification(device, charStatus, env, encryptIfSessionReady = false)
+        enqueueEnvelopeNotification(device, charStatus, env, encryptIfSessionReady = false, highPriority = true)
     }
 
     private fun resetConnectionSession() {
@@ -1016,6 +1052,7 @@ class SovereignBleHostManager @Inject constructor(
         envelope: ProtocolEnvelope,
         commandType: CommandType
     ) {
+        var postAckGate: CompletableDeferred<Unit>? = null
         val ack = when (commandType) {
             CommandType.GET_DEVICE_INFO -> buildAck(
                 envelope.commandId,
@@ -1027,27 +1064,37 @@ class SovereignBleHostManager @Inject constructor(
             CommandType.AUTH_VERIFY -> handleAuthVerify(device, envelope)
             CommandType.PING -> handlePing(envelope)
             CommandType.FETCH_SEGMENT_CHUNK -> handleFetchChunkFallback(envelope)
-            CommandType.SV_GET_LIVE_STATUS -> buildAck(
-                envelope.commandId,
-                commandType,
-                true,
-                dataJson = json.encodeToString(buildLiveStatusPayload())
-            )
+            CommandType.SV_GET_LIVE_STATUS -> {
+                deviceTierManager.refreshTelemetry()
+                buildAck(
+                    envelope.commandId,
+                    commandType,
+                    true,
+                    dataJson = json.encodeToString(buildLiveStatusPayload())
+                )
+            }
             CommandType.SV_CONTROL_CAPTURE -> handleCaptureControl(envelope)
             CommandType.SV_UPDATE_CONFIG -> handleConfigUpdate(envelope)
             CommandType.SV_TRIGGER_PIPELINE -> handlePipelineTrigger(envelope)
-            CommandType.SV_ASK_QUESTION -> handleRemoteAskStart(device, envelope)
+            CommandType.SV_ASK_QUESTION -> {
+                val gate = CompletableDeferred<Unit>()
+                postAckGate = gate
+                handleRemoteAskStart(device, envelope, gate)
+            }
             CommandType.SV_ASK_CANCEL -> handleRemoteAskCancel(envelope)
             CommandType.SV_MUTATE_VAULT -> handleRemoteMutation(envelope)
             CommandType.SV_GENERATE_AI_REPORT -> handleGenerateReport(envelope)
             CommandType.SV_SYNC_DELTA -> handleSyncDelta(envelope)
             CommandType.SV_FETCH_AUDIO_CLIP -> handleFetchAudioClip(envelope)
-            CommandType.SV_GET_MODELS_STATE -> buildAck(
-                envelope.commandId,
-                commandType,
-                true,
-                dataJson = json.encodeToString(buildModelsStatePayload())
-            )
+            CommandType.SV_GET_MODELS_STATE -> {
+                deviceTierManager.refreshTelemetry()
+                buildAck(
+                    envelope.commandId,
+                    commandType,
+                    true,
+                    dataJson = json.encodeToString(buildModelsStatePayload())
+                )
+            }
             CommandType.SV_MANAGE_MODEL -> handleManageModel(envelope)
             CommandType.SV_SWITCH_CAPTURE_MODE -> handleSwitchCaptureMode(envelope)
             CommandType.SV_REGISTER_IPHONE_AUDIO -> handleRegisterIphoneAudio(envelope)
@@ -1071,6 +1118,7 @@ class SovereignBleHostManager @Inject constructor(
             replayGuard.recordOutcome(envelope, ack)
         }
         sendAckPayload(device, ack, encryptPayload = shouldEncrypt)
+        postAckGate?.complete(Unit)
 
         if (commandType == CommandType.AUTH_VERIFY && ack.success) {
             scope.launch {
@@ -1528,7 +1576,10 @@ class SovereignBleHostManager @Inject constructor(
             }
             SovereignPipelineAction.EXTRACT_MEMORIES -> {
                 scope.launch { pipelineCoordinator.runManualExtraction() }
-                "Running Gemma 4 memory extraction on Sovereign Vault"
+                val activeModel = deviceTierManager.snapshot.value.activeLlmModelId
+                    ?: primarySettingsRepo.getSettings().preferredLlmModelId.takeIf { it != "auto" }
+                    ?: "On-device LLM"
+                "Running $activeModel memory extraction on Sovereign Vault"
             }
             SovereignPipelineAction.RETRY_FAILED_EXTRACTION -> {
                 memoryCoordinator.retryFailedExtractions()
@@ -1562,7 +1613,11 @@ class SovereignBleHostManager @Inject constructor(
         )
     }
 
-    private fun handleRemoteAskStart(device: BluetoothDevice, envelope: ProtocolEnvelope): AcknowledgementPayload {
+    private fun handleRemoteAskStart(
+        device: BluetoothDevice,
+        envelope: ProtocolEnvelope,
+        ackGate: CompletableDeferred<Unit>? = null
+    ): AcknowledgementPayload {
         val req = runCatching {
             json.decodeFromString<SovereignAskRequestPayload>(envelope.payload.toString(Charsets.UTF_8))
         }.getOrElse {
@@ -1572,12 +1627,16 @@ class SovereignBleHostManager @Inject constructor(
             return buildAck(envelope.commandId, CommandType.SV_ASK_QUESTION, false, ProtocolErrorCode.INVALID_ARGUMENT, "Question cannot be blank")
         }
 
-        // Cancel any previous remote Ask job so Priority-1 stays crisp.
+        // Cancel any previous remote Ask job so Priority-1 stays crisp and native LLM never overlaps.
+        memoryCoordinator.cancelActiveGeneration()
         activeAskJobs.values.forEach { it.cancel() }
         activeAskJobs.clear()
 
         val seqCounter = AtomicInteger(1)
+        val hasStreamedTokens = java.util.concurrent.atomic.AtomicBoolean(false)
+        val isFinished = java.util.concurrent.atomic.AtomicBoolean(false)
         val job = scope.launch {
+            ackGate?.await()
             var sentLen = 0
             var lastPushElapsedMs = 0L
             try {
@@ -1596,8 +1655,13 @@ class SovereignBleHostManager @Inject constructor(
                     sessionId = req.sessionId,
                     customSystemPrompt = req.customSystemPrompt,
                     toolPolicyMode = req.toolPolicyMode,
-                    onStageChanged = { stage ->
+                    thinkingBudget = req.thinkingBudget,
+                    preferredModelId = req.preferredModelId,
+                    onActivityEvent = { ev ->
+                        val isPreTokenStage = ev.stageCode in setOf("CHECKING_MODEL", "LOADING_MODEL", "SEARCHING_VAULT")
+                        if (isFinished.get() || (isPreTokenStage && hasStreamedTokens.get())) return@runInteractiveAsk
                         scope.launch {
+                            if (isFinished.get() || (isPreTokenStage && hasStreamedTokens.get())) return@launch
                             pushAskStreamEvent(
                                 device = connectedDevice ?: device,
                                 event = SovereignAskStreamEventPayload(
@@ -1605,14 +1669,21 @@ class SovereignBleHostManager @Inject constructor(
                                     chunkSeq = -1,
                                     deltaText = "",
                                     isFinal = false,
-                                    stageLabel = stage
+                                    stageLabel = ev.label,
+                                    stageCode = ev.stageCode,
+                                    activeModelId = ev.activeModelId,
+                                    activeToolName = ev.activeToolName,
+                                    thinkingTokens = ev.thinkingTokens,
+                                    thinkingDurationMs = ev.thinkingDurationMs,
+                                    elapsedMs = ev.elapsedMs
                                 )
                             )
                         }
                     }
                 ) { fullSoFar ->
                     val now = SystemClock.elapsedRealtime()
-                    if (fullSoFar.length > sentLen && (now - lastPushElapsedMs >= 100L || fullSoFar.length - sentLen >= 100)) {
+                    if (fullSoFar.length > sentLen && (sentLen == 0 || now - lastPushElapsedMs >= 100L || fullSoFar.length - sentLen >= 100)) {
+                        hasStreamedTokens.set(true)
                         val delta = fullSoFar.substring(sentLen)
                         sentLen = fullSoFar.length
                         lastPushElapsedMs = now
@@ -1627,12 +1698,13 @@ class SovereignBleHostManager @Inject constructor(
                         )
                     }
                 }
+                isFinished.set(true)
                 val rev = if (answer.vaultMutated) {
                     syncExporter.notifyVaultMutated("ask_tool_mutation")
                 } else {
                     syncExporter.currentRevision()
                 }
-                val citedDtos = answer.citedSources.mapIndexed { idx, src ->
+                val citedDtos = answer.citedSources.take(5).mapIndexed { idx, src ->
                     val parsedIdx = src.citationTag.removePrefix("S").removePrefix("s").toIntOrNull() ?: (idx + 1)
                     SovereignCitedSourceDto(
                         sourceIndex = parsedIdx,
@@ -1640,7 +1712,7 @@ class SovereignBleHostManager @Inject constructor(
                         transcriptId = src.transcriptId,
                         memoryId = src.memoryId,
                         title = src.citationTag,
-                        snippet = src.text.take(220),
+                        snippet = src.text.take(140),
                         timestampMs = src.timestampMs,
                         certainty = src.certaintyLevel?.name ?: "EXPLICIT",
                         sessionId = src.sessionId,
@@ -1666,7 +1738,11 @@ class SovereignBleHostManager @Inject constructor(
                         grounded = answer.grounded,
                         vaultRevision = rev,
                         detectedIntentLabel = answer.detectedIntentLabel,
-                        retrievalChannelsUsed = answer.retrievalChannelsUsed
+                        retrievalChannelsUsed = answer.retrievalChannelsUsed,
+                        stageCode = "COMPLETED",
+                        activeModelId = answer.activeModelId,
+                        thinkingTokens = answer.thinkingTokens,
+                        thinkingDurationMs = answer.thinkingDurationMs
                     )
                 )
             } catch (_: CancellationException) {
@@ -1702,6 +1778,7 @@ class SovereignBleHostManager @Inject constructor(
         val req = runCatching {
             json.decodeFromString<SovereignAskCancelPayload>(envelope.payload.toString(Charsets.UTF_8))
         }.getOrNull()
+        memoryCoordinator.cancelActiveGeneration()
         if (req != null) {
             activeAskJobs.remove(req.queryId)?.cancel()
         } else {
@@ -2009,7 +2086,7 @@ class SovereignBleHostManager @Inject constructor(
             ttlMs = 20_000,
             payload = json.encodeToString(ack).toByteArray(Charsets.UTF_8)
         )
-        enqueueEnvelopeNotification(device, charAck, env, encryptIfSessionReady = encryptPayload)
+        enqueueEnvelopeNotification(device, charAck, env, encryptIfSessionReady = encryptPayload, highPriority = true)
     }
 
     private fun buildAck(
@@ -2063,7 +2140,7 @@ class SovereignBleHostManager @Inject constructor(
             ?: installedModels.firstOrNull { it.spec.category == ModelCategory.LLM && it.isPresent }?.spec?.id
         val localAiReady = tierSnapshot.llmResident || tierSnapshot.asrResident || hasInstalledAsr || hasInstalledLlm
         val localAiStatusLabel = buildString {
-            append(tierSnapshot.activeProfile.label.substringBefore(" "))
+            append(tierSnapshot.activeProfile.label.substringBefore(" •"))
             append(" · ")
             if (tierSnapshot.llmResident && tierSnapshot.activeLlmModelId != null) {
                 append(tierSnapshot.activeLlmModelId)
@@ -2182,16 +2259,11 @@ class SovereignBleHostManager @Inject constructor(
                     ?: return buildAck(envelope.commandId, CommandType.SV_MANAGE_MODEL, false, ProtocolErrorCode.INVALID_ARGUMENT, "${status.spec.displayName} is not downloaded yet")
                 val res: Result<Long> = when (status.spec.category) {
                     ModelCategory.LLM -> {
-                        val pri = primarySettingsRepo.getSettings()
                         primarySettingsRepo.setPreferredLlmModelId(status.spec.id)
-                        llmEngine.loadModel(
-                            modelId = status.spec.id,
-                            modelFile = file,
-                            preferGpu = true,
-                            enableMtp = pri.enableMtp,
-                            maxTokens = status.spec.defaultContextTokens,
-                            enableAudioEncoder = status.spec.supportsAudioEncoder
-                        )
+                        val t0 = SystemClock.elapsedRealtime()
+                        deviceTierManager.ensureLlmReady(isNightDeepBrief = false).map {
+                            (SystemClock.elapsedRealtime() - t0).coerceAtLeast(0L)
+                        }
                     }
                     ModelCategory.ASR -> {
                         val backend = AsrBackendId.fromWireId(status.spec.id)
@@ -2366,7 +2438,8 @@ class SovereignBleHostManager @Inject constructor(
                 downloadProgress = dl?.progressFraction ?: 0f,
                 bytesDownloaded = dl?.bytesDownloaded ?: 0L,
                 totalBytes = dl?.totalBytes ?: 0L,
-                errorMessage = dl?.errorMessage
+                errorMessage = dl?.errorMessage,
+                supportsThinking = spec.supportsThinking
             )
         }
 

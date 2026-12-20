@@ -49,8 +49,27 @@ class SovereignL2capServer @Inject constructor(
     private var activeSessionContext: ByteArray = ByteArray(0)
     private var activeRequireAuth: Boolean = true
 
-    private var cachedPayloadKey: String? = null
-    private var cachedPayloadBytes: ByteArray? = null
+    private var cachedDeltaKey: String? = null
+    private var cachedDeltaBytes: ByteArray? = null
+    private var cachedAudioKey: String? = null
+    private var cachedAudioBytes: ByteArray? = null
+
+    private fun storeCachedPayload(key: String, bytes: ByteArray) {
+        if (key.startsWith("delta:")) {
+            cachedDeltaKey = key
+            cachedDeltaBytes = bytes
+        } else {
+            cachedAudioKey = key
+            cachedAudioBytes = bytes
+        }
+    }
+
+    private fun getCachedPayload(key: String): ByteArray? =
+        if (key.startsWith("delta:")) {
+            if (cachedDeltaKey == key) cachedDeltaBytes else null
+        } else {
+            if (cachedAudioKey == key) cachedAudioBytes else null
+        }
 
     /**
      * Opens (or reuses) a persistent session L2CAP CoC server socket so concurrent delta sync,
@@ -68,8 +87,7 @@ class SovereignL2capServer @Inject constructor(
     ): Int? {
         synchronized(lock) {
             if (precomputedDeltaKey != null && precomputedDeltaGzip != null) {
-                cachedPayloadKey = precomputedDeltaKey
-                cachedPayloadBytes = precomputedDeltaGzip
+                storeCachedPayload(precomputedDeltaKey, precomputedDeltaGzip)
             }
             val keysChanged = activeEncryptionKey?.contentEquals(sessionEncryptionKey) != true ||
                 !(activeHmacKey ?: ByteArray(0)).contentEquals(sessionHmacKey ?: ByteArray(0)) ||
@@ -88,8 +106,7 @@ class SovereignL2capServer @Inject constructor(
         closeChannel()
         synchronized(lock) {
             if (precomputedDeltaKey != null && precomputedDeltaGzip != null) {
-                cachedPayloadKey = precomputedDeltaKey
-                cachedPayloadBytes = precomputedDeltaGzip
+                storeCachedPayload(precomputedDeltaKey, precomputedDeltaGzip)
             }
             activeEncryptionKey = sessionEncryptionKey
             activeHmacKey = sessionHmacKey
@@ -226,8 +243,7 @@ class SovereignL2capServer @Inject constructor(
     }
 
     fun cachePayloadForGattFallback(key: String, bytes: ByteArray) = synchronized(lock) {
-        cachedPayloadKey = key
-        cachedPayloadBytes = bytes
+        storeCachedPayload(key, bytes)
     }
 
     suspend fun readChunkForGattFallback(
@@ -236,7 +252,7 @@ class SovereignL2capServer @Inject constructor(
         maxBytes: Int
     ): Result<Triple<ByteArray, Long, Boolean>> {
         val bytes = synchronized(lock) {
-            if (cachedPayloadKey == key && cachedPayloadBytes != null) cachedPayloadBytes else null
+            getCachedPayload(key)
         } ?: if (key.startsWith("audio:")) {
             val segId = key.removePrefix("audio:")
             val res = loadAudioClipWav(segId)
@@ -257,9 +273,7 @@ class SovereignL2capServer @Inject constructor(
     suspend fun loadAudioClipWav(segmentId: String): Result<ByteArray> = runCatching {
         val key = "audio:$segmentId"
         synchronized(lock) {
-            if (cachedPayloadKey == key && cachedPayloadBytes != null) {
-                return@runCatching cachedPayloadBytes!!
-            }
+            getCachedPayload(key)?.let { return@runCatching it }
         }
         val segment = syncedContentDao.getSegment(segmentId)
             ?: throw NoSuchElementException("Segment not found on Sovereign Vault")
@@ -272,8 +286,7 @@ class SovereignL2capServer @Inject constructor(
             segmentId = segment.segmentId
         )
         synchronized(lock) {
-            cachedPayloadKey = key
-            cachedPayloadBytes = wav
+            storeCachedPayload(key, wav)
         }
         wav
     }
@@ -363,22 +376,19 @@ class SovereignL2capServer @Inject constructor(
     ): ByteArray {
         val exactKey = "delta:$sinceRevision:${syncTier.name}:${targetSessionId.orEmpty()}"
         synchronized(lock) {
-            if (cachedPayloadKey == exactKey && cachedPayloadBytes != null) {
-                return cachedPayloadBytes!!
-            }
+            getCachedPayload(exactKey)?.let { return it }
             // If SovereignBleHostManager.handleSyncDelta just precomputed this revision with a specific tier, serve it cleanly.
             if (syncTier == SovereignSyncTier.FULL && targetSessionId == null &&
-                cachedPayloadKey?.startsWith("delta:$sinceRevision:") == true && cachedPayloadBytes != null
+                cachedDeltaKey?.startsWith("delta:$sinceRevision:") == true && cachedDeltaBytes != null
             ) {
-                return cachedPayloadBytes!!
+                return cachedDeltaBytes!!
             }
         }
         val bundle = syncExporter.exportDelta(sinceRevision, sinceTimestampMs, syncTier, targetSessionId)
         val plainBytes = json.encodeToString(bundle).toByteArray(Charsets.UTF_8)
         val gzipBytes = SovereignL2capFraming.gzipCompress(plainBytes)
         synchronized(lock) {
-            cachedPayloadKey = exactKey
-            cachedPayloadBytes = gzipBytes
+            storeCachedPayload(exactKey, gzipBytes)
         }
         return gzipBytes
     }

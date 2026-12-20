@@ -280,6 +280,46 @@ public struct VaultSettingsTab: View {
                     .foregroundStyle(SunboPalette.inkSecondary)
             }
 
+            Divider()
+
+            Toggle(isOn: $controller.autoLoadDownloadedModel) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Auto-Load Downloaded Model")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                    Text("Automatically load a present Vault model into RAM when Ask Sunbo needs it, with live loading progress.")
+                        .font(.caption)
+                        .foregroundStyle(SunboPalette.inkSecondary)
+                }
+            }
+            .tint(SunboPalette.linkBlue)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Reasoning / Thinking Mode")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(SunboPalette.inkSecondary)
+                HStack(spacing: 6) {
+                    ForEach(ThinkingModePreference.allCases) { mode in
+                        let selected = controller.thinkingModePreference == mode
+                        Button {
+                            controller.thinkingModePreference = mode
+                        } label: {
+                            Text(mode.shortLabel)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(selected ? .white : SunboPalette.inkSecondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 7)
+                                .background(selected ? SunboPalette.amber : SunboPalette.tonalPill)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                Text("Applied only to models that support thinking (e.g., Qwen3 1.7B, Gemma 4). Internal chain-of-thought is never exposed.")
+                    .font(.caption2)
+                    .foregroundStyle(SunboPalette.inkMuted)
+            }
+
             HStack(spacing: 8) {
                 NavigationLink {
                     VaultModelManagerView(controller: controller)
@@ -454,6 +494,25 @@ public struct VaultSettingsTab: View {
             Divider()
 
             Toggle(isOn: Binding(
+                get: { AppEnvironment.shared.privacyLockManager.lockFeatureFlagEnabled },
+                set: { AppEnvironment.shared.privacyLockManager.setLockFeatureFlag($0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("App Lock Feature Flag")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                    Text(AppEnvironment.shared.privacyLockManager.lockFeatureFlagEnabled
+                         ? "Enabled: Face ID & passcode lock rules are enforced."
+                         : "Disabled by default for fast access — toggle on anytime without rebuilding.")
+                        .font(.caption)
+                        .foregroundStyle(AppEnvironment.shared.privacyLockManager.lockFeatureFlagEnabled ? SunboPalette.emerald : SunboPalette.amber)
+                }
+            }
+            .tint(SunboPalette.emerald)
+
+            Divider()
+
+            Toggle(isOn: Binding(
                 get: { controller.keyBundle.isFaceIdLockEnabled },
                 set: { controller.updatePrivacyPreferences(faceIdLock: $0) }
             )) {
@@ -467,8 +526,9 @@ public struct VaultSettingsTab: View {
                 }
             }
             .tint(SunboPalette.emerald)
+            .disabled(!AppEnvironment.shared.privacyLockManager.lockFeatureFlagEnabled)
 
-            if controller.keyBundle.isFaceIdLockEnabled {
+            if AppEnvironment.shared.privacyLockManager.lockFeatureFlagEnabled && controller.keyBundle.isFaceIdLockEnabled {
                 HStack(spacing: 6) {
                     Text("Auto-Lock:")
                         .font(.caption.weight(.bold))
@@ -623,7 +683,7 @@ public struct VaultSettingsTab: View {
                     )
                     .overlay(alignment: .topLeading) {
                         if customPromptDraft.isEmpty {
-                            Text("e.g. Address me as Kumod, use crisp bullets, show INR amounts & owners first…")
+                            Text("e.g. Lead with a 1-sentence answer, use crisp bullets, show INR amounts & owners first…")
                                 .font(.caption)
                                 .foregroundStyle(SunboPalette.inkMuted)
                                 .padding(.horizontal, 13)
@@ -880,7 +940,8 @@ public struct VaultModelManagerView: View {
     private let tabs: [(id: String, label: String)] = [
         ("LLM", "LLM"),
         ("ASR", "ASR"),
-        ("EMBEDDINGS", "Emb")
+        ("EMBEDDINGS", "Emb"),
+        ("SPEAKER", "Speaker")
     ]
 
     private let tierOptions: [(id: String, label: String)] = [

@@ -61,6 +61,116 @@ public enum BleProtocolConstants {
     }
 }
 
+public struct DiscoveredVaultRecord: Sendable, Equatable, Identifiable {
+    public var id: String { stableId }
+    public let stableId: String
+    public let peripheralUuid: UUID
+    public let name: String
+    public let rssi: Int
+    public let deviceTagHex: String?
+    public let lastSeenMs: Int64
+
+    public init(
+        stableId: String,
+        peripheralUuid: UUID,
+        name: String,
+        rssi: Int,
+        deviceTagHex: String?,
+        lastSeenMs: Int64
+    ) {
+        self.stableId = stableId
+        self.peripheralUuid = peripheralUuid
+        self.name = name
+        self.rssi = rssi
+        self.deviceTagHex = deviceTagHex
+        self.lastSeenMs = lastSeenMs
+    }
+}
+
+/// Deduplicates CoreBluetooth Sovereign Vault discoveries across Android RPA MAC rotations
+/// and repeated advertising restarts by keying on the deterministic 8-byte `deviceTagHex`.
+public struct SovereignVaultDiscoveryDeduplicator: Sendable {
+    private static let genericFallbackName = "Sunbo Sovereign Vault"
+    private var recordsByStableId: [String: DiscoveredVaultRecord] = [:]
+
+    public init() {}
+
+    public mutating func removeAll() {
+        recordsByStableId.removeAll()
+    }
+
+    @discardableResult
+    public mutating func upsert(
+        peripheralUuid: UUID,
+        name: String,
+        rssi: Int,
+        deviceTagHex: String?,
+        nowMs: Int64
+    ) -> (replacedPeripheralUuid: UUID?, changedStructure: Bool) {
+        let normalizedTag = deviceTagHex?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .nilIfBlank
+        let stableId = normalizedTag ?? peripheralUuid.uuidString.lowercased()
+        let cleanedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let incomingIsGeneric = cleanedName.isEmpty || cleanedName.caseInsensitiveCompare(Self.genericFallbackName) == .orderedSame
+        let validRssi: Int? = (rssi != 127 && rssi < 20 && rssi > -120) ? rssi : nil
+
+        if let existing = recordsByStableId[stableId] {
+            let replacedUuid = (existing.peripheralUuid != peripheralUuid) ? existing.peripheralUuid : nil
+            let chosenName: String
+            if incomingIsGeneric {
+                chosenName = existing.name.isEmpty ? Self.genericFallbackName : existing.name
+            } else {
+                chosenName = cleanedName
+            }
+            let chosenRssi = validRssi ?? existing.rssi
+            let nameChanged = chosenName != existing.name
+            recordsByStableId[stableId] = DiscoveredVaultRecord(
+                stableId: stableId,
+                peripheralUuid: peripheralUuid,
+                name: chosenName,
+                rssi: chosenRssi,
+                deviceTagHex: normalizedTag ?? existing.deviceTagHex,
+                lastSeenMs: nowMs
+            )
+            return (replacedUuid, replacedUuid != nil || nameChanged)
+        } else {
+            let chosenName = cleanedName.isEmpty ? Self.genericFallbackName : cleanedName
+            recordsByStableId[stableId] = DiscoveredVaultRecord(
+                stableId: stableId,
+                peripheralUuid: peripheralUuid,
+                name: chosenName,
+                rssi: validRssi ?? -99,
+                deviceTagHex: normalizedTag,
+                lastSeenMs: nowMs
+            )
+            return (nil, true)
+        }
+    }
+
+    @discardableResult
+    public mutating func pruneStale(nowMs: Int64, maxAgeMs: Int64 = 15_000) -> [UUID] {
+        var removedUuids: [UUID] = []
+        for (key, rec) in recordsByStableId where nowMs - rec.lastSeenMs > maxAgeMs {
+            removedUuids.append(rec.peripheralUuid)
+            recordsByStableId.removeValue(forKey: key)
+        }
+        return removedUuids
+    }
+
+    public func sortedResults() -> [DiscoveredVaultRecord] {
+        recordsByStableId.values.sorted { lhs, rhs in
+            if lhs.rssi != rhs.rssi { return lhs.rssi > rhs.rssi }
+            return lhs.stableId < rhs.stableId
+        }
+    }
+}
+
+private extension String {
+    var nilIfBlank: String? { isEmpty ? nil : self }
+}
+
 public extension Data {
     func hexEncodedString() -> String {
         map { String(format: "%02x", $0) }.joined()

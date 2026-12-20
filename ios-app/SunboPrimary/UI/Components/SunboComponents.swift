@@ -237,8 +237,9 @@ public struct MetricTile: View {
     }
 }
 
-/// Renders structured Markdown headings, bullets, and inline styling cleanly in SwiftUI,
-/// plus optional clickable `[MM:SS]` / `[S#]` source citation pills.
+/// Renders structured Markdown headings, nested bullets, numbered lists, checkboxes,
+/// blockquotes, fenced code blocks (streaming-safe with Copy), GitHub pipe tables,
+/// horizontal rules, inline styling, and optional clickable `[MM:SS]` / `[S#]` citation pills.
 public struct MarkdownBlockText: View {
     public let text: String
     public var font: Font = .body
@@ -251,43 +252,11 @@ public struct MarkdownBlockText: View {
     }
 
     public var body: some View {
-        let citations = onCitationTap == nil ? [] : extractCitationTokens(from: text)
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                if trimmed.isEmpty {
-                    Spacer().frame(height: 2)
-                } else if trimmed.hasPrefix("### ") {
-                    Text(inlineAttributed(String(trimmed.dropFirst(4))))
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(SunboPalette.inkPrimary)
-                        .padding(.top, 4)
-                } else if trimmed.hasPrefix("## ") {
-                    Text(inlineAttributed(String(trimmed.dropFirst(3))))
-                        .font(.headline.weight(.bold))
-                        .foregroundStyle(SunboPalette.inkPrimary)
-                        .padding(.top, 6)
-                } else if trimmed.hasPrefix("# ") {
-                    Text(inlineAttributed(String(trimmed.dropFirst(2))))
-                        .font(.title3.weight(.bold))
-                        .foregroundStyle(SunboPalette.inkPrimary)
-                        .padding(.top, 6)
-                } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
-                    HStack(alignment: .top, spacing: 8) {
-                        Text("•")
-                            .font(font.weight(.bold))
-                            .foregroundStyle(SunboPalette.heroCoral)
-                        Text(inlineAttributed(String(trimmed.dropFirst(2))))
-                            .font(font)
-                            .foregroundStyle(SunboPalette.inkPrimary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                } else {
-                    Text(inlineAttributed(trimmed))
-                        .font(font)
-                        .foregroundStyle(SunboPalette.inkPrimary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+        let blocks = MarkdownBlockParser.parse(text)
+        let citations = onCitationTap == nil ? [] : MarkdownBlockParser.extractCitationTokens(from: text)
+        VStack(alignment: .leading, spacing: 7) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                blockView(block)
             }
             if let onCitationTap, !citations.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -313,8 +282,157 @@ public struct MarkdownBlockText: View {
         .textSelection(.enabled)
     }
 
-    private var lines: [String] {
-        text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+    @ViewBuilder
+    private func blockView(_ block: MarkdownBlock) -> some View {
+        switch block {
+        case .heading(let level, let body):
+            let headingFont: Font = switch level {
+            case 1: .title3.weight(.bold)
+            case 2: .headline.weight(.bold)
+            default: .subheadline.weight(.bold)
+            }
+            Text(inlineAttributed(body))
+                .font(headingFont)
+                .foregroundStyle(SunboPalette.inkPrimary)
+                .padding(.top, level <= 2 ? 5 : 3)
+                .fixedSize(horizontal: false, vertical: true)
+
+        case .bullet(let indent, let body):
+            HStack(alignment: .top, spacing: 8) {
+                Text(indent == 0 ? "•" : "◦")
+                    .font(font.weight(.bold))
+                    .foregroundStyle(indent == 0 ? SunboPalette.heroCoral : SunboPalette.linkBlue)
+                    .frame(width: 12, alignment: .center)
+                Text(inlineAttributed(body))
+                    .font(font)
+                    .foregroundStyle(SunboPalette.inkPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.leading, CGFloat(indent) * 14)
+
+        case .numbered(let index, let indent, let body):
+            HStack(alignment: .top, spacing: 8) {
+                Text("\(index).")
+                    .font(font.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(SunboPalette.linkBlue)
+                    .frame(minWidth: 20, alignment: .trailing)
+                Text(inlineAttributed(body))
+                    .font(font)
+                    .foregroundStyle(SunboPalette.inkPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.leading, CGFloat(indent) * 14)
+
+        case .checkbox(let checked, let indent, let body):
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(checked ? SunboPalette.emerald : SunboPalette.inkMuted)
+                    .padding(.top, 2)
+                Text(inlineAttributed(body))
+                    .font(font)
+                    .foregroundStyle(checked ? SunboPalette.inkMuted : SunboPalette.inkPrimary)
+                    .strikethrough(checked, color: SunboPalette.inkMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.leading, CGFloat(indent) * 14)
+
+        case .blockquote(let body):
+            Text(inlineAttributed(body))
+                .font(font)
+                .italic()
+                .foregroundStyle(SunboPalette.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.leading, 12)
+                .padding(.trailing, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(SunboPalette.surfaceMuted, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(SunboPalette.linkBlue)
+                        .frame(width: 3)
+                        .padding(.vertical, 4)
+                }
+
+        case .codeBlock(let language, let code):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text((language ?? "code").uppercased())
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundStyle(SunboPalette.inkMuted)
+                    Spacer()
+                    Button {
+                        SunboClipboard.copySensitive(code)
+                    } label: {
+                        Label("Copy", systemImage: "doc.on.doc")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(SunboPalette.linkBlue)
+                    }
+                    .buttonStyle(.plain)
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    Text(code)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: true, vertical: true)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(SunboPalette.surfaceMuted, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(SunboPalette.border, lineWidth: 1))
+
+        case .table(let headers, let rows):
+            ScrollView(.horizontal, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 0) {
+                        ForEach(Array(headers.enumerated()), id: \.offset) { colIdx, cell in
+                            Text(inlineAttributed(cell))
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(SunboPalette.inkPrimary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .frame(minWidth: 92, alignment: .leading)
+                                .background(SunboPalette.linkBlueSoft)
+                            if colIdx < headers.count - 1 {
+                                Divider().frame(height: 28)
+                            }
+                        }
+                    }
+                    ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
+                        Divider()
+                        HStack(spacing: 0) {
+                            ForEach(0..<max(headers.count, row.count), id: \.self) { colIdx in
+                                let value = colIdx < row.count ? row[colIdx] : ""
+                                Text(inlineAttributed(value))
+                                    .font(.caption)
+                                    .foregroundStyle(SunboPalette.inkPrimary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .frame(minWidth: 92, alignment: .leading)
+                                    .background(rowIdx % 2 == 0 ? SunboPalette.surface : SunboPalette.surfaceMuted.opacity(0.6))
+                                if colIdx < max(headers.count, row.count) - 1 {
+                                    Divider().frame(height: 26)
+                                }
+                            }
+                        }
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(SunboPalette.border, lineWidth: 1))
+            }
+
+        case .divider:
+            Divider().padding(.vertical, 2)
+
+        case .paragraph(let body):
+            Text(inlineAttributed(body))
+                .font(font)
+                .foregroundStyle(SunboPalette.inkPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private func inlineAttributed(_ raw: String) -> AttributedString {
@@ -322,22 +440,6 @@ public struct MarkdownBlockText: View {
             markdown: raw,
             options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         )) ?? AttributedString(raw)
-    }
-
-    private func extractCitationTokens(from raw: String) -> [String] {
-        let pattern = #"\[(S\d+|\d{1,2}:\d{2}(?::\d{2})?)\]"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
-        let ns = raw as NSString
-        var seen = Set<String>()
-        var out: [String] = []
-        for match in regex.matches(in: raw, range: NSRange(location: 0, length: ns.length)) {
-            let token = ns.substring(with: match.range(at: 1))
-            if seen.insert(token).inserted {
-                out.append(token)
-            }
-            if out.count >= 8 { break }
-        }
-        return out
     }
 }
 

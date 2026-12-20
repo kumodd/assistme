@@ -73,6 +73,16 @@ class HybridRetrievalRouterTest {
         assertEquals(ExecutiveQueryIntent.MEETING_RECALL, mtg.primaryIntent)
         assertTrue(mtg.latestMeetingQuery)
         assertTrue(RetrievalChannel.MEETING_SUMMARIES in mtg.channels)
+
+        // Exact iOS FAQ #1 and FAQ #3 strings must be classified as calendar/catalog meta queries
+        val faqClock = ExecutiveQueryClassifier.classify("What day, date, and time is it right now?", baseNowMs)
+        assertTrue("Expected iOS FAQ #1 to match calendar/catalog meta query", faqClock.isCalendarOrCatalogMetaQuery)
+
+        val faqListAll = ExecutiveQueryClassifier.classify(
+            "List all my meetings, voice journals, and notes from this week",
+            baseNowMs
+        )
+        assertTrue("Expected iOS FAQ #3 to match calendar/catalog meta query", faqListAll.isCalendarOrCatalogMetaQuery)
     }
 
     @Test
@@ -592,5 +602,48 @@ class HybridRetrievalRouterTest {
         assertTrue("Session userContext should be surfaced", res.sources.any { it.text.contains("Finalize enterprise tier pricing") })
         assertTrue("Chunk rolling summary must be surfaced", res.sources.any { it.text.contains("Pricing Alignment") })
         assertTrue("Both Rahul and Priya turns should be rendered", res.sources.any { it.text.contains("Rahul") && it.text.contains("Priya") })
+    }
+
+    @Test
+    fun `timeline markdown formatting instructions never trigger bogus entity constraint`() {
+        val prompts = listOf(
+            "Summarize key takeaways from all transcripts in crisp Markdown bullets with headings.",
+            "List all action items, owners, and deadlines from all transcripts as a Markdown checklist or table.",
+            "Separate confirmed decisions from tentative ideas in all transcripts.",
+            "Highlight risks, objections, and unresolved blockers mentioned in all transcripts.",
+            "Draft a concise follow-up email summarizing all transcripts and next steps."
+        )
+        val tr = TranscriptEntity(
+            transcriptId = "tr_1",
+            segmentId = "seg_1",
+            sessionId = "sess_1",
+            text = "We agreed to ship the iOS companion update Friday with Rahul owning QA.",
+            language = "en",
+            startTimeMs = baseNowMs - 60_000L,
+            endTimeMs = baseNowMs - 40_000L,
+            confidence = 0.95f,
+            speakerLabel = "Maya",
+            asrProvider = "Whisper Base",
+            createdAtMs = baseNowMs - 60_000L
+        )
+        val baseSnippet = com.personalai.primary.memory.GroundedSourceSnippet(
+            citationTag = "S1",
+            transcriptId = "tr_1",
+            text = tr.text,
+            timestampMs = tr.startTimeMs,
+            formattedTime = "Dec 20, 16:00",
+            sessionId = "sess_1"
+        )
+        val corpus = ExecutiveRetrievalCorpus(
+            nowMs = baseNowMs,
+            transcripts = listOf(tr),
+            baseRagSnippets = listOf(baseSnippet)
+        )
+        for (p in prompts) {
+            val classified = ExecutiveQueryClassifier.classify(p, baseNowMs)
+            assertTrue("Expected empty entityNameHints for: $p but got ${classified.entityNameHints}", classified.entityNameHints.isEmpty())
+            val res = ExecutiveHybridRetrievalLogic.retrieveAndFuse(classified, corpus, maxSources = 6)
+            assertTrue("Expected real transcript sources for: $p", res.sources.isNotEmpty())
+        }
     }
 }

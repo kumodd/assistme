@@ -2109,8 +2109,8 @@ class SovereignBleHostManager @Inject constructor(
     private fun buildDeviceInfo(): DeviceInfoPayload {
         val identity = credentialsStore.getOrCreateIdentity()
         val versionName = runCatching {
-            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.2.0"
-        }.getOrDefault("1.2.0")
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.2.2"
+        }.getOrDefault("1.2.2")
         return DeviceInfoPayload(
             deviceId = identity.serverDeviceId,
             deviceName = identity.serverDeviceName,

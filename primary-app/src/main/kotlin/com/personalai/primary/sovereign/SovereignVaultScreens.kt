@@ -118,6 +118,7 @@ import com.personalai.primary.ai.contracts.EmbeddingBackendId
 import com.personalai.primary.ai.models.LocalModelScanner
 import com.personalai.primary.ai.models.LocalModelStatus
 import com.personalai.primary.ai.models.ModelCategory as AiModelCategory
+import com.personalai.primary.BuildConfig
 import com.personalai.primary.ai.runtime.AiRuntimeInstallState
 import com.personalai.primary.speaker.SpeakerEmbeddingService
 import com.personalai.primary.asr.AsrLanguageMode
@@ -3463,15 +3464,17 @@ private fun SovereignSettingsTab(
 
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 SoftPillButton(text = "Privacy & Security", icon = Icons.Default.Lock, compact = true, containerColor = SecondMindColors.BlueSoftContainer, contentColor = SecondMindColors.CyanAccent, onClick = onOpenPrivacySecurity)
-                SoftPillButton(
-                    text = if (uiState.permissions.isBatteryOptimizationIgnored) "Battery Unrestricted" else "Battery Exemption",
-                    icon = Icons.Default.BatteryChargingFull,
-                    compact = true,
-                    containerColor = SecondMindColors.CardElevated,
-                    contentColor = SecondMindColors.PrimaryInk,
-                    onClick = onOpenBatterySettings
-                )
-                SoftPillButton(text = "App Info", compact = true, containerColor = SecondMindColors.CardElevated, contentColor = SecondMindColors.PrimaryInk, onClick = onOpenAppSettings)
+                if (KioskPolicyRules.canLaunchExternalIntent(kioskRestrictions)) {
+                    SoftPillButton(
+                        text = if (uiState.permissions.isBatteryOptimizationIgnored) "Battery Unrestricted" else "Battery Exemption",
+                        icon = Icons.Default.BatteryChargingFull,
+                        compact = true,
+                        containerColor = SecondMindColors.CardElevated,
+                        contentColor = SecondMindColors.PrimaryInk,
+                        onClick = onOpenBatterySettings
+                    )
+                    SoftPillButton(text = "App Info", compact = true, containerColor = SecondMindColors.CardElevated, contentColor = SecondMindColors.PrimaryInk, onClick = onOpenAppSettings)
+                }
             }
         }
 
@@ -3482,32 +3485,58 @@ private fun SovereignSettingsTab(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                VaultSectionHeader("Device Role & Data Wipe", subtitle = "Current role: Sovereign Vault", modifier = Modifier.weight(1f))
-                SoftPillButton(
-                    text = "Switch Role",
-                    compact = true,
-                    containerColor = SecondMindColors.CardElevated,
-                    contentColor = SecondMindColors.PrimaryInk,
-                    onClick = { confirmSwitchRole = true }
+                VaultSectionHeader(
+                    if (KioskPolicyRules.canSwitchRole(kioskRestrictions)) "Device Role & Data Wipe" else "Device Role",
+                    subtitle = if (KioskPolicyRules.canSwitchRole(kioskRestrictions)) {
+                        "Current role: Sovereign Vault"
+                    } else {
+                        "Locked to Sovereign Vault by kiosk policy"
+                    },
+                    modifier = Modifier.weight(1f)
                 )
+                if (KioskPolicyRules.canSwitchRole(kioskRestrictions)) {
+                    SoftPillButton(
+                        text = "Switch Role",
+                        compact = true,
+                        containerColor = SecondMindColors.CardElevated,
+                        contentColor = SecondMindColors.PrimaryInk,
+                        onClick = { confirmSwitchRole = true }
+                    )
+                }
             }
-            Button(
-                onClick = onRequestPanicWipe,
-                shape = RoundedCornerShape(50),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = SecondMindColors.HeroCoralSoft,
-                    contentColor = SecondMindColors.CoralAlert
-                ),
-                elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Icon(Icons.Default.DeleteForever, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Delete All Local Data (Panic Wipe)", fontWeight = FontWeight.SemiBold)
+            if (KioskPolicyRules.canPerformDestructiveAction(kioskRestrictions)) {
+                Button(
+                    onClick = onRequestPanicWipe,
+                    shape = RoundedCornerShape(50),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SecondMindColors.HeroCoralSoft,
+                        contentColor = SecondMindColors.CoralAlert
+                    ),
+                    elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.DeleteForever, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Delete All Local Data (Panic Wipe)", fontWeight = FontWeight.SemiBold)
+                }
             }
         }
 
-        Spacer(Modifier.height(16.dp))
+        // Hidden 7-tap entry (within 4 seconds) to open Sunbo Kiosk DPC PIN-protected admin console.
+        Text(
+            text = "Sunbo Vault v${BuildConfig.VERSION_NAME} • ${if (kioskRestrictions.kioskModeEnabled) "Managed Kiosk" else "Standalone"} • On-Device Only",
+            style = MaterialTheme.typography.labelSmall,
+            color = SecondMindColors.MutedText,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(
+                    indication = null,
+                    interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                    onClick = onAdminGestureTap
+                )
+                .padding(top = 8.dp, bottom = 24.dp)
+        )
     }
 
     if (confirmUnpairRemote) {

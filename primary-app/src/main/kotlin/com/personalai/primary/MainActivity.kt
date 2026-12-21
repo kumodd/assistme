@@ -315,7 +315,10 @@ class MainActivity : FragmentActivity() {
                                         isVaultLocked = true
                                         lockError = null
                                     }
-                                }
+                                },
+                                kioskRestrictions = kioskRestrictions,
+                                onAdminGestureTap = { kioskAdminBridge.onVersionLabelTap(this@MainActivity) },
+                                onForegroundResumeKiosk = { kioskLifecycleCoordinator.onSovereignForegroundResume() }
                             )
                         }
                     }
@@ -973,7 +976,9 @@ private fun SovereignVaultHost(
         onBookmarkActiveMoment = viewModel::addActiveBookmark,
         onInstallAiRuntime = viewModel::installAiRuntime,
         onCancelAiRuntimeInstall = viewModel::cancelAiRuntimeInstall,
-        onConfirmAiRuntimeInstall = viewModel::launchAiRuntimeConfirmation
+        onConfirmAiRuntimeInstall = viewModel::launchAiRuntimeConfirmation,
+        kioskRestrictions = kioskRestrictions,
+        onAdminGestureTap = onAdminGestureTap
     )
 }
 

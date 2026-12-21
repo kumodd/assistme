@@ -20,9 +20,13 @@ dependencyResolutionManagement {
     }
 }
 
+val usePlayDynamicAiRuntime = providers.gradleProperty("usePlayDynamicAiRuntime").orNull?.toBoolean() == true
+
 rootProject.name = "PersonalAiMemory"
 include(":shared-protocol")
 include(":recorder-app")
 include(":primary-app")
-include(":ai_runtime")
+if (usePlayDynamicAiRuntime) {
+    include(":ai_runtime")
+}
 include(":kiosk-dpc")

@@ -17,6 +17,7 @@ val keystoreProps = Properties().apply {
 
 val enableAbiSplits = project.findProperty("enableAbiSplits")?.toString()?.toBoolean() == true
 val enableVaultLockOverride = project.findProperty("enableVaultLock")?.toString()?.toBooleanStrictOrNull()
+val usePlayDynamicAiRuntime = project.findProperty("usePlayDynamicAiRuntime")?.toString()?.toBoolean() == true
 
 android {
     namespace = "com.personalai.primary"
@@ -32,7 +33,16 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
-    dynamicFeatures += setOf(":ai_runtime")
+    if (usePlayDynamicAiRuntime) {
+        dynamicFeatures += setOf(":ai_runtime")
+    } else {
+        sourceSets {
+            getByName("main") {
+                kotlin.directories.add("../ai_runtime/src/main/kotlin")
+                assets.directories.add("../ai_runtime/src/main/assets")
+            }
+        }
+    }
 
     dependenciesInfo {
         includeInApk = false
@@ -186,6 +196,12 @@ dependencies {
     implementation(libs.commons.compress)
     implementation(libs.play.feature.delivery)
     implementation(libs.play.feature.delivery.ktx)
+    if (!usePlayDynamicAiRuntime) {
+        implementation(libs.litertlm.android)
+        implementation(libs.onnxruntime.android)
+        implementation(libs.whisper.android)
+        implementation(fileTree(mapOf("dir" to "../ai_runtime/libs", "include" to listOf("*.aar"))))
+    }
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

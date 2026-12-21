@@ -1,5 +1,6 @@
 package com.personalai.primary.kiosk
 
+import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -37,18 +38,28 @@ class KioskAdminBridge @Inject constructor(
 ) {
     private val detector = HiddenAdminGestureDetector()
 
-    fun onVersionLabelTap(nowMs: Long = System.currentTimeMillis()): Boolean {
+    fun onVersionLabelTap(
+        activity: Activity? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
         if (!detector.onTap(nowMs)) return false
-        return openAdminMaintenanceConsole()
+        return openAdminMaintenanceConsole(activity)
     }
 
-    fun openAdminMaintenanceConsole(): Boolean {
+    fun openAdminMaintenanceConsole(activity: Activity? = null): Boolean {
         val intent = Intent(ACTION_OPEN_ADMIN_MAINTENANCE).apply {
             component = ComponentName(DPC_PACKAGE, DPC_ADMIN_ACTIVITY)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            if (activity == null) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
         }
         return runCatching {
-            context.startActivity(intent)
+            if (activity != null) {
+                activity.startActivity(intent)
+            } else {
+                context.startActivity(intent)
+            }
             true
         }.onFailure { err ->
             Log.w(TAG, "DPC Admin console unavailable: ${err.message}")

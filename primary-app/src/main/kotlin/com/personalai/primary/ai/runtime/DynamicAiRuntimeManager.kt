@@ -259,6 +259,8 @@ class DynamicAiRuntimeManager @Inject constructor(
             "Insufficient free storage to install the Local AI Engine (~60 MB unpacked needed)."
         SplitInstallErrorCode.ACTIVE_SESSIONS_LIMIT_EXCEEDED ->
             "Another Play Store install is currently in progress. Retry in a moment."
+        SplitInstallErrorCode.APP_NOT_OWNED ->
+            "Play Feature Delivery requires installing from Google Play. For sideloaded or kiosk APKs, install the standalone bundled APK (built without -PusePlayDynamicAiRuntime=true)."
         SplitInstallErrorCode.MODULE_UNAVAILABLE ->
             "Local AI Engine pack is not yet published for this build signature. Upload to Play Internal Testing or use the universal APK."
         else -> rawMessage?.takeIf { it.isNotBlank() }

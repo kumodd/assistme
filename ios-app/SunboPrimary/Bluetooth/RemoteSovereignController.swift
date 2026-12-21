@@ -90,6 +90,7 @@ public struct PendingModelReadinessRequest: Identifiable, Sendable, Equatable {
     public let decision: ModelReadinessDecision
     public var isWaitingForDownload: Bool = false
     public let isTimelineAsk: Bool
+    public let isGeneralChat: Bool
 
     public init(
         id: String = UUID().uuidString.lowercased(),
@@ -98,7 +99,8 @@ public struct PendingModelReadinessRequest: Identifiable, Sendable, Equatable {
         extraInstruction: String?,
         decision: ModelReadinessDecision,
         isWaitingForDownload: Bool = false,
-        isTimelineAsk: Bool = false
+        isTimelineAsk: Bool = false,
+        isGeneralChat: Bool = false
     ) {
         self.id = id
         self.sessionId = sessionId
@@ -107,6 +109,7 @@ public struct PendingModelReadinessRequest: Identifiable, Sendable, Equatable {
         self.decision = decision
         self.isWaitingForDownload = isWaitingForDownload
         self.isTimelineAsk = isTimelineAsk
+        self.isGeneralChat = isGeneralChat
     }
 }
 
@@ -275,6 +278,7 @@ public final class RemoteSovereignController {
     // Model Station
     public private(set) var isTextModelLoaded: Bool = false
     public private(set) var loadedTextModelId: String? = nil
+    public var autoLoadAllModelsOnVault: Bool = false
     public var isLoadingAllModels: Bool = false
     public var loadingAllProgressLabel: String?
     public var modelStation: VaultModelStationSummary? {
@@ -289,7 +293,7 @@ public final class RemoteSovereignController {
         didSet { UserDefaults.standard.set(thinkingModePreference.rawValue, forKey: "sunbo.companion.thinkingMode") }
     }
     private var pendingDownloadWatchModelId: String?
-    private var pendingAskRetryArgs: (sessionId: String?, question: String, extraInstruction: String?, isTimelineAsk: Bool)?
+    private var pendingAskRetryArgs: (sessionId: String?, question: String, extraInstruction: String?, isTimelineAsk: Bool, isGeneralChat: Bool)?
     private var receivedStreamEventForActiveAsk: Bool = false
 
     // Progressive Sync & Resilience
@@ -440,6 +444,17 @@ public final class RemoteSovereignController {
             stateName == "PAUSED_STANDBY" ||
             stateName == "AUDIO_SILENCED" ||
             stateName == "PLAYBACK_GATED"
+    }
+
+    /// True when native macOS ScreenCaptureKit Meeting Mode capture is active locally.
+    public var isLocalMacMeetingActive: Bool = false
+
+    /// Timestamp when the most recent native macOS Meeting capture stopped (used to ignore teardown residue).
+    public var lastLocalMacMeetingEndedAt: Date? = nil
+
+    /// True when either native macOS Meeting capture or Sovereign Vault Meeting capture is active.
+    public var isAnyMeetingCaptureOngoing: Bool {
+        isLocalMacMeetingActive || isAndroidMeetingCaptureOngoing
     }
 
     /// True strictly when Sovereign Vault is actively capturing a Meeting (not paused/standby or ambient).
@@ -759,6 +774,8 @@ public final class RemoteSovereignController {
                 title: title,
                 userContext: userContext
             )
+        case .macos:
+            break
         }
     }
 
@@ -1046,6 +1063,11 @@ public final class RemoteSovereignController {
         generalAttachedDocuments = []
         if activeAskIsGeneralChat {
             stopAskAi()
+            askPartialInterrupted = false
+            liveAskActivity = .idle
+        } else if !isAskingRemote {
+            askPartialInterrupted = false
+            liveAskActivity = .idle
         }
         showNotice("Started a fresh General & Docs chat.")
     }
@@ -1075,6 +1097,16 @@ public final class RemoteSovereignController {
         }
     }
 
+    public func attachGeneralPastedText(title: String, text: String) {
+        guard let doc = AttachedDocumentExtractor.fromPastedText(title: title, text: text) else {
+            showNotice("Paste some text first to attach it.")
+            return
+        }
+        generalAttachedDocuments.removeAll { $0.fileName == doc.fileName && $0.byteSize == doc.byteSize }
+        generalAttachedDocuments.append(doc)
+        showNotice("Attached \"\(doc.fileName)\" locally (zero cloud upload).")
+    }
+
     public func removeGeneralDocument(id: String) {
         generalAttachedDocuments.removeAll { $0.id == id }
     }
@@ -1083,46 +1115,58 @@ public final class RemoteSovereignController {
         generalAttachedDocuments = []
     }
 
-    public func loadAllDownloadedModelsTextFirst() {
-        guard isReady, !isLoadingAllModels else { return }
-        guard let station = modelStation else {
-            Task { await refreshRemoteModelsState() }
+    public func setVaultAutoLoadAllModels(_ enabled: Bool) {
+        guard isReady else {
+            showNotice("Connect to Sovereign Vault to update Auto-Load All Models.")
             return
         }
-        let queue = station.unloadedDownloadedModelsTextFirst
-        guard !queue.isEmpty else {
-            if station.allCoreLoaded {
-                showNotice("All core models are already loaded.")
-            } else {
-                showNotice("Download missing models first to load all.")
-            }
+        autoLoadAllModelsOnVault = enabled
+        sendModelAction(
+            SovereignModelActionRequestPayload(
+                action: .setAutoLoadAllModels,
+                value: enabled ? "true" : "false"
+            ),
+            busyId: "auto_load_all",
+            timeoutSeconds: 20
+        )
+    }
+
+    public func loadAllDownloadedModelsTextFirst() {
+        guard isReady, !isLoadingAllModels else { return }
+        if let station = modelStation, station.allCoreLoaded {
+            showNotice("All core models are already loaded.")
             return
         }
         isLoadingAllModels = true
+        loadingAllProgressLabel = "Loading all models…"
         Task {
             defer {
                 isLoadingAllModels = false
                 loadingAllProgressLabel = nil
             }
-            var loadedCount = 0
-            for (idx, model) in queue.enumerated() {
-                let roleName: String
-                switch model.categoryName.uppercased() {
-                case "LLM": roleName = "Text"
-                case "ASR": roleName = "Speech"
-                default: roleName = "Search"
-                }
-                loadingAllProgressLabel = "Loading \(roleName) (\(idx + 1)/\(queue.count))…"
-                let (ok, err) = await loadRemoteModelAndAwait(model.modelId, categoryName: model.categoryName)
-                if ok {
-                    loadedCount += 1
-                } else {
-                    showNotice(err ?? "Stopped loading at \(model.displayName).")
-                    break
-                }
+            let req = SovereignModelActionRequestPayload(action: .loadAllModels)
+            guard let payloadJson = encodeJson(req) else {
+                showNotice("Failed encoding Load All command.")
+                return
             }
-            if loadedCount == queue.count {
-                showNotice("Loaded \(loadedCount) model\(loadedCount == 1 ? "" : "s") (Text first).")
+            let ack = await bleManager.sendSovereignCommand(
+                type: .svManageModel,
+                payloadJson: payloadJson,
+                timeoutSeconds: 180,
+                retries: 0
+            )
+            if let dataJson = ack?.dataJson,
+               let updated = try? JSONDecoder().decode(SovereignModelsStatePayload.self, from: Data(dataJson.utf8)) {
+                modelsState = updated
+                syncLoadedModelFlagsFromModelsState(updated)
+            }
+            await refreshLiveStatus()
+            if let msg = ack?.message.nilIfEmpty {
+                showNotice(msg)
+            } else if ack?.success == true {
+                showNotice("Loaded all installed Vault models.")
+            } else {
+                showNotice("Could not load all Vault models.")
             }
         }
     }
@@ -1143,7 +1187,7 @@ public final class RemoteSovereignController {
 
         activeAskIsTimeline = false
         activeAskIsGeneralChat = true
-        pendingAskRetryArgs = (sessionId: nil, question: q, extraInstruction: nil, isTimelineAsk: false)
+        pendingAskRetryArgs = (sessionId: nil, question: q, extraInstruction: nil, isTimelineAsk: false, isGeneralChat: true)
         streamingAskText = ""
         askPartialInterrupted = false
         isAskingRemote = true
@@ -1248,7 +1292,8 @@ public final class RemoteSovereignController {
                     extraInstruction: nil,
                     decision: decision,
                     isWaitingForDownload: true,
-                    isTimelineAsk: false
+                    isTimelineAsk: false,
+                    isGeneralChat: true
                 )
             case .notDownloaded:
                 isAskingRemote = false
@@ -1260,7 +1305,8 @@ public final class RemoteSovereignController {
                     question: q,
                     extraInstruction: nil,
                     decision: decision,
-                    isTimelineAsk: false
+                    isTimelineAsk: false,
+                    isGeneralChat: true
                 )
             case .offline(_, let reason):
                 isAskingRemote = false
@@ -1324,7 +1370,7 @@ public final class RemoteSovereignController {
             return
         }
 
-        pendingAskRetryArgs = (sessionId: sessionId, question: q, extraInstruction: extraInstruction, isTimelineAsk: isTimeline)
+        pendingAskRetryArgs = (sessionId: sessionId, question: q, extraInstruction: extraInstruction, isTimelineAsk: isTimeline, isGeneralChat: false)
         streamingAskText = ""
         askPartialInterrupted = false
         isAskingRemote = true
@@ -1466,13 +1512,15 @@ public final class RemoteSovereignController {
     public func confirmLoadModelForPendingAsk(_ request: PendingModelReadinessRequest, model: RemoteModelItemDto) {
         pendingModelReadiness = nil
         activeAskIsTimeline = request.isTimelineAsk
+        activeAskIsGeneralChat = request.isGeneralChat
         isAskingRemote = true
         Task {
             await loadModelAndContinueAsk(
                 model: model,
                 sessionId: request.sessionId,
                 question: request.question,
-                extraInstruction: request.extraInstruction
+                extraInstruction: request.extraInstruction,
+                isGeneralChat: request.isGeneralChat
             )
         }
     }
@@ -1497,6 +1545,10 @@ public final class RemoteSovereignController {
         if !isReady {
             connectNow()
             showNotice("Reconnecting to Sovereign Vault — tap Retry once linked.")
+            return
+        }
+        if last.isGeneralChat {
+            askGeneralQuestion(last.question)
             return
         }
         askSessionQuestion(
@@ -1535,7 +1587,8 @@ public final class RemoteSovereignController {
         model: RemoteModelItemDto,
         sessionId: String?,
         question: String,
-        extraInstruction: String?
+        extraInstruction: String?,
+        isGeneralChat: Bool = false
     ) async {
         askStageLabel = "Loading \(model.displayName)…"
         liveAskActivity = LiveAskActivityState(
@@ -1547,15 +1600,29 @@ public final class RemoteSovereignController {
         let (ok, err) = await loadRemoteModelAndAwait(model.modelId, categoryName: model.categoryName)
         if ok {
             let loadedModel = modelsState?.models.first(where: { $0.modelId == model.modelId }) ?? model
-            await dispatchAskQuestionOverBle(
-                sessionId: sessionId,
-                question: question,
-                extraInstruction: extraInstruction,
-                selectedModel: loadedModel
-            )
+            if isGeneralChat {
+                activeAskIsGeneralChat = true
+                let docsContext = AttachedDocumentExtractor.buildCombinedContext(from: generalAttachedDocuments)
+                await dispatchAskQuestionOverBle(
+                    sessionId: nil,
+                    question: question,
+                    extraInstruction: nil,
+                    selectedModel: loadedModel,
+                    generalChatMode: true,
+                    attachedDocumentsContext: docsContext
+                )
+            } else {
+                await dispatchAskQuestionOverBle(
+                    sessionId: sessionId,
+                    question: question,
+                    extraInstruction: extraInstruction,
+                    selectedModel: loadedModel
+                )
+            }
         } else {
             isAskingRemote = false
             askStageLabel = nil
+            activeAskIsGeneralChat = false
             liveAskActivity = LiveAskActivityState(
                 phase: .failed,
                 detail: "Model load failed",
@@ -1564,15 +1631,16 @@ public final class RemoteSovereignController {
                 errorMessage: err ?? "Could not load \(model.displayName)."
             )
             pendingModelReadiness = PendingModelReadinessRequest(
-                sessionId: sessionId,
+                sessionId: isGeneralChat ? nil : sessionId,
                 question: question,
-                extraInstruction: extraInstruction,
+                extraInstruction: isGeneralChat ? nil : extraInstruction,
                 decision: .downloadedNotLoaded(
                     model: model,
                     taskProfile: AskTaskProfile.classify(prompt: question),
                     rationale: "\(model.displayName) is downloaded, but loading failed. Free RAM or try another model.",
                     loadError: err
-                )
+                ),
+                isGeneralChat: isGeneralChat
             )
         }
     }
@@ -2691,6 +2759,7 @@ public final class RemoteSovereignController {
         })
         isTextModelLoaded = (loadedLlm != nil)
         loadedTextModelId = loadedLlm?.modelId
+        autoLoadAllModelsOnVault = state.autoLoadAllModels
     }
 
     private func syncLoadedModelFlagsFromLiveStatus(_ status: SovereignLiveStatusPayload) {
@@ -2754,6 +2823,7 @@ public final class RemoteSovereignController {
                 activeEmbeddingBackendId: current.activeEmbeddingBackendId,
                 hasHfToken: current.hasHfToken,
                 activeDownloadCount: current.activeDownloadCount,
+                autoLoadAllModels: current.autoLoadAllModels,
                 models: patchedModels,
                 timestampMs: current.timestampMs
             )
@@ -3094,13 +3164,15 @@ public final class RemoteSovereignController {
             if let req = pendingModelReadiness, req.isWaitingForDownload {
                 pendingModelReadiness = nil
                 activeAskIsTimeline = req.isTimelineAsk
+                activeAskIsGeneralChat = req.isGeneralChat
                 isAskingRemote = true
                 Task {
                     await loadModelAndContinueAsk(
                         model: model,
                         sessionId: req.sessionId,
                         question: req.question,
-                        extraInstruction: req.extraInstruction
+                        extraInstruction: req.extraInstruction,
+                        isGeneralChat: req.isGeneralChat
                     )
                 }
             }

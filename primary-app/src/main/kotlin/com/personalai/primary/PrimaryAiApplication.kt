@@ -51,6 +51,9 @@ class PrimaryAiApplication : Application() {
                 val settings = settingsRepo.getSettings()
                 RollingBatchExtractionWorker.schedule(this@PrimaryAiApplication, settings.rollingBatchIntervalMinutes)
                 deviceTierManager.refreshTelemetry()
+                if (settings.autoLoadAllModels) {
+                    deviceTierManager.triggerAutoLoadAllAsync("App startup")
+                }
                 when (settingsRepo.getDeviceRole()) {
                     AppDeviceRole.PRIMARY -> {
                         audioRetentionManager.enforceRetentionPolicy()

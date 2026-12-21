@@ -42,34 +42,27 @@ class SovereignL2capServer @Inject constructor(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Any()
 
-    private var serverSocket: BluetoothServerSocket? = null
-    private var acceptJob: Job? = null
-    private var activeEncryptionKey: ByteArray? = null
-    private var activeHmacKey: ByteArray? = null
-    private var activeSessionContext: ByteArray = ByteArray(0)
-    private var activeRequireAuth: Boolean = true
+    private data class CompanionChannelSlot(
+        val companionKey: String,
+        val encryptionKey: ByteArray,
+        val hmacKey: ByteArray?,
+        val sessionContext: ByteArray,
+        val requireAuth: Boolean,
+        val serverSocket: BluetoothServerSocket,
+        var acceptJob: Job? = null
+    )
 
-    private var cachedDeltaKey: String? = null
-    private var cachedDeltaBytes: ByteArray? = null
-    private var cachedAudioKey: String? = null
-    private var cachedAudioBytes: ByteArray? = null
+    private val companionChannels = LinkedHashMap<String, CompanionChannelSlot>()
 
-    private fun storeCachedPayload(key: String, bytes: ByteArray) {
-        if (key.startsWith("delta:")) {
-            cachedDeltaKey = key
-            cachedDeltaBytes = bytes
-        } else {
-            cachedAudioKey = key
-            cachedAudioBytes = bytes
-        }
+    private val fallbackCache = object : LinkedHashMap<String, ByteArray>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean = size > 8
     }
 
-    private fun getCachedPayload(key: String): ByteArray? =
-        if (key.startsWith("delta:")) {
-            if (cachedDeltaKey == key) cachedDeltaBytes else null
-        } else {
-            if (cachedAudioKey == key) cachedAudioBytes else null
-        }
+    private fun storeCachedPayload(key: String, bytes: ByteArray) {
+        fallbackCache[key] = bytes
+    }
+
+    private fun getCachedPayload(key: String): ByteArray? = fallbackCache[key]
 
     /**
      * Opens (or reuses) a persistent session L2CAP CoC server socket so concurrent delta sync,
@@ -83,87 +76,99 @@ class SovereignL2capServer @Inject constructor(
         sessionContext: ByteArray = ByteArray(0),
         requireAuth: Boolean = sessionHmacKey != null,
         precomputedDeltaKey: String? = null,
-        precomputedDeltaGzip: ByteArray? = null
+        precomputedDeltaGzip: ByteArray? = null,
+        companionKey: String = "default"
     ): Int? {
+        val encKeyCopy = sessionEncryptionKey.copyOf()
+        val hmacKeyCopy = sessionHmacKey?.copyOf()
+        val ctxCopy = sessionContext.copyOf()
+        var staleSlotToClose: CompanionChannelSlot? = null
+
         synchronized(lock) {
             if (precomputedDeltaKey != null && precomputedDeltaGzip != null) {
                 storeCachedPayload(precomputedDeltaKey, precomputedDeltaGzip)
             }
-            val keysChanged = activeEncryptionKey?.contentEquals(sessionEncryptionKey) != true ||
-                !(activeHmacKey ?: ByteArray(0)).contentEquals(sessionHmacKey ?: ByteArray(0)) ||
-                !activeSessionContext.contentEquals(sessionContext)
-            activeEncryptionKey = sessionEncryptionKey
-            activeHmacKey = sessionHmacKey
-            activeSessionContext = sessionContext
-            activeRequireAuth = requireAuth
-
-            val existing = serverSocket
-            if (existing != null && !keysChanged && acceptJob?.isActive == true) {
-                return existing.psm
+            val existing = companionChannels[companionKey]
+            if (existing != null) {
+                val keysChanged = !existing.encryptionKey.contentEquals(encKeyCopy) ||
+                    !(existing.hmacKey ?: ByteArray(0)).contentEquals(hmacKeyCopy ?: ByteArray(0)) ||
+                    !existing.sessionContext.contentEquals(ctxCopy) ||
+                    existing.requireAuth != requireAuth
+                if (!keysChanged && existing.acceptJob?.isActive == true) {
+                    return existing.serverSocket.psm
+                }
+                companionChannels.remove(companionKey)
+                staleSlotToClose = existing
             }
         }
 
-        closeChannel()
-        synchronized(lock) {
-            if (precomputedDeltaKey != null && precomputedDeltaGzip != null) {
-                storeCachedPayload(precomputedDeltaKey, precomputedDeltaGzip)
-            }
-            activeEncryptionKey = sessionEncryptionKey
-            activeHmacKey = sessionHmacKey
-            activeSessionContext = sessionContext
-            activeRequireAuth = requireAuth
+        staleSlotToClose?.let { stale ->
+            stale.acceptJob?.cancel()
+            runCatching { stale.serverSocket.close() }
         }
+
         val socket = runCatching { adapter.listenUsingInsecureL2capChannel() }
             .onFailure { Log.w(TAG, "listenUsingInsecureL2capChannel failed: ${it.message}") }
             .getOrNull() ?: return null
         val psm = socket.psm
-        Log.d(TAG, "Opened Sovereign L2CAP CoC server on PSM=$psm (requireAuth=$requireAuth)")
-        synchronized(lock) {
+        val slot = CompanionChannelSlot(
+            companionKey = companionKey,
+            encryptionKey = encKeyCopy,
+            hmacKey = hmacKeyCopy,
+            sessionContext = ctxCopy,
+            requireAuth = requireAuth,
             serverSocket = socket
+        )
+        Log.d(TAG, "Opened Sovereign L2CAP CoC server on PSM=$psm for companion=$companionKey (requireAuth=$requireAuth)")
+
+        synchronized(lock) {
+            companionChannels[companionKey]?.let { raced ->
+                raced.acceptJob?.cancel()
+                runCatching { raced.serverSocket.close() }
+            }
+            companionChannels[companionKey] = slot
         }
 
-        acceptJob = scope.launch {
+        val job = scope.launch {
             try {
                 while (isActive) {
                     val clientSocket = try {
                         socket.accept(60_000)
                     } catch (e: Throwable) {
-                        if (!isActive || synchronized(lock) { serverSocket !== socket }) break
+                        if (!isActive || synchronized(lock) { companionChannels[companionKey] !== slot }) break
                         val msg = e.message.orEmpty()
                         // BluetoothServerSocket.accept(timeout) throws IOException on idle accept timeout; keep listening while socket stays open.
                         if (msg.contains("timeout", ignoreCase = true) || msg.contains("Try again", ignoreCase = true)) {
                             continue
                         }
-                        Log.w(TAG, "Sovereign L2CAP accept loop stopped: $msg")
+                        Log.w(TAG, "Sovereign L2CAP accept loop stopped for $companionKey: $msg")
                         break
                     }
                     scope.launch {
-                        serveClientSocket(clientSocket)
+                        serveClientSocket(clientSocket, slot)
                     }
                 }
             } finally {
                 synchronized(lock) {
-                    if (serverSocket === socket) {
-                        runCatching { serverSocket?.close() }
-                        serverSocket = null
+                    if (companionChannels[companionKey] === slot) {
+                        companionChannels.remove(companionKey)
                     }
                 }
+                runCatching { socket.close() }
             }
         }
+        slot.acceptJob = job
         return psm
     }
 
-    private suspend fun serveClientSocket(clientSocket: android.bluetooth.BluetoothSocket) {
-        val (encKey, hmacKey, sessCtx, reqAuth) = synchronized(lock) {
-            listOf(activeEncryptionKey, activeHmacKey, activeSessionContext, activeRequireAuth)
-        }
-        val sessionEncryptionKey = (encKey as? ByteArray) ?: run {
-            runCatching { clientSocket.close() }
-            return
-        }
-        val sessionHmacKey = hmacKey as? ByteArray
-        val sessionContext = (sessCtx as? ByteArray) ?: ByteArray(0)
-        val requireAuth = (reqAuth as? Boolean) ?: true
+    private suspend fun serveClientSocket(
+        clientSocket: android.bluetooth.BluetoothSocket,
+        slot: CompanionChannelSlot
+    ) {
+        val sessionEncryptionKey = slot.encryptionKey
+        val sessionHmacKey = slot.hmacKey
+        val sessionContext = slot.sessionContext
+        val requireAuth = slot.requireAuth
 
         try {
             clientSocket.use { sock ->
@@ -300,8 +305,10 @@ class SovereignL2capServer @Inject constructor(
         val meta = ingestionCoordinator.getPendingSegmentMeta(req.segmentId)
         val conv = executiveDao.getConversationSession(req.sessionId)
         val resolvedModeName = meta?.captureModeName ?: conv?.captureMode?.name
-        if (resolvedModeName != null && !CaptureModePolicy.canIphoneCapture(resolvedModeName)) {
-            Log.w(TAG, "Rejected L2CAP push for non-iPhone mode=$resolvedModeName session=${req.sessionId}")
+        val resolvedCaptureDevice = meta?.captureDeviceName ?: conv?.captureDevice
+        val resolvedSourceDevice = meta?.sourceDeviceId ?: conv?.sourceDeviceId
+        if (resolvedModeName != null && !CaptureModePolicy.canCompanionPushAudio(resolvedModeName, resolvedCaptureDevice, resolvedSourceDevice)) {
+            Log.w(TAG, "Rejected L2CAP push for disallowed mode=$resolvedModeName device=$resolvedCaptureDevice session=${req.sessionId}")
             SovereignL2capFraming.writeStatusLong(output, SovereignL2capFraming.STATUS_UNAUTHORIZED, 0L)
             return
         }
@@ -321,6 +328,11 @@ class SovereignL2capServer @Inject constructor(
         partFile.parentFile?.mkdirs()
         if (effectiveOffset == 0L && partFile.exists()) {
             audioStorage.deletePartFile(req.segmentId)
+        } else if (effectiveOffset > 0L && partFile.exists() && partFile.length() != effectiveOffset) {
+            runCatching { java.io.RandomAccessFile(partFile, "rw").use { it.setLength(effectiveOffset) } }
+                .onFailure {
+                    audioStorage.deletePartFile(req.segmentId)
+                }
         }
 
         SovereignL2capFraming.writeStatusLong(output, SovereignL2capFraming.STATUS_OK, effectiveOffset)
@@ -340,7 +352,8 @@ class SovereignL2capServer @Inject constructor(
             }
         }
         if (receiveRes.isFailure) {
-            Log.w(TAG, "L2CAP push stream failed for ${req.segmentId}: ${receiveRes.exceptionOrNull()?.message}")
+            val err = receiveRes.exceptionOrNull()
+            Log.w(TAG, "L2CAP push stream failed for ${req.segmentId}: ${err?.javaClass?.simpleName}: ${err?.message}")
             runCatching {
                 SovereignL2capFraming.writeStatusLong(output, SovereignL2capFraming.STATUS_ERROR, if (partFile.exists()) partFile.length() else 0L)
             }
@@ -378,10 +391,9 @@ class SovereignL2capServer @Inject constructor(
         synchronized(lock) {
             getCachedPayload(exactKey)?.let { return it }
             // If SovereignBleHostManager.handleSyncDelta just precomputed this revision with a specific tier, serve it cleanly.
-            if (syncTier == SovereignSyncTier.FULL && targetSessionId == null &&
-                cachedDeltaKey?.startsWith("delta:$sinceRevision:") == true && cachedDeltaBytes != null
-            ) {
-                return cachedDeltaBytes!!
+            if (syncTier == SovereignSyncTier.FULL && targetSessionId == null) {
+                val prefix = "delta:$sinceRevision:"
+                fallbackCache.entries.firstOrNull { it.key.startsWith(prefix) }?.value?.let { return it }
             }
         }
         val bundle = syncExporter.exportDelta(sinceRevision, sinceTimestampMs, syncTier, targetSessionId)
@@ -393,15 +405,20 @@ class SovereignL2capServer @Inject constructor(
         return gzipBytes
     }
 
-    fun closeChannel() {
-        acceptJob?.cancel()
-        acceptJob = null
-        closeSocketOnly()
-    }
-
-    private fun closeSocketOnly() = synchronized(lock) {
-        runCatching { serverSocket?.close() }
-        serverSocket = null
+    fun closeChannel(companionKey: String? = null) {
+        val toClose: List<CompanionChannelSlot> = synchronized(lock) {
+            if (companionKey != null) {
+                listOfNotNull(companionChannels.remove(companionKey))
+            } else {
+                val all = companionChannels.values.toList()
+                companionChannels.clear()
+                all
+            }
+        }
+        for (slot in toClose) {
+            slot.acceptJob?.cancel()
+            runCatching { slot.serverSocket.close() }
+        }
     }
 
     companion object {

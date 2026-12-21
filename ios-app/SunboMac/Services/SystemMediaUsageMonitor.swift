@@ -51,12 +51,22 @@ public final class SystemMediaUsageMonitor {
 
     private static let ignoredAudioDaemonPrefixes: [String] = [
         "com.personalai.sunbo",
-        "com.apple.corespeechd",
+        "com.apple.replayd",
+        "com.apple.screencaptureui",
+        "com.apple.audiomxd",
+        "com.apple.corespeech",
         "com.apple.siri",
+        "com.apple.assistantd",
         "com.apple.heard",
         "com.apple.accessibility",
-        "com.apple.VoiceTrigger",
-        "com.apple.audio.AudioComponentRegistrar"
+        "com.apple.voicetrigger",
+        "com.apple.universalaccessd",
+        "com.apple.controlcenter",
+        "com.apple.cmio.continuitycaptureagent",
+        "com.apple.powerchime",
+        "com.apple.loginwindow",
+        "com.apple.mediaremoted",
+        "com.apple.audio."
     ]
 
     private static let knownMeetingApps: [(bundleId: String, name: String)] = [
@@ -197,17 +207,32 @@ public final class SystemMediaUsageMonitor {
     private func refreshNow(triggerAlertIfNeeded: Bool) {
         let micDeviceState = Self.queryActiveMicrophoneDevice()
         let micProcessState = Self.queryActiveInputProcess()
-        let micActive = micDeviceState.isActive || micProcessState.isActive
+        // On macOS 14.2+, use CoreAudio process-level input detection as primary so Sunbo itself
+        // and ScreenCaptureKit (`com.apple.replayd`) never cause self-triggers or block Auto-Stop.
+        let micActive: Bool
+        if #available(macOS 14.2, *) {
+            micActive = micProcessState.isActive
+        } else {
+            micActive = controller.isLocalMacMeetingActive ? false : micDeviceState.isActive
+        }
         let camState = Self.queryActiveCameraDevice()
         let nowActive = micActive || camState.isActive
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        let meetingCaptureOngoing = controller.isAndroidMeetingCaptureOngoing
+        let meetingCaptureOngoing = controller.isAnyMeetingCaptureOngoing
 
         isMicActive = micActive
         activeMicDeviceName = micDeviceState.name
         isCameraActive = camState.isActive
         activeCameraDeviceName = camState.name
         detectedAppName = nowActive ? (micProcessState.appName ?? Self.guessActiveMeetingAppName()) : nil
+
+        // Ignore brief CoreAudio/ScreenCaptureKit teardown residue right after stopping a Mac meeting.
+        if !meetingCaptureOngoing,
+           let endedAt = controller.lastLocalMacMeetingEndedAt,
+           Date().timeIntervalSince(endedAt) < 4.0 {
+            lastGuardStatus = "Cooldown after meeting stop"
+            return
+        }
 
         if triggerAlertIfNeeded && preferences.autoCaptureMeetingOnSensor {
             let suggestedTitle = detectedAppName.map { "\($0) Meeting" } ?? "Meeting Capture"
@@ -685,7 +710,10 @@ public final class SystemMediaUsageMonitor {
                 ? (cfBundle?.takeRetainedValue() as String?)
                 : nil
 
-            if let bundleId, ignoredAudioDaemonPrefixes.contains(where: { bundleId.hasPrefix($0) }) {
+            let lowerBundle = bundleId?.lowercased()
+            let ownBundle = Bundle.main.bundleIdentifier?.lowercased()
+            if let lowerBundle,
+               (lowerBundle == ownBundle || ignoredAudioDaemonPrefixes.contains(where: { lowerBundle.hasPrefix($0) })) {
                 continue
             }
 
@@ -697,13 +725,17 @@ public final class SystemMediaUsageMonitor {
 
     private static func resolveAppName(bundleId: String?, pid: pid_t) -> String? {
         if let bundleId, !bundleId.isEmpty {
-            if let match = knownMeetingApps.first(where: { bundleId == $0.bundleId || bundleId.hasPrefix($0.bundleId + ".") }) {
+            let lower = bundleId.lowercased()
+            if lower.hasPrefix("com.apple.avconferenced") { return "FaceTime" }
+            if lower.hasPrefix("com.apple.telephonyutilities") { return "Phone Call" }
+            if let match = knownMeetingApps.first(where: { lower == $0.bundleId.lowercased() || lower.hasPrefix($0.bundleId.lowercased() + ".") }) {
                 return match.name
             }
-            if bundleId.hasPrefix("com.apple.WebKit") { return "Safari" }
-            if bundleId.lowercased().contains("chrome") { return "Chrome" }
-            if bundleId.lowercased().contains("teams") { return "Microsoft Teams" }
-            if bundleId.lowercased().contains("zoom") { return "Zoom" }
+            if lower.hasPrefix("com.apple.webkit") { return "Safari" }
+            if lower.contains("chrome") { return "Chrome" }
+            if lower.contains("brave") { return "Brave" }
+            if lower.contains("teams") { return "Microsoft Teams" }
+            if lower.contains("zoom") { return "Zoom" }
         }
         if pid > 0, let name = NSRunningApplication(processIdentifier: pid)?.localizedName, !name.isEmpty {
             return name
@@ -713,14 +745,17 @@ public final class SystemMediaUsageMonitor {
 
     private static func guessActiveMeetingAppName() -> String? {
         let running = NSWorkspace.shared.runningApplications
+        let ownBundle = Bundle.main.bundleIdentifier?.lowercased()
         // Prefer frontmost known meeting app first, then dedicated call apps.
         if let frontApp = NSWorkspace.shared.frontmostApplication,
            let frontId = frontApp.bundleIdentifier {
-            if let match = knownMeetingApps.first(where: { frontId == $0.bundleId || frontId.hasPrefix($0.bundleId + ".") }) {
+            let lowerFront = frontId.lowercased()
+            if let match = knownMeetingApps.first(where: { lowerFront == $0.bundleId.lowercased() || lowerFront.hasPrefix($0.bundleId.lowercased() + ".") }) {
                 return match.name
             }
             if frontApp.activationPolicy == .regular,
-               frontId != "com.personalai.sunbo",
+               lowerFront != ownBundle,
+               !lowerFront.hasPrefix("com.personalai.sunbo"),
                let name = frontApp.localizedName,
                !name.isEmpty {
                 return name

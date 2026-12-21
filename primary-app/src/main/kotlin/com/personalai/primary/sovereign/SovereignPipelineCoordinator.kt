@@ -474,10 +474,11 @@ class SovereignPipelineCoordinator @Inject constructor(
                 val convForSeg = runCatching { executiveDao.getConversationSession(segment.sessionId) }.getOrNull()
                 val existing = transcriptDao.getBySegmentId(segment.segmentId)
                 val resolvedSpeakerLabel = existing?.speakerLabel ?: runCatching {
-                    if (convForSeg?.captureMode == CaptureMode.VOICE_JOURNAL || convForSeg?.captureMode == CaptureMode.QUICK_CAPTURE) {
-                        "Principal"
-                    } else {
-                        null
+                    when {
+                        convForSeg?.captureMode == CaptureMode.MEETING && segment.sourceDeviceId.endsWith(":MIC") -> "You (Mic)"
+                        convForSeg?.captureMode == CaptureMode.MEETING && segment.sourceDeviceId.endsWith(":SYSTEM") -> "System Audio"
+                        convForSeg?.captureMode == CaptureMode.VOICE_JOURNAL || convForSeg?.captureMode == CaptureMode.QUICK_CAPTURE -> "Principal"
+                        else -> null
                     }
                 }.getOrNull()
                 val saved = if (existing != null) {
@@ -525,10 +526,12 @@ class SovereignPipelineCoordinator @Inject constructor(
                 if (remainingForSession == 0 && hasSpeechText) {
                     when (convForSeg?.captureMode) {
                         CaptureMode.MEETING -> {
-                            _pipelineSnapshot.value = _pipelineSnapshot.value.copy(currentStageName = "DIARIZING")
-                            runCatching { meetingIntelligence.get().runSessionDiarization(segment.sessionId) }
-                            _pipelineSnapshot.value = _pipelineSnapshot.value.copy(currentStageName = "SUMMARIZING")
-                            runCatching { meetingIntelligence.get().generateMeetingSummary(segment.sessionId) }
+                            if (convForSeg.recordingState != "RECORDING") {
+                                _pipelineSnapshot.value = _pipelineSnapshot.value.copy(currentStageName = "DIARIZING")
+                                runCatching { meetingIntelligence.get().runSessionDiarization(segment.sessionId) }
+                                _pipelineSnapshot.value = _pipelineSnapshot.value.copy(currentStageName = "SUMMARIZING")
+                                runCatching { meetingIntelligence.get().generateMeetingSummary(segment.sessionId) }
+                            }
                         }
                         CaptureMode.VOICE_JOURNAL, CaptureMode.QUICK_CAPTURE -> {
                             val trs = runCatching { transcriptDao.getBySession(segment.sessionId) }.getOrDefault(emptyList())
@@ -611,6 +614,29 @@ class SovereignPipelineCoordinator @Inject constructor(
                 }
             }
         )
+    }
+
+    fun finalizeMeetingSessionIfReady(sessionId: String) {
+        scope.launch {
+            val conv = runCatching { executiveDao.getConversationSession(sessionId) }.getOrNull() ?: return@launch
+            if (conv.captureMode != CaptureMode.MEETING) return@launch
+            val incomplete = runCatching { syncedContentDao.getIncompleteAsrCountForSession(sessionId) }.getOrDefault(1)
+            val total = runCatching { syncedContentDao.getSegmentsCountForSession(sessionId) }.getOrDefault(0)
+            if (incomplete > 0 || total == 0) return@launch
+            _pipelineSnapshot.value = _pipelineSnapshot.value.copy(currentStageName = "DIARIZING")
+            runCatching { meetingIntelligence.get().runSessionDiarization(sessionId) }
+            _pipelineSnapshot.value = _pipelineSnapshot.value.copy(currentStageName = "SUMMARIZING")
+            runCatching { meetingIntelligence.get().generateMeetingSummary(sessionId) }
+            runCatching {
+                executiveDao.updateConversationSessionProcessingState(
+                    sessionId = sessionId,
+                    processingState = "COMPLETED",
+                    updatedAtMs = System.currentTimeMillis()
+                )
+            }
+            _pipelineSnapshot.value = _pipelineSnapshot.value.copy(currentStageName = "SYNCED")
+            syncExporter.notifyVaultMutated("meeting_finalized")
+        }
     }
 
     companion object {

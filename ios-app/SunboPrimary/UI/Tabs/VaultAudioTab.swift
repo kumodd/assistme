@@ -57,14 +57,49 @@ public enum SessionOrganizer {
         return shortDateFormatter.string(from: date)
     }
 
+    public static func deviceOriginCode(for session: RemoteConversationSessionDto) -> String {
+        let dev = session.captureDeviceName.uppercased()
+        if dev == "MACOS" || session.sourceDeviceId.lowercased().hasPrefix("mac_") || session.sessionId.hasPrefix("mac_") {
+            return "MACOS"
+        }
+        if dev == "IPHONE" || session.sourceDeviceId.lowercased().hasPrefix("iphone") || session.sessionId.hasPrefix("ip_") {
+            return "IPHONE"
+        }
+        return "ANDROID"
+    }
+
+    public static func deviceDisplayName(for session: RemoteConversationSessionDto) -> String {
+        switch deviceOriginCode(for: session) {
+        case "MACOS": return "Mac"
+        case "IPHONE": return "iPhone"
+        default: return "Vault"
+        }
+    }
+
+    public static func deviceDisplayName(captureDeviceName: String, sourceDeviceId: String = "", sessionId: String = "") -> String {
+        let dev = captureDeviceName.uppercased()
+        if dev == "MACOS" || sourceDeviceId.lowercased().hasPrefix("mac_") || sessionId.hasPrefix("mac_") {
+            return "Mac"
+        }
+        if dev == "IPHONE" || sourceDeviceId.lowercased().hasPrefix("iphone") || sessionId.hasPrefix("ip_") {
+            return "iPhone"
+        }
+        return "Vault"
+    }
+
     public static func matchesMode(_ session: RemoteConversationSessionDto, filterCode: String) -> Bool {
         switch filterCode.uppercased() {
         case "ALL", "":
             return true
         case "IPHONE":
-            return session.captureDeviceName.uppercased() == "IPHONE" ||
-                session.sourceDeviceId.lowercased().hasPrefix("iphone") ||
-                session.sessionId.hasPrefix("ip_")
+            return deviceOriginCode(for: session) == "IPHONE"
+        case "MACOS":
+            return deviceOriginCode(for: session) == "MACOS"
+        case "ANDROID", "VAULT":
+            return deviceOriginCode(for: session) == "ANDROID"
+        case "JOURNAL", "JOURNALS":
+            let mode = session.captureModeName.uppercased()
+            return mode == "VOICE_JOURNAL" || mode == "QUICK_CAPTURE"
         default:
             return session.captureModeName.uppercased() == filterCode.uppercased()
         }
@@ -114,6 +149,8 @@ public struct VaultAudioTab: View {
     public var onOpenSettings: () -> Void = {}
     public var onOpenJournal: () -> Void = {}
 
+    public var embeddedClipsOnly: Bool = false
+
     @State private var segmentPendingDelete: RemoteSegmentDto?
     @State private var viewMode: Int = 0 // 0 = Sessions (Executive), 1 = Raw Clips
 
@@ -128,25 +165,29 @@ public struct VaultAudioTab: View {
 
     private let modeFilterOptions: [(code: String, label: String)] = [
         ("ALL", "All Modes"),
-        ("AMBIENT", "Ambient • Android"),
-        ("MEETING", "Meeting • Android"),
-        ("VOICE_JOURNAL", "Journal • iPhone"),
-        ("QUICK_CAPTURE", "Quick • iPhone"),
-        ("IPHONE", "All iPhone")
+        ("AMBIENT", "Ambient • Vault"),
+        ("MEETING", "Meeting"),
+        ("VOICE_JOURNAL", "Journal"),
+        ("QUICK_CAPTURE", "Quick Capture"),
+        ("MACOS", "Mac"),
+        ("IPHONE", "iPhone")
     ]
 
     public var body: some View {
+        let effectiveViewMode = embeddedClipsOnly ? 1 : viewMode
         VStack(spacing: 0) {
             searchAndFilterHeader
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                        Picker("View", selection: $viewMode) {
-                            Text("Sessions (\(controller.snapshot.conversationSessions.count))").tag(0)
-                            Text("Clips (\(controller.filteredSegments.count))").tag(1)
+                        if !embeddedClipsOnly {
+                            Picker("View", selection: $viewMode) {
+                                Text("Sessions (\(controller.snapshot.conversationSessions.count))").tag(0)
+                                Text("Clips (\(controller.filteredSegments.count))").tag(1)
+                            }
+                            .pickerStyle(.segmented)
                         }
-                        .pickerStyle(.segmented)
 
-                        if !controller.iosRecorder.localSessions.isEmpty || controller.iosRecorder.queuedUploadCount > 0 {
+                        if !embeddedClipsOnly && (!controller.iosRecorder.localSessions.isEmpty || controller.iosRecorder.queuedUploadCount > 0) {
                             iphoneQueueSection
                         }
 
@@ -154,7 +195,7 @@ public struct VaultAudioTab: View {
                             batchAsrActionsRow
                         }
 
-                        if viewMode == 0 {
+                        if effectiveViewMode == 0 {
                             let groupedSessions = organizedSessionGroups
                             if groupedSessions.isEmpty {
                                 MindSurfaceCard(background: SunboPalette.surfaceMuted, borderColor: SunboPalette.borderSubtle) {
@@ -460,7 +501,7 @@ private struct VaultAudioSegmentCardView: View {
         let seg = item.segment
         let tr = item.transcript
         let modeName = (sessionMeta?.captureModeName ?? seg.captureModeName).uppercased()
-        let deviceName = (sessionMeta?.captureDeviceName ?? (seg.sourceDeviceId.lowercased().hasPrefix("iphone") || seg.sessionId.hasPrefix("ip_") ? "IPHONE" : "ANDROID")).uppercased()
+        let deviceName = sessionMeta?.captureDeviceName ?? ""
         let modeBadge: String = {
             let prettyMode = switch modeName {
             case "MEETING": "Meeting"
@@ -468,8 +509,17 @@ private struct VaultAudioSegmentCardView: View {
             case "QUICK_CAPTURE": "Quick Capture"
             default: "Ambient"
             }
-            let dev = deviceName == "IPHONE" ? "iPhone" : "Android"
-            return "\(prettyMode) • \(dev)"
+            let dev = SessionOrganizer.deviceDisplayName(
+                captureDeviceName: deviceName,
+                sourceDeviceId: seg.sourceDeviceId,
+                sessionId: seg.sessionId
+            )
+            let streamLabel: String = {
+                if seg.segmentId.hasPrefix("mac_mic_") { return " • You" }
+                if seg.segmentId.hasPrefix("mac_sys_") { return " • System" }
+                return ""
+            }()
+            return "\(prettyMode) • \(dev)\(streamLabel)"
         }()
 
         MindSurfaceCard(

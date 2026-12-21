@@ -192,7 +192,14 @@ public struct JournalSpaceTab: View {
                             .font(.headline.weight(.bold))
                             .foregroundStyle(SunboPalette.inkPrimary)
                         let durStr = SunboFormatters.formatDurationMs(Int64(iosRecorder.recordingDurationSeconds * 1000))
-                        Text("iPhone Mic • Local Encrypted WAV • \(durStr)")
+                        let micSourceLabel: String = {
+                            #if os(macOS)
+                            return "Mac Mic"
+                            #else
+                            return "iPhone Mic"
+                            #endif
+                        }()
+                        Text("\(micSourceLabel) • 16 kHz VAD ADPCM • \(durStr)")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(SunboPalette.inkSecondary)
                     }
@@ -453,7 +460,11 @@ private struct JournalSessionEntryCard: View {
         MindSurfaceCard(background: SunboPalette.surface, borderColor: SunboPalette.border, padding: 15) {
             HStack(spacing: 6) {
                 StatusPill(entry.mode.displayName, fg: modeFg, bg: modeBg, systemImage: entry.mode == .voiceJournal ? "book.closed.fill" : "bolt.fill")
-                StatusPill(entry.captureDeviceName == "IPHONE" ? "iPhone" : "Historical", fg: SunboPalette.inkSecondary, bg: SunboPalette.tonalPill)
+                let originLabel = SessionOrganizer.deviceDisplayName(
+                    captureDeviceName: entry.captureDeviceName,
+                    sessionId: entry.sessionId
+                )
+                StatusPill(originLabel, fg: SunboPalette.inkSecondary, bg: SunboPalette.tonalPill)
                 Spacer()
                 StatusPill(entry.transferStateLabel, fg: txFg, bg: txBg)
             }

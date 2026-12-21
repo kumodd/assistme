@@ -483,6 +483,42 @@ final class SunboProtocolTests: XCTestCase {
         XCTAssertTrue(CaptureModePolicy.isDeviceAllowedForNewSession(mode: .quickCapture, device: .iphone))
         XCTAssertFalse(CaptureModePolicy.canIphoneCapture(modeName: "MEETING"))
         XCTAssertFalse(CaptureModePolicy.canAndroidCapture(modeName: "VOICE_JOURNAL"))
+        XCTAssertTrue(CaptureModePolicy.canMacosCapture(modeName: "MEETING"))
+        XCTAssertFalse(CaptureModePolicy.canMacosCapture(modeName: "AMBIENT"))
+        XCTAssertFalse(CaptureModePolicy.canMacosCapture(modeName: "VOICE_JOURNAL"))
+        XCTAssertTrue(CaptureModePolicy.canCompanionPushAudio(modeName: "MEETING", captureDeviceName: "MACOS"))
+        XCTAssertTrue(CaptureModePolicy.canCompanionPushAudio(modeName: "MEETING", sourceDeviceId: "mac_123"))
+        XCTAssertFalse(CaptureModePolicy.canCompanionPushAudio(modeName: "AMBIENT", captureDeviceName: "MACOS"))
+        XCTAssertFalse(CaptureModePolicy.canCompanionPushAudio(modeName: "MEETING", captureDeviceName: "IPHONE"))
+
+        let macSeg = IphoneAudioSegmentDescriptor(
+            segmentId: "mac_sys_1",
+            sessionId: "mac_mtg_1",
+            sequenceNumber: 2,
+            startTimestampMs: 1_000,
+            endTimestampMs: 2_000,
+            durationMs: 1_000,
+            wavSizeBytes: 32_044,
+            sha256Checksum: "def",
+            audioStreamRole: "SYSTEM"
+        )
+        let macReq = RegisterIphoneAudioSessionRequestPayload(
+            sessionId: "mac_mtg_1",
+            captureModeName: "MEETING",
+            sourceDeviceId: "mac_cli1",
+            startTimestampMs: 1_000,
+            segments: [macSeg],
+            captureDeviceName: "MACOS"
+        )
+        let macDecoded = try JSONDecoder().decode(RegisterIphoneAudioSessionRequestPayload.self, from: JSONEncoder().encode(macReq))
+        XCTAssertEqual(macDecoded.captureDeviceName, "MACOS")
+        XCTAssertEqual(macDecoded.segments.first?.audioStreamRole, "SYSTEM")
+
+        // Legacy JSON without captureDeviceName/audioStreamRole still decodes cleanly
+        let legacyJson = #"{"sessionId":"ip_1","captureModeName":"VOICE_JOURNAL","sourceDeviceId":"ip_dev","startTimestampMs":10,"segments":[{"segmentId":"s1","sessionId":"ip_1","sequenceNumber":1,"startTimestampMs":10,"endTimestampMs":20,"durationMs":10,"wavSizeBytes":44,"sha256Checksum":"00"}]}"#
+        let legacyDecoded = try JSONDecoder().decode(RegisterIphoneAudioSessionRequestPayload.self, from: Data(legacyJson.utf8))
+        XCTAssertNil(legacyDecoded.captureDeviceName)
+        XCTAssertNil(legacyDecoded.segments.first?.audioStreamRole)
 
         let hmacKey = ProtocolCrypto.randomBytes(count: 32)
         let sessionCtx = Data("srv-push|cli-push".utf8)
@@ -1128,5 +1164,99 @@ final class SunboProtocolTests: XCTestCase {
             embeddingModelLoaded: false
         )
         XCTAssertFalse(loaded.isEquivalentIgnoringTimestamp(to: unloaded))
+    }
+
+    func testSpeechAudioCodecImaAdpcmCompressionRatioAndSnr() {
+        let sr = 16_000
+        let count = sr * 2
+        let pcm: [Int16] = (0..<count).map { i in
+            let t = Double(i) / Double(sr)
+            let v = 0.35 * sin(2.0 * .pi * 440.0 * t) + 0.20 * sin(2.0 * .pi * 1150.0 * t)
+            return Int16(max(-32768.0, min(32767.0, v * 32_767.0)))
+        }
+        let rawWav = SpeechAudioCodec.encodePcm16Wav(samples: pcm, sampleRateHz: sr)
+        let compressed = SpeechAudioCodec.encodePcm16ToImaAdpcmWav(samples: pcm, sampleRateHz: sr)
+
+        XCTAssertTrue(SpeechAudioCodec.isImaAdpcmWav(compressed))
+        XCTAssertFalse(SpeechAudioCodec.isImaAdpcmWav(rawWav))
+        XCTAssertLessThan(Double(compressed.count), Double(rawWav.count) * 0.28)
+        XCTAssertEqual(SpeechAudioCodec.durationMs(forWavData: compressed), 2_000)
+
+        guard let (decoded, outSr) = SpeechAudioCodec.decodeImaAdpcmWavToPcm16(compressed) else {
+            return XCTFail("IMA-ADPCM decode returned nil")
+        }
+        XCTAssertEqual(outSr, sr)
+        XCTAssertEqual(decoded.count, count)
+
+        var sigPower = 0.0
+        var noisePower = 0.0
+        for i in 0..<count {
+            let s = Double(pcm[i])
+            let e = s - Double(decoded[i])
+            sigPower += s * s
+            noisePower += e * e
+        }
+        let snrDb = 10.0 * log10(sigPower / max(1.0, noisePower))
+        XCTAssertGreaterThan(snrDb, 30.0)
+    }
+
+    func testSpeechActivityDetectorFiltersSilenceAndExtractsUtterances() {
+        let sr = 16_000
+        let vad = SpeechActivityDetector()
+
+        let silence3s = [Int16](repeating: 0, count: sr * 3)
+        let speech2s: [Int16] = (0..<(sr * 2)).map { i in
+            let t = Double(i) / Double(sr)
+            let v = 0.18 * sin(2.0 * .pi * 520.0 * t) + 0.10 * sin(2.0 * .pi * 1240.0 * t)
+            return Int16(v * 32_767.0)
+        }
+        let silence2s = [Int16](repeating: 0, count: sr * 2)
+        // Low-level constant ambient hiss (~ -58 dBFS)
+        let lowNoise1s: [Int16] = (0..<sr).map { i in
+            Int16((i % 3 == 0 ? 1 : -1) * 40)
+        }
+
+        var utterances: [SpeechUtterance] = []
+        utterances.append(contentsOf: vad.process(samples: silence3s, chunkEndTimestampMs: 3_000))
+        utterances.append(contentsOf: vad.process(samples: speech2s, chunkEndTimestampMs: 5_000))
+        utterances.append(contentsOf: vad.process(samples: silence2s, chunkEndTimestampMs: 7_000))
+        utterances.append(contentsOf: vad.process(samples: lowNoise1s, chunkEndTimestampMs: 8_000))
+        if let tail = vad.flush(endTimestampMs: 8_000) {
+            utterances.append(tail)
+        }
+
+        XCTAssertGreaterThan(vad.filteredSilentFrames, 150)
+        XCTAssertEqual(utterances.count, 1)
+        if let first = utterances.first {
+            // Includes ~0.36s pre-roll + 2s speech + ~0.9s hangover (excludes >4.5s of dead silence)
+            XCTAssertGreaterThanOrEqual(first.durationMs, 1_900)
+            XCTAssertLessThanOrEqual(first.durationMs, 3_600)
+        }
+    }
+
+    func testAutoLoadAllModelsActionsAndLegacyStateDecoding() throws {
+        let loadAllReq = SovereignModelActionRequestPayload(action: .loadAllModels)
+        let toggleReq = SovereignModelActionRequestPayload(action: .setAutoLoadAllModels, value: "true")
+        XCTAssertEqual(try JSONDecoder().decode(SovereignModelActionRequestPayload.self, from: JSONEncoder().encode(loadAllReq)), loadAllReq)
+        XCTAssertEqual(try JSONDecoder().decode(SovereignModelActionRequestPayload.self, from: JSONEncoder().encode(toggleReq)), toggleReq)
+
+        let state = SovereignModelsStatePayload(
+            activeProfileLabel: "Mode B",
+            tierOverrideName: "AUTO",
+            detectedRamGb: 12.0,
+            totalPssMb: 1200,
+            hardPssLimitMb: 4200,
+            freeStorageBytes: 8_000_000_000,
+            preferredLlmModelId: "qwen3-1.7b",
+            activeAsrBackendId: "whisper_base",
+            activeEmbeddingBackendId: "minilm",
+            autoLoadAllModels: true
+        )
+        let decoded = try JSONDecoder().decode(SovereignModelsStatePayload.self, from: JSONEncoder().encode(state))
+        XCTAssertTrue(decoded.autoLoadAllModels)
+
+        let legacyJson = #"{"activeProfileLabel":"Mode B","tierOverrideName":"AUTO","detectedRamGb":12.0,"totalPssMb":100,"hardPssLimitMb":4000,"freeStorageBytes":1000,"preferredLlmModelId":"auto","activeAsrBackendId":"whisper_base","activeEmbeddingBackendId":"minilm"}"#
+        let legacyDecoded = try JSONDecoder().decode(SovereignModelsStatePayload.self, from: Data(legacyJson.utf8))
+        XCTAssertFalse(legacyDecoded.autoLoadAllModels)
     }
 }

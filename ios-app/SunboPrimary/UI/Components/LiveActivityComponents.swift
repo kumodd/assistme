@@ -514,8 +514,13 @@ public struct VaultModelStationStrip: View {
                             .padding(.vertical, 4)
                             .background(SunboPalette.linkBlueSoft, in: Capsule())
                         } else if station.allCoreLoaded {
-                            StatusPill("All Loaded", fg: SunboPalette.emerald, bg: SunboPalette.emeraldSoft, systemImage: "checkmark.circle.fill")
-                        } else if station.canOneClickLoadAll {
+                            StatusPill(
+                                controller.autoLoadAllModelsOnVault ? "All Loaded • Auto" : "All Loaded",
+                                fg: SunboPalette.emerald,
+                                bg: SunboPalette.emeraldSoft,
+                                systemImage: controller.autoLoadAllModelsOnVault ? "bolt.fill" : "checkmark.circle.fill"
+                            )
+                        } else if !station.unloadedDownloadedModelsTextFirst.isEmpty {
                             Button {
                                 controller.loadAllDownloadedModelsTextFirst()
                             } label: {
@@ -527,28 +532,16 @@ public struct VaultModelStationStrip: View {
                                     .background(SunboPalette.heroCoral, in: Capsule())
                             }
                             .buttonStyle(.plain)
-                            .help("Loads Text model first, then Speech & Search models")
-                        } else if !station.unloadedDownloadedModelsTextFirst.isEmpty {
-                            if let textModel = station.unloadedDownloadedModelsTextFirst.first(where: { $0.categoryName.uppercased() == "LLM" }) {
-                                Button {
-                                    controller.loadRemoteModel(textModel.modelId, categoryName: textModel.categoryName)
-                                } label: {
-                                    Label("Load Text", systemImage: "play.fill")
-                                        .font(SunboTypography.labelSmall.weight(.semibold))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 4)
-                                        .background(SunboPalette.heroCoral, in: Capsule())
-                                }
-                                .buttonStyle(.plain)
+                            .help("Loads Text model first, then Speech, Search & Speaker models on Vault")
+                            if !station.canOneClickLoadAll {
+                                Button("Choose", action: onOpenModels)
+                                    .font(SunboTypography.labelSmall.weight(.semibold))
+                                    .foregroundStyle(SunboPalette.linkBlue)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(SunboPalette.linkBlueSoft, in: Capsule())
+                                    .buttonStyle(.plain)
                             }
-                            Button("Choose Models", action: onOpenModels)
-                                .font(SunboTypography.labelSmall.weight(.semibold))
-                                .foregroundStyle(SunboPalette.linkBlue)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .background(SunboPalette.linkBlueSoft, in: Capsule())
-                                .buttonStyle(.plain)
                         } else {
                             Button("Manage Models", action: onOpenModels)
                                 .font(SunboTypography.labelSmall.weight(.semibold))

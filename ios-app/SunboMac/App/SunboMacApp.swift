@@ -8,14 +8,21 @@ final class SunboMacAppDelegate: NSObject, NSApplicationDelegate {
     let preferences = MacCompanionPreferences.shared
     let mediaMonitor: SystemMediaUsageMonitor
     let notificationManager: MacNotificationManager
+    let macMeetingCapture: MacMeetingCaptureManager
 
     override init() {
         let env = AppEnvironment.shared
         let prefs = MacCompanionPreferences.shared
         let monitor = SystemMediaUsageMonitor(preferences: prefs, controller: env.controller)
         let notif = MacNotificationManager(preferences: prefs, controller: env.controller, mediaMonitor: monitor)
+        let mtgCapture = MacMeetingCaptureManager(
+            database: env.iosAudioDb,
+            transferManager: env.iosTransferManager,
+            controller: env.controller
+        )
         self.mediaMonitor = monitor
         self.notificationManager = notif
+        self.macMeetingCapture = mtgCapture
         super.init()
     }
 
@@ -23,32 +30,50 @@ final class SunboMacAppDelegate: NSObject, NSApplicationDelegate {
         env.bleManager.setAppForegroundState(true)
         env.controller.onAppBecameActive()
 
+        notificationManager.onRequestStartMeeting = { [weak self] title in
+            guard let self else { return }
+            let started = await self.macMeetingCapture.startMeeting(title: title)
+            if started {
+                self.notificationManager.postVaultStatusNotification(
+                    title: "Started Mac Meeting Capture",
+                    body: "Capturing Microphone & System Audio separately for \(title.isEmpty ? "this meeting" : title)."
+                )
+            }
+        }
         mediaMonitor.onMeetingDetected = { [weak self] decision in
             self?.notificationManager.handleMediaUsageAlert(decision)
         }
         mediaMonitor.onAutoCaptureStartRequested = { [weak self] title in
             guard let self else { return }
             Task { @MainActor in
-                await self.env.controller.startAndroidRecording(.meeting, title: title)
-                self.notificationManager.postVaultStatusNotification(
-                    title: "Auto-Started Meeting Capture",
-                    body: "\(title) detected — Sovereign Vault is capturing."
-                )
+                let started = await self.macMeetingCapture.startMeeting(title: title)
+                if started {
+                    self.notificationManager.postVaultStatusNotification(
+                        title: "Auto-Started Mac Meeting Capture",
+                        body: "\(title) detected — capturing Mic & System Audio separately."
+                    )
+                }
             }
         }
         mediaMonitor.onAutoCaptureStopRequested = { [weak self] in
             guard let self else { return }
-            self.env.controller.controlCapture(.stop)
-            self.notificationManager.postVaultStatusNotification(
-                title: "Auto-Stopped Meeting Capture",
-                body: "Mic & Camera went idle — Sovereign Vault is transcribing & summarizing."
-            )
+            Task { @MainActor in
+                if self.macMeetingCapture.isCapturing {
+                    _ = await self.macMeetingCapture.stopMeeting()
+                } else {
+                    self.env.controller.controlCapture(.stop)
+                }
+                self.notificationManager.postVaultStatusNotification(
+                    title: "Auto-Stopped Meeting Capture",
+                    body: "Mic & Camera went idle — Sovereign Vault is transcribing & summarizing."
+                )
+            }
         }
         mediaMonitor.onAutoCaptureVaultOffline = { [weak self] title in
             guard let self else { return }
             self.notificationManager.postVaultStatusNotification(
                 title: "Mic/Camera Active — Vault Offline",
-                body: "Connect Sovereign Vault over Bluetooth to auto-capture \(title)."
+                body: "Connect Sovereign Vault over Bluetooth to process \(title)."
             )
         }
         env.controller.onSnapshotUpdated = { [weak self] snapshot in
@@ -63,6 +88,7 @@ final class SunboMacAppDelegate: NSObject, NSApplicationDelegate {
         env.bleManager.setAppForegroundState(true)
         env.controller.onAppBecameActive()
         notificationManager.onAppBecameActive()
+        macMeetingCapture.refreshPermissionStatuses()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -78,6 +104,12 @@ final class SunboMacAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         mediaMonitor.stop()
+        if macMeetingCapture.isCapturing {
+            let mgr = macMeetingCapture
+            Task { @MainActor in
+                _ = await mgr.stopMeeting()
+            }
+        }
     }
 }
 
@@ -99,6 +131,7 @@ struct SunboMacApp: App {
                     preferences: appDelegate.preferences,
                     mediaMonitor: appDelegate.mediaMonitor,
                     notificationManager: appDelegate.notificationManager,
+                    macMeetingCapture: appDelegate.macMeetingCapture,
                     selection: $selection
                 )
                 if appDelegate.env.privacyLockManager.isLocked {
@@ -125,11 +158,17 @@ struct SunboMacApp: App {
                 }
                 .keyboardShortcut("n", modifiers: .command)
 
-                Button(appDelegate.env.controller.isAndroidSessionActive ? "Stop Vault Capture" : "Start Meeting Capture") {
-                    if appDelegate.env.controller.isAndroidSessionActive {
+                Button(
+                    appDelegate.macMeetingCapture.isCapturing
+                        ? "Stop Mac Meeting Capture"
+                        : (appDelegate.env.controller.isAndroidSessionActive ? "Stop Ambient Capture" : "Start Meeting Capture")
+                ) {
+                    if appDelegate.macMeetingCapture.isCapturing {
+                        Task { _ = await appDelegate.macMeetingCapture.stopMeeting() }
+                    } else if appDelegate.env.controller.isAndroidSessionActive {
                         appDelegate.env.controller.controlCapture(.stop)
                     } else {
-                        Task { await appDelegate.env.controller.startAndroidRecording(.meeting, title: "") }
+                        Task { _ = await appDelegate.macMeetingCapture.startMeeting(title: "") }
                     }
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
@@ -163,6 +202,7 @@ struct SunboMacApp: App {
                     preferences: appDelegate.preferences,
                     mediaMonitor: appDelegate.mediaMonitor,
                     notificationManager: appDelegate.notificationManager,
+                    macMeetingCapture: appDelegate.macMeetingCapture,
                     onSettingsChanged: {
                         appDelegate.notificationManager.reconcileReminders(snapshot: appDelegate.env.controller.snapshot)
                     }
@@ -181,6 +221,7 @@ struct SunboMacApp: App {
                 preferences: appDelegate.preferences,
                 mediaMonitor: appDelegate.mediaMonitor,
                 notificationManager: appDelegate.notificationManager,
+                macMeetingCapture: appDelegate.macMeetingCapture,
                 onOpenMainWindow: { dest in
                     if let dest { selection = dest }
                     openWindow(id: "main")
@@ -196,7 +237,7 @@ struct SunboMacApp: App {
     }
 
     private var menuBarIconName: String {
-        if appDelegate.env.controller.isAndroidSessionActive {
+        if appDelegate.macMeetingCapture.isCapturing || appDelegate.env.controller.isAndroidSessionActive {
             return "waveform.circle.fill"
         }
         if appDelegate.mediaMonitor.isMicActive || appDelegate.mediaMonitor.isCameraActive {

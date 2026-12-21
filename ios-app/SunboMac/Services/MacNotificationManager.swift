@@ -33,6 +33,7 @@ public final class MacNotificationManager: NSObject, UNUserNotificationCenterDel
     public private(set) var overdueCount: Int = 0
 
     public var onRequestOpenRoute: ((MacDestination) -> Void)?
+    public var onRequestStartMeeting: ((String) async -> Void)?
 
     private let notifLog = Logger(subsystem: "com.personalai.sunbo", category: "Notifications")
 
@@ -476,7 +477,9 @@ public final class MacNotificationManager: NSObject, UNUserNotificationCenterDel
         Task { @MainActor in
             switch actionId {
             case ActionId.startMeeting:
-                await self.controller.startAndroidRecording(.meeting, title: suggestedTitle)
+                if let onRequestStartMeeting = self.onRequestStartMeeting {
+                    await onRequestStartMeeting(suggestedTitle)
+                }
                 self.bringAppToFront()
             case ActionId.startAmbient:
                 await self.controller.startAndroidRecording(.ambient, title: suggestedTitle)

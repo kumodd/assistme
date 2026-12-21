@@ -47,19 +47,47 @@ public enum AttachedDocumentExtractor {
     public static let maxCharsPerDocument = 8_000
     public static let maxCombinedChars = 14_000
 
-    public static let supportedContentTypes: [UTType] = [
-        .pdf,
-        .plainText,
-        .rtf,
-        .rtfd,
-        .commaSeparatedText,
-        .json,
-        .html,
-        .xml,
-        .yaml,
-        .sourceCode,
-        .data
-    ]
+    public static let supportedContentTypes: [UTType] = {
+        var types: [UTType] = [
+            .pdf,
+            .plainText,
+            .rtf,
+            .rtfd,
+            .commaSeparatedText,
+            .json,
+            .html,
+            .xml,
+            .yaml,
+            .sourceCode,
+            .data
+        ]
+        if let md = UTType(filenameExtension: "md"), !types.contains(md) {
+            types.insert(md, at: 2)
+        }
+        return types
+    }()
+
+    public static func fromPastedText(title: String, text: String) -> AttachedChatDocument? {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return nil }
+
+        let truncated = normalized.count > maxCharsPerDocument
+        let finalText = truncated ? String(normalized.prefix(maxCharsPerDocument)) : normalized
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fileName = trimmedTitle.isEmpty ? "Pasted Note.txt" : trimmedTitle
+
+        return AttachedChatDocument(
+            fileName: fileName,
+            fileExtension: "txt",
+            byteSize: finalText.utf8.count,
+            charCount: finalText.count,
+            extractedText: finalText,
+            wasTruncated: truncated
+        )
+    }
 
     public static func extract(from url: URL) throws -> AttachedChatDocument {
         let accessed = url.startAccessingSecurityScopedResource()

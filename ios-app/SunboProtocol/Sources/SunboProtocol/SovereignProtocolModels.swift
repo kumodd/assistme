@@ -3,6 +3,7 @@ import Foundation
 public enum CaptureDeviceType: String, Codable, Sendable, Equatable {
     case android = "ANDROID"
     case iphone = "IPHONE"
+    case macos = "MACOS"
 }
 
 public enum UnifiedRecordingMode: String, Codable, Sendable, CaseIterable, Equatable {
@@ -91,6 +92,22 @@ public enum CaptureModePolicy {
 
     public static func canIphoneCapture(modeName: String?) -> Bool {
         UnifiedRecordingMode.fromWire(modeName)?.requiredDevice == .iphone
+    }
+
+    public static func canMacosCapture(modeName: String?) -> Bool {
+        UnifiedRecordingMode.fromWire(modeName) == .meeting
+    }
+
+    public static func canCompanionPushAudio(
+        modeName: String?,
+        captureDeviceName: String? = nil,
+        sourceDeviceId: String? = nil
+    ) -> Bool {
+        if canIphoneCapture(modeName: modeName) { return true }
+        guard UnifiedRecordingMode.fromWire(modeName) == .meeting else { return false }
+        let isMacDevice = captureDeviceName?.caseInsensitiveCompare(CaptureDeviceType.macos.rawValue) == .orderedSame
+        let isMacSource = sourceDeviceId?.lowercased().hasPrefix("mac_") == true
+        return isMacDevice || isMacSource
     }
 }
 
@@ -1680,6 +1697,7 @@ public struct IphoneAudioSegmentDescriptor: Codable, Sendable, Equatable {
     public let durationMs: Int64
     public let wavSizeBytes: Int64
     public let sha256Checksum: String
+    public let audioStreamRole: String?
 
     public init(
         segmentId: String,
@@ -1689,7 +1707,8 @@ public struct IphoneAudioSegmentDescriptor: Codable, Sendable, Equatable {
         endTimestampMs: Int64,
         durationMs: Int64,
         wavSizeBytes: Int64,
-        sha256Checksum: String
+        sha256Checksum: String,
+        audioStreamRole: String? = nil
     ) {
         self.segmentId = segmentId
         self.sessionId = sessionId
@@ -1699,6 +1718,20 @@ public struct IphoneAudioSegmentDescriptor: Codable, Sendable, Equatable {
         self.durationMs = durationMs
         self.wavSizeBytes = wavSizeBytes
         self.sha256Checksum = sha256Checksum
+        self.audioStreamRole = audioStreamRole
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.segmentId = try c.decode(String.self, forKey: .segmentId)
+        self.sessionId = try c.decode(String.self, forKey: .sessionId)
+        self.sequenceNumber = try c.decode(Int64.self, forKey: .sequenceNumber)
+        self.startTimestampMs = try c.decode(Int64.self, forKey: .startTimestampMs)
+        self.endTimestampMs = try c.decode(Int64.self, forKey: .endTimestampMs)
+        self.durationMs = try c.decode(Int64.self, forKey: .durationMs)
+        self.wavSizeBytes = try c.decode(Int64.self, forKey: .wavSizeBytes)
+        self.sha256Checksum = try c.decode(String.self, forKey: .sha256Checksum)
+        self.audioStreamRole = try c.decodeIfPresent(String.self, forKey: .audioStreamRole)
     }
 }
 
@@ -1713,6 +1746,7 @@ public struct RegisterIphoneAudioSessionRequestPayload: Codable, Sendable, Equat
     public let segments: [IphoneAudioSegmentDescriptor]
     public let preferL2cap: Bool
     public let protocolVersion: Int
+    public let captureDeviceName: String?
 
     public init(
         sessionId: String,
@@ -1724,7 +1758,8 @@ public struct RegisterIphoneAudioSessionRequestPayload: Codable, Sendable, Equat
         endTimestampMs: Int64? = nil,
         segments: [IphoneAudioSegmentDescriptor] = [],
         preferL2cap: Bool = true,
-        protocolVersion: Int = 2
+        protocolVersion: Int = 2,
+        captureDeviceName: String? = nil
     ) {
         self.sessionId = sessionId
         self.captureModeName = captureModeName
@@ -1736,6 +1771,22 @@ public struct RegisterIphoneAudioSessionRequestPayload: Codable, Sendable, Equat
         self.segments = segments
         self.preferL2cap = preferL2cap
         self.protocolVersion = protocolVersion
+        self.captureDeviceName = captureDeviceName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.sessionId = try c.decode(String.self, forKey: .sessionId)
+        self.captureModeName = try c.decode(String.self, forKey: .captureModeName)
+        self.sourceDeviceId = try c.decode(String.self, forKey: .sourceDeviceId)
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        self.userContext = try c.decodeIfPresent(String.self, forKey: .userContext) ?? ""
+        self.startTimestampMs = try c.decode(Int64.self, forKey: .startTimestampMs)
+        self.endTimestampMs = try c.decodeIfPresent(Int64.self, forKey: .endTimestampMs)
+        self.segments = try c.decodeIfPresent([IphoneAudioSegmentDescriptor].self, forKey: .segments) ?? []
+        self.preferL2cap = try c.decodeIfPresent(Bool.self, forKey: .preferL2cap) ?? true
+        self.protocolVersion = try c.decodeIfPresent(Int.self, forKey: .protocolVersion) ?? 2
+        self.captureDeviceName = try c.decodeIfPresent(String.self, forKey: .captureDeviceName)
     }
 }
 
@@ -2485,6 +2536,7 @@ public struct MirroredSegmentWithTranscript: Sendable, Equatable, Identifiable {
 
 public enum SovereignModelAction: String, Codable, Sendable {
     case loadModel = "LOAD_MODEL"
+    case loadAllModels = "LOAD_ALL_MODELS"
     case unloadModel = "UNLOAD_MODEL"
     case unloadAllTransient = "UNLOAD_ALL_TRANSIENT"
     case downloadModel = "DOWNLOAD_MODEL"
@@ -2496,6 +2548,7 @@ public enum SovereignModelAction: String, Codable, Sendable {
     case setEmbeddingBackend = "SET_EMBEDDING_BACKEND"
     case setDeviceTierOverride = "SET_DEVICE_TIER_OVERRIDE"
     case setHfToken = "SET_HF_TOKEN"
+    case setAutoLoadAllModels = "SET_AUTO_LOAD_ALL_MODELS"
 }
 
 public struct SovereignModelActionRequestPayload: Codable, Sendable, Equatable {
@@ -2605,6 +2658,7 @@ public struct SovereignModelsStatePayload: Codable, Sendable, Equatable {
     public let activeEmbeddingBackendId: String
     public let hasHfToken: Bool
     public let activeDownloadCount: Int
+    public let autoLoadAllModels: Bool
     public let models: [RemoteModelItemDto]
     public let timestampMs: Int64
 
@@ -2620,6 +2674,7 @@ public struct SovereignModelsStatePayload: Codable, Sendable, Equatable {
         activeEmbeddingBackendId: String,
         hasHfToken: Bool = false,
         activeDownloadCount: Int = 0,
+        autoLoadAllModels: Bool = false,
         models: [RemoteModelItemDto] = [],
         timestampMs: Int64 = 0
     ) {
@@ -2634,7 +2689,26 @@ public struct SovereignModelsStatePayload: Codable, Sendable, Equatable {
         self.activeEmbeddingBackendId = activeEmbeddingBackendId
         self.hasHfToken = hasHfToken
         self.activeDownloadCount = activeDownloadCount
+        self.autoLoadAllModels = autoLoadAllModels
         self.models = models
         self.timestampMs = timestampMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.activeProfileLabel = try c.decode(String.self, forKey: .activeProfileLabel)
+        self.tierOverrideName = try c.decode(String.self, forKey: .tierOverrideName)
+        self.detectedRamGb = try c.decode(Float.self, forKey: .detectedRamGb)
+        self.totalPssMb = try c.decode(Int.self, forKey: .totalPssMb)
+        self.hardPssLimitMb = try c.decode(Int.self, forKey: .hardPssLimitMb)
+        self.freeStorageBytes = try c.decode(Int64.self, forKey: .freeStorageBytes)
+        self.preferredLlmModelId = try c.decode(String.self, forKey: .preferredLlmModelId)
+        self.activeAsrBackendId = try c.decode(String.self, forKey: .activeAsrBackendId)
+        self.activeEmbeddingBackendId = try c.decode(String.self, forKey: .activeEmbeddingBackendId)
+        self.hasHfToken = try c.decodeIfPresent(Bool.self, forKey: .hasHfToken) ?? false
+        self.activeDownloadCount = try c.decodeIfPresent(Int.self, forKey: .activeDownloadCount) ?? 0
+        self.autoLoadAllModels = try c.decodeIfPresent(Bool.self, forKey: .autoLoadAllModels) ?? false
+        self.models = try c.decodeIfPresent([RemoteModelItemDto].self, forKey: .models) ?? []
+        self.timestampMs = try c.decodeIfPresent(Int64.self, forKey: .timestampMs) ?? 0
     }
 }

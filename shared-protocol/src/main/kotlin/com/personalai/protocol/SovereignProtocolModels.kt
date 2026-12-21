@@ -5,7 +5,8 @@ import kotlinx.serialization.Serializable
 @Serializable
 enum class CaptureDeviceType {
     ANDROID,
-    IPHONE
+    IPHONE,
+    MACOS
 }
 
 @Serializable
@@ -78,6 +79,23 @@ object CaptureModePolicy {
     fun canIphoneCapture(modeName: String?): Boolean {
         val parsed = UnifiedRecordingMode.fromWire(modeName) ?: return false
         return parsed.requiredDevice == CaptureDeviceType.IPHONE
+    }
+
+    fun canMacosCapture(modeName: String?): Boolean {
+        val parsed = UnifiedRecordingMode.fromWire(modeName) ?: return false
+        return parsed == UnifiedRecordingMode.MEETING
+    }
+
+    fun canCompanionPushAudio(
+        modeName: String?,
+        captureDeviceName: String? = null,
+        sourceDeviceId: String? = null
+    ): Boolean {
+        if (canIphoneCapture(modeName)) return true
+        val parsed = UnifiedRecordingMode.fromWire(modeName) ?: return false
+        if (parsed != UnifiedRecordingMode.MEETING) return false
+        return captureDeviceName.equals(CaptureDeviceType.MACOS.name, ignoreCase = true) ||
+            sourceDeviceId?.startsWith("mac_", ignoreCase = true) == true
     }
 }
 
@@ -638,7 +656,8 @@ data class IphoneAudioSegmentDescriptor(
     val endTimestampMs: Long,
     val durationMs: Long,
     val wavSizeBytes: Long,
-    val sha256Checksum: String
+    val sha256Checksum: String,
+    val audioStreamRole: String? = null
 )
 
 @Serializable
@@ -652,7 +671,8 @@ data class RegisterIphoneAudioSessionRequestPayload(
     val endTimestampMs: Long? = null,
     val segments: List<IphoneAudioSegmentDescriptor> = emptyList(),
     val preferL2cap: Boolean = true,
-    val protocolVersion: Int = 2
+    val protocolVersion: Int = 2,
+    val captureDeviceName: String? = null
 )
 
 @Serializable
@@ -912,6 +932,7 @@ data class SovereignSyncDeltaBundle(
 @Serializable
 enum class SovereignModelAction {
     LOAD_MODEL,
+    LOAD_ALL_MODELS,
     UNLOAD_MODEL,
     UNLOAD_ALL_TRANSIENT,
     DOWNLOAD_MODEL,
@@ -922,7 +943,8 @@ enum class SovereignModelAction {
     SET_PREFERRED_LLM,
     SET_EMBEDDING_BACKEND,
     SET_DEVICE_TIER_OVERRIDE,
-    SET_HF_TOKEN
+    SET_HF_TOKEN,
+    SET_AUTO_LOAD_ALL_MODELS
 }
 
 @Serializable
@@ -966,6 +988,7 @@ data class SovereignModelsStatePayload(
     val activeEmbeddingBackendId: String,
     val hasHfToken: Boolean = false,
     val activeDownloadCount: Int = 0,
+    val autoLoadAllModels: Boolean = false,
     val models: List<RemoteModelItemDto> = emptyList(),
     val timestampMs: Long = 0L
 )

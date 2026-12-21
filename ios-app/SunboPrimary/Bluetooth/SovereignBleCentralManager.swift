@@ -103,7 +103,13 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
     private var writeTimeoutWorkItem: DispatchWorkItem?
     private var readContinuation: CheckedContinuation<Data?, Never>?
     private var readTimeoutWorkItem: DispatchWorkItem?
-    private var l2capContinuation: CheckedContinuation<L2capChannelBox, Error>?
+    private struct PendingL2capOpen {
+        let psm: CBL2CAPPSM
+        let timeoutSeconds: TimeInterval
+        let continuation: CheckedContinuation<L2capChannelBox, Error>
+    }
+    private var l2capOpenQueue: [PendingL2capOpen] = []
+    private var activeL2capOpen: PendingL2capOpen?
     private var l2capTimeoutWorkItem: DispatchWorkItem?
     private var pendingAcks: [String: CheckedContinuation<AcknowledgementPayload?, Never>] = [:]
     private var pendingAckTimeouts: [String: DispatchWorkItem] = [:]
@@ -645,21 +651,19 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
         }
         let cmdId = UUID().uuidString.lowercased()
         let payloadBytes = Data(payloadJson.utf8)
-        var assignedSequence: Int64?
 
         for attempt in 0..<max(1, retries) {
+            // Always allocate a fresh monotonic sequenceNumber on retry (keep cmdId for idempotency)
+            // so interleaved status/sync commands never cause Android to reject retries as stale.
             let result = await sendEnvelopeAndAwaitAckWithSeq(
                 commandType: type,
                 payloadBytes: payloadBytes,
                 authenticated: true,
                 encryptPayload: true,
                 explicitCommandId: cmdId,
-                explicitSequence: assignedSequence,
+                explicitSequence: nil,
                 timeoutSeconds: timeoutSeconds
             )
-            if assignedSequence == nil {
-                assignedSequence = result.usedSequence
-            }
             if let ack = result.ack {
                 if !ack.success && ack.errorCode == .authFailed {
                     let isManual = queue.sync { self.manualDisconnect }
@@ -693,23 +697,45 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
     public func openL2capChannel(psm: Int, timeoutSeconds: TimeInterval = 15) async throws -> L2capChannelBox {
         try await withCheckedThrowingContinuation { continuation in
             queue.async { [weak self] in
-                guard let self, let peripheral = self.activePeripheral else {
+                guard let self, self.activePeripheral != nil else {
                     continuation.resume(throwing: SovereignL2capClient.TransferError.streamUnavailable)
                     return
                 }
-                self.l2capTimeoutWorkItem?.cancel()
-                self.l2capContinuation = continuation
-                peripheral.openL2CAPChannel(CBL2CAPPSM(psm))
-                let timeoutItem = DispatchWorkItem { [weak self] in
-                    guard let self, let pending = self.l2capContinuation else { return }
-                    self.l2capContinuation = nil
-                    self.l2capTimeoutWorkItem = nil
-                    pending.resume(throwing: SovereignL2capClient.TransferError.readTimedOut)
-                }
-                self.l2capTimeoutWorkItem = timeoutItem
-                self.queue.asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutItem)
+                self.l2capOpenQueue.append(
+                    PendingL2capOpen(
+                        psm: CBL2CAPPSM(psm),
+                        timeoutSeconds: timeoutSeconds,
+                        continuation: continuation
+                    )
+                )
+                self.pumpNextL2capOpenLocked()
             }
         }
+    }
+
+    private func pumpNextL2capOpenLocked() {
+        guard activeL2capOpen == nil, !l2capOpenQueue.isEmpty else { return }
+        guard let peripheral = activePeripheral else {
+            let queued = l2capOpenQueue
+            l2capOpenQueue.removeAll()
+            for req in queued {
+                req.continuation.resume(throwing: SovereignL2capClient.TransferError.streamUnavailable)
+            }
+            return
+        }
+        let next = l2capOpenQueue.removeFirst()
+        activeL2capOpen = next
+        l2capTimeoutWorkItem?.cancel()
+        let timeoutItem = DispatchWorkItem { [weak self] in
+            guard let self, let pending = self.activeL2capOpen else { return }
+            self.activeL2capOpen = nil
+            self.l2capTimeoutWorkItem = nil
+            pending.continuation.resume(throwing: SovereignL2capClient.TransferError.readTimedOut)
+            self.pumpNextL2capOpenLocked()
+        }
+        l2capTimeoutWorkItem = timeoutItem
+        queue.asyncAfter(deadline: .now() + next.timeoutSeconds, execute: timeoutItem)
+        peripheral.openL2CAPChannel(next.psm)
     }
 
     // MARK: - Internal GATT Mechanics
@@ -1234,9 +1260,16 @@ public final class SovereignBleCentralManager: NSObject, @unchecked Sendable {
         }
         l2capTimeoutWorkItem?.cancel()
         l2capTimeoutWorkItem = nil
-        if let l = l2capContinuation {
-            l2capContinuation = nil
-            l.resume(throwing: SovereignL2capClient.TransferError.streamUnavailable)
+        if let active = activeL2capOpen {
+            activeL2capOpen = nil
+            active.continuation.resume(throwing: SovereignL2capClient.TransferError.streamUnavailable)
+        }
+        if !l2capOpenQueue.isEmpty {
+            let queued = l2capOpenQueue
+            l2capOpenQueue.removeAll()
+            for req in queued {
+                req.continuation.resume(throwing: SovereignL2capClient.TransferError.streamUnavailable)
+            }
         }
     }
 
@@ -1485,14 +1518,15 @@ extension SovereignBleCentralManager: CBCentralManagerDelegate, CBPeripheralDele
     public func peripheral(_ peripheral: CBPeripheral, didOpen channel: CBL2CAPChannel?, error: Error?) {
         l2capTimeoutWorkItem?.cancel()
         l2capTimeoutWorkItem = nil
-        guard let cont = l2capContinuation else { return }
-        l2capContinuation = nil
+        guard let pending = activeL2capOpen else { return }
+        activeL2capOpen = nil
         if let error {
-            cont.resume(throwing: error)
+            pending.continuation.resume(throwing: error)
         } else if let channel {
-            cont.resume(returning: L2capChannelBox(channel: channel))
+            pending.continuation.resume(returning: L2capChannelBox(channel: channel))
         } else {
-            cont.resume(throwing: SovereignL2capClient.TransferError.streamUnavailable)
+            pending.continuation.resume(throwing: SovereignL2capClient.TransferError.streamUnavailable)
         }
+        pumpNextL2capOpenLocked()
     }
 }

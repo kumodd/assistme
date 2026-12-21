@@ -5,10 +5,9 @@ import UserNotifications
 
 public enum MacDestination: String, CaseIterable, Identifiable, Hashable {
     case ask
-    case sessions
+    case captureHub
     case actions
     case secondMind
-    case journal
     case settings
 
     public var id: String { rawValue }
@@ -16,10 +15,9 @@ public enum MacDestination: String, CaseIterable, Identifiable, Hashable {
     public var title: String {
         switch self {
         case .ask: return "Ask Sunbo"
-        case .sessions: return "Sessions"
+        case .captureHub: return "Capture Hub"
         case .actions: return "Actions"
         case .secondMind: return "2nd Mind"
-        case .journal: return "Journal"
         case .settings: return "Settings"
         }
     }
@@ -27,10 +25,9 @@ public enum MacDestination: String, CaseIterable, Identifiable, Hashable {
     public var systemImage: String {
         switch self {
         case .ask: return "bubble.left.and.text.bubble.right"
-        case .sessions: return "waveform.circle"
+        case .captureHub: return "waveform.circle"
         case .actions: return "checklist"
         case .secondMind: return "brain.head.profile"
-        case .journal: return "mic.circle"
         case .settings: return "gearshape"
         }
     }
@@ -44,13 +41,16 @@ public struct MacRootShellView: View {
     @Bindable public var preferences: MacCompanionPreferences
     @Bindable public var mediaMonitor: SystemMediaUsageMonitor
     @Bindable public var notificationManager: MacNotificationManager
+    @Bindable public var macMeetingCapture: MacMeetingCaptureManager
     @Binding public var selection: MacDestination
 
     @State private var secondMindSegment: SecondMindSegment = .vault
     @State private var settingsSegment: Int = 0
     @State private var sidebarSessionSearch: String = ""
     @State private var sidebarSessionModeFilter: String = "ALL"
+    @State private var hubModeFilter: CaptureHubModeFilter = .all
     @State private var selectedMacSessionId: String? = nil
+    @State private var showMacJournalSheet = false
     @State private var questionText: String = ""
     @State private var showCaptureSheet = false
     @State private var showFaqToolsSheet = false
@@ -68,12 +68,14 @@ public struct MacRootShellView: View {
         preferences: MacCompanionPreferences,
         mediaMonitor: SystemMediaUsageMonitor,
         notificationManager: MacNotificationManager,
+        macMeetingCapture: MacMeetingCaptureManager,
         selection: Binding<MacDestination>
     ) {
         self.controller = controller
         self.preferences = preferences
         self.mediaMonitor = mediaMonitor
         self.notificationManager = notificationManager
+        self.macMeetingCapture = macMeetingCapture
         self._selection = selection
     }
 
@@ -195,11 +197,11 @@ public struct MacRootShellView: View {
             Button("Start Meeting") {
                 let clean = namedMeetingTitle.trimmingCharacters(in: .whitespacesAndNewlines)
                 namedMeetingTitle = ""
-                Task { await controller.startAndroidRecording(.meeting, title: clean) }
+                Task { _ = await macMeetingCapture.startMeeting(title: clean) }
             }
             Button("Cancel", role: .cancel) { namedMeetingTitle = "" }
         } message: {
-            Text("Captures structured speakers & executive brief on Sovereign Vault.")
+            Text("Captures macOS Microphone & System Audio separately via ScreenCaptureKit and sends both streams to Sovereign Vault.")
         }
         .fileImporter(
             isPresented: $showDocFileImporter,
@@ -422,7 +424,51 @@ public struct MacRootShellView: View {
         VStack(alignment: .leading, spacing: 8) {
             sidebarSectionHeader("VAULT CAPTURE")
 
-            if controller.isAndroidSessionActive {
+            if macMeetingCapture.isCapturing {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(SunboPalette.heroCoral)
+                            .frame(width: 7, height: 7)
+                        Text(macMeetingCapture.activeTitle.isEmpty ? "Mac Meeting" : macMeetingCapture.activeTitle)
+                            .font(SunboTypography.labelMedium.weight(.semibold))
+                            .foregroundStyle(SunboPalette.inkPrimary)
+                            .lineLimit(1)
+                        Spacer()
+                        Text(SunboFormatters.formatDurationFriendly(seconds: Int(macMeetingCapture.recordingDurationSeconds)))
+                            .font(SunboTypography.labelSmall.monospacedDigit())
+                            .foregroundStyle(SunboPalette.inkMuted)
+                    }
+                    HStack(spacing: 6) {
+                        StatusPill(
+                            macMeetingCapture.micLevelDb > -45 ? "Mic Live" : "Mic Idle",
+                            fg: macMeetingCapture.micLevelDb > -45 ? SunboPalette.emerald : SunboPalette.inkMuted,
+                            bg: macMeetingCapture.micLevelDb > -45 ? SunboPalette.emeraldSoft : SunboPalette.tonalPill,
+                            systemImage: "mic.fill"
+                        )
+                        StatusPill(
+                            macMeetingCapture.systemAudioLevelDb > -45 ? "System Live" : "System Idle",
+                            fg: macMeetingCapture.systemAudioLevelDb > -45 ? SunboPalette.linkBlue : SunboPalette.inkMuted,
+                            bg: macMeetingCapture.systemAudioLevelDb > -45 ? SunboPalette.linkBlueSoft : SunboPalette.tonalPill,
+                            systemImage: "speaker.wave.2.fill"
+                        )
+                    }
+                }
+                .padding(8)
+                .background(SunboPalette.surfaceMuted, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(SunboPalette.border, lineWidth: 1))
+
+                SoftPillButton(
+                    "Stop & Process",
+                    systemImage: "stop.fill",
+                    fg: .white,
+                    bg: SunboPalette.heroCoral,
+                    border: nil,
+                    fullWidth: true
+                ) {
+                    Task { _ = await macMeetingCapture.stopMeeting() }
+                }
+            } else if controller.isAndroidSessionActive {
                 SoftPillButton(
                     "Bookmark Moment",
                     systemImage: "bookmark.fill",
@@ -451,10 +497,33 @@ public struct MacRootShellView: View {
                     fg: .white,
                     bg: SunboPalette.heroCoral,
                     border: nil,
-                    fullWidth: true,
-                    disabled: !controller.isReady
+                    fullWidth: true
                 ) {
                     showNamedMeetingAlert = true
+                }
+
+                if let captureErr = macMeetingCapture.lastError, !captureErr.isEmpty {
+                    Text(captureErr)
+                        .font(.system(size: 10))
+                        .foregroundStyle(SunboPalette.coralAlert)
+                        .padding(.horizontal, 4)
+                    if macMeetingCapture.permissionActionNeeded == "MIC" {
+                        Button("Open Microphone Settings") {
+                            macMeetingCapture.openMicrophoneSystemSettings()
+                        }
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(SunboPalette.linkBlue)
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 4)
+                    } else if macMeetingCapture.permissionActionNeeded == "SYSTEM" {
+                        Button("Open Screen & System Audio Settings") {
+                            macMeetingCapture.openSystemAudioSystemSettings()
+                        }
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(SunboPalette.linkBlue)
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 4)
+                    }
                 }
 
                 SoftPillButton(
@@ -467,6 +536,19 @@ public struct MacRootShellView: View {
                     disabled: !controller.isReady
                 ) {
                     Task { await controller.startAndroidRecording(.ambient, title: "") }
+                }
+
+                SoftPillButton(
+                    "Voice Journal",
+                    systemImage: "book.closed",
+                    fg: SunboPalette.violetAi,
+                    bg: SunboPalette.violetAi.opacity(0.10),
+                    border: SunboPalette.violetAi.opacity(0.22),
+                    fullWidth: true
+                ) {
+                    hubModeFilter = .journal
+                    selection = .captureHub
+                    showMacJournalSheet = true
                 }
             }
         }
@@ -491,7 +573,8 @@ public struct MacRootShellView: View {
                 Spacer()
                 Button("See All") {
                     selectedMacSessionId = nil
-                    selection = .sessions
+                    hubModeFilter = .all
+                    selection = .captureHub
                 }
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(SunboPalette.linkBlue)
@@ -535,22 +618,23 @@ public struct MacRootShellView: View {
                     .stroke(SunboPalette.border, lineWidth: 1)
             )
 
-            HStack(spacing: 4) {
-                ForEach([("ALL", "All"), ("MEETING", "Meetings"), ("AMBIENT", "Ambient")], id: \.0) { code, label in
-                    let active = sidebarSessionModeFilter == code
-                    Button {
-                        sidebarSessionModeFilter = code
-                    } label: {
-                        Text(label)
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(active ? .white : SunboPalette.inkSecondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3.5)
-                            .background(active ? SunboPalette.linkBlue : SunboPalette.tonalPill, in: Capsule())
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach([("ALL", "All"), ("MEETING", "Meetings"), ("AMBIENT", "Ambient"), ("JOURNALS", "Journals")], id: \.0) { code, label in
+                        let active = sidebarSessionModeFilter == code
+                        Button {
+                            sidebarSessionModeFilter = code
+                        } label: {
+                            Text(label)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(active ? .white : SunboPalette.inkSecondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(active ? SunboPalette.linkBlue : SunboPalette.tonalPill, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
-                Spacer(minLength: 0)
             }
 
             if grouped.isEmpty {
@@ -571,7 +655,7 @@ public struct MacRootShellView: View {
 
                             ForEach(group.sessions, id: \.sessionId) { sess in
                                 let isScoped = controller.activeChatSessionId == sess.sessionId
-                                let isOpened = selection == .sessions && selectedMacSessionId == sess.sessionId
+                                let isOpened = selection == .captureHub && selectedMacSessionId == sess.sessionId
                                 let modeUpper = sess.captureModeName.uppercased()
                                 let modeIcon: String = {
                                     switch modeUpper {
@@ -598,7 +682,7 @@ public struct MacRootShellView: View {
                                 HStack(spacing: 6) {
                                     Button {
                                         selectedMacSessionId = sess.sessionId
-                                        selection = .sessions
+                                        selection = .captureHub
                                     } label: {
                                         HStack(spacing: 8) {
                                             Image(systemName: modeIcon)
@@ -709,12 +793,29 @@ public struct MacRootShellView: View {
         switch selection {
         case .ask:
             macAskWorkspace
-        case .sessions:
+        case .captureHub:
             NavigationStack {
-                VaultAudioTab(
+                UnifiedCaptureHubView(
                     controller: controller,
+                    modeFilter: $hubModeFilter,
+                    liveMacState: CaptureHubLiveMacState(
+                        isCapturing: macMeetingCapture.isCapturing,
+                        title: macMeetingCapture.activeTitle,
+                        durationSeconds: TimeInterval(macMeetingCapture.recordingDurationSeconds),
+                        micSpeechActive: macMeetingCapture.micSpeechActive,
+                        systemSpeechActive: macMeetingCapture.systemSpeechActive,
+                        filteredSilenceSeconds: TimeInterval(macMeetingCapture.filteredSilenceSeconds),
+                        onStartMeeting: { showNamedMeetingAlert = true },
+                        onStopMeeting: { Task { _ = await macMeetingCapture.stopMeeting() } }
+                    ),
                     onOpenSettings: { selection = .settings },
-                    onOpenJournal: { selection = .journal }
+                    onAskAboutContext: { prompt in
+                        selection = .ask
+                        controller.askQuestion(prompt)
+                    },
+                    onSelectRemoteSession: { sid in
+                        selectedMacSessionId = sid
+                    }
                 )
                 .navigationDestination(
                     isPresented: Binding(
@@ -726,6 +827,27 @@ public struct MacRootShellView: View {
                         SessionDetailView(controller: controller, sessionId: sid)
                     }
                 }
+            }
+            .sheet(isPresented: $showMacJournalSheet) {
+                JournalSpaceTab(
+                    controller: controller,
+                    onOpenSettings: {
+                        showMacJournalSheet = false
+                        selection = .settings
+                    },
+                    onAskAboutContext: { prompt in
+                        showMacJournalSheet = false
+                        selection = .ask
+                        controller.askQuestion(prompt)
+                    },
+                    onOpenAudioSession: { tid in
+                        showMacJournalSheet = false
+                        controller.highlightedTranscriptId = tid
+                        hubModeFilter = .all
+                        selection = .captureHub
+                    }
+                )
+                .frame(minWidth: 560, minHeight: 540)
             }
         case .actions:
             VStack(spacing: 0) {
@@ -766,7 +888,7 @@ public struct MacRootShellView: View {
                     selectedSegment: $secondMindSegment,
                     onOpenTranscript: { tid in
                         controller.highlightedTranscriptId = tid
-                        selection = .sessions
+                        selection = .captureHub
                     },
                     onOpenCaptureSheet: { showCaptureSheet = true },
                     onAskAboutContext: { prompt in
@@ -776,19 +898,6 @@ public struct MacRootShellView: View {
                     onOpenSettings: { selection = .settings }
                 )
             }
-        case .journal:
-            JournalSpaceTab(
-                controller: controller,
-                onOpenSettings: { selection = .settings },
-                onAskAboutContext: { prompt in
-                    selection = .ask
-                    controller.askQuestion(prompt)
-                },
-                onOpenAudioSession: { tid in
-                    controller.highlightedTranscriptId = tid
-                    selection = .sessions
-                }
-            )
         case .settings:
             VStack(spacing: 0) {
                 HStack(spacing: 12) {
@@ -816,6 +925,7 @@ public struct MacRootShellView: View {
                             preferences: preferences,
                             mediaMonitor: mediaMonitor,
                             notificationManager: notificationManager,
+                            macMeetingCapture: macMeetingCapture,
                             onSettingsChanged: {
                                 notificationManager.reconcileReminders(snapshot: controller.snapshot)
                             }
@@ -1407,6 +1517,7 @@ public struct MacNotificationSettingsSection: View {
     @Bindable public var preferences: MacCompanionPreferences
     @Bindable public var mediaMonitor: SystemMediaUsageMonitor
     @Bindable public var notificationManager: MacNotificationManager
+    @Bindable public var macMeetingCapture: MacMeetingCaptureManager
     public let onSettingsChanged: () -> Void
 
     public var body: some View {
@@ -1424,6 +1535,81 @@ public struct MacNotificationSettingsSection: View {
 
             MindSurfaceCard {
                 SunboThemePickerView(controller: controller)
+            }
+
+            MindSurfaceCard {
+                GallerySectionLabel(
+                    "Meeting Audio Capture (macOS ScreenCaptureKit)",
+                    subtitle: "Captures Mac Microphone and System Audio simultaneously as separate streams for Meeting Mode. Ambient Mode stays on Sovereign Vault."
+                )
+
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Microphone Permission")
+                            .font(SunboTypography.bodyMedium.weight(.medium))
+                            .foregroundStyle(SunboPalette.inkPrimary)
+                        Text("Captures your voice separately (`MIC` track)")
+                            .font(SunboTypography.labelSmall)
+                            .foregroundStyle(SunboPalette.inkMuted)
+                    }
+                    Spacer()
+                    StatusPill(
+                        macMeetingCapture.micPermission == .authorized ? "Allowed" : (macMeetingCapture.micPermission == .denied ? "Denied" : "Not Requested"),
+                        fg: macMeetingCapture.micPermission == .authorized ? SunboPalette.emerald : (macMeetingCapture.micPermission == .denied ? SunboPalette.coralAlert : SunboPalette.amber),
+                        bg: macMeetingCapture.micPermission == .authorized ? SunboPalette.emeraldSoft : (macMeetingCapture.micPermission == .denied ? SunboPalette.heroCoralSoft : SunboPalette.amberSoft),
+                        dot: true
+                    )
+                    if macMeetingCapture.micPermission != .authorized {
+                        Button(macMeetingCapture.micPermission == .denied ? "Settings" : "Allow") {
+                            if macMeetingCapture.micPermission == .denied {
+                                macMeetingCapture.openMicrophoneSystemSettings()
+                            } else {
+                                Task { _ = await macMeetingCapture.requestMicrophonePermission() }
+                            }
+                        }
+                        .font(SunboTypography.labelSmall.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(SunboPalette.linkBlue, in: Capsule())
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                Rectangle().fill(SunboPalette.borderSubtle).frame(height: 1)
+
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Screen & System Audio Permission")
+                            .font(SunboTypography.bodyMedium.weight(.medium))
+                            .foregroundStyle(SunboPalette.inkPrimary)
+                        Text("Captures remote participants separately (`SYSTEM` track)")
+                            .font(SunboTypography.labelSmall)
+                            .foregroundStyle(SunboPalette.inkMuted)
+                    }
+                    Spacer()
+                    StatusPill(
+                        macMeetingCapture.systemAudioPermission == .authorized ? "Allowed" : (macMeetingCapture.systemAudioPermission == .denied ? "Denied" : "Not Requested"),
+                        fg: macMeetingCapture.systemAudioPermission == .authorized ? SunboPalette.emerald : (macMeetingCapture.systemAudioPermission == .denied ? SunboPalette.coralAlert : SunboPalette.amber),
+                        bg: macMeetingCapture.systemAudioPermission == .authorized ? SunboPalette.emeraldSoft : (macMeetingCapture.systemAudioPermission == .denied ? SunboPalette.heroCoralSoft : SunboPalette.amberSoft),
+                        dot: true
+                    )
+                    if macMeetingCapture.systemAudioPermission != .authorized {
+                        Button(macMeetingCapture.systemAudioPermission == .denied ? "Settings" : "Allow") {
+                            if macMeetingCapture.systemAudioPermission == .denied {
+                                macMeetingCapture.openSystemAudioSystemSettings()
+                            } else {
+                                Task { _ = await macMeetingCapture.requestSystemAudioPermission() }
+                            }
+                        }
+                        .font(SunboTypography.labelSmall.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(SunboPalette.linkBlue, in: Capsule())
+                        .buttonStyle(.plain)
+                    }
+                }
             }
 
             MindSurfaceCard {

@@ -891,6 +891,7 @@ class SovereignBleHostManager @Inject constructor(
     }
 
     private fun removeDeviceSession(device: BluetoothDevice) {
+        l2capServer.closeChannel(device.address)
         val removed = sessions.remove(device.address)
         if (removed != null) {
             if (removed.hasAclHold) {
@@ -1570,7 +1571,8 @@ class SovereignBleHostManager @Inject constructor(
                 sessionEncryptionKey = keys.encryptionKey,
                 sessionHmacKey = keys.hmacKey,
                 sessionContext = session.sessionContext,
-                requireAuth = true
+                requireAuth = true,
+                companionKey = device.address
             )
         } else null
 
@@ -2073,7 +2075,8 @@ class SovereignBleHostManager @Inject constructor(
                 sessionContext = session.sessionContext,
                 requireAuth = true,
                 precomputedDeltaKey = cacheKey,
-                precomputedDeltaGzip = gzipBytes
+                precomputedDeltaGzip = gzipBytes,
+                companionKey = device.address
             )
         } else null
 
@@ -2133,7 +2136,8 @@ class SovereignBleHostManager @Inject constructor(
                 sessionEncryptionKey = keys.encryptionKey,
                 sessionHmacKey = keys.hmacKey,
                 sessionContext = session.sessionContext,
-                requireAuth = true
+                requireAuth = true,
+                companionKey = device.address
             )
         } else null
 
@@ -2417,6 +2421,31 @@ class SovereignBleHostManager @Inject constructor(
                 deviceTierManager.refreshTelemetry()
                 "Loaded ${status.spec.displayName} in ${res.getOrDefault(0L)}ms"
             }
+            SovereignModelAction.LOAD_ALL_MODELS -> {
+                val res = deviceTierManager.ensureAllInstalledModelsLoaded(
+                    reason = "Companion Load All",
+                    isAutomatic = false
+                )
+                if (res.loadedCount == 0 && res.failedMessages.isNotEmpty()) {
+                    return buildAck(
+                        envelope.commandId,
+                        CommandType.SV_MANAGE_MODEL,
+                        false,
+                        ProtocolErrorCode.INTERNAL_ERROR,
+                        res.failedMessages.first()
+                    )
+                }
+                when {
+                    res.loadedCount > 0 && res.failedMessages.isNotEmpty() ->
+                        "Loaded ${res.loadedCount} model(s); failed: ${res.failedMessages.first()}"
+                    res.loadedCount > 0 ->
+                        "Loaded ${res.loadedCount} model(s) on Vault"
+                    res.alreadyLoadedCount > 0 ->
+                        "All installed models already loaded"
+                    else ->
+                        "No local models downloaded on Vault yet"
+                }
+            }
             SovereignModelAction.UNLOAD_MODEL -> {
                 val id = req.modelId?.trim().orEmpty()
                 val status = localModelRegistry.getStatus(id)
@@ -2518,6 +2547,14 @@ class SovereignBleHostManager @Inject constructor(
                 primaryCredentialsStore.setHuggingFaceToken(req.value)
                 if (primaryCredentialsStore.hasHuggingFaceToken()) "Saved encrypted HF token on Vault" else "Cleared HF token on Vault"
             }
+            SovereignModelAction.SET_AUTO_LOAD_ALL_MODELS -> {
+                val enabled = req.value.equals("true", ignoreCase = true) || req.value == "1"
+                primarySettingsRepo.setAutoLoadAllModels(enabled)
+                if (enabled) {
+                    deviceTierManager.triggerAutoLoadAllAsync("Companion enabled auto-load")
+                }
+                "Auto-Load All Models ${if (enabled) "enabled" else "disabled"} on Vault"
+            }
         }
 
         val modelsState = buildModelsStatePayload()
@@ -2581,6 +2618,7 @@ class SovereignBleHostManager @Inject constructor(
             activeEmbeddingBackendId = pri.embeddingBackendId.wireId,
             hasHfToken = primaryCredentialsStore.hasHuggingFaceToken(),
             activeDownloadCount = dlMap.values.count { it.state.isActive },
+            autoLoadAllModels = pri.autoLoadAllModels,
             models = items,
             timestampMs = System.currentTimeMillis()
         )

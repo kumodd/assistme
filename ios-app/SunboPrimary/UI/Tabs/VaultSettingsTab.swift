@@ -358,6 +358,22 @@ public struct VaultSettingsTab: View {
 
             Divider()
 
+            Toggle(isOn: Binding(
+                get: { controller.autoLoadAllModelsOnVault },
+                set: { controller.setVaultAutoLoadAllModels($0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Auto-Load All Models (Vault)")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                    Text("Automatically loads all installed Vault models and reloads them if somehow unloaded.")
+                        .font(.caption)
+                        .foregroundStyle(SunboPalette.inkSecondary)
+                }
+            }
+            .tint(SunboPalette.emerald)
+            .disabled(!controller.isReady)
+
             Toggle(isOn: $controller.autoLoadDownloadedModel) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Auto-Load Downloaded Model")
@@ -369,6 +385,18 @@ public struct VaultSettingsTab: View {
                 }
             }
             .tint(SunboPalette.linkBlue)
+
+            SoftPillButton(
+                controller.isLoadingAllModels ? (controller.loadingAllProgressLabel ?? "Loading All Models…") : "Load All Models",
+                systemImage: "play.fill",
+                fg: .white,
+                bg: (controller.modelStation?.allCoreLoaded == true) ? SunboPalette.emerald : SunboPalette.heroCoral,
+                border: nil,
+                fullWidth: true,
+                disabled: !controller.isReady || controller.isLoadingAllModels || (controller.modelStation?.allCoreLoaded == true)
+            ) {
+                controller.loadAllDownloadedModelsTextFirst()
+            }
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("Reasoning / Thinking Mode")

@@ -29,6 +29,7 @@
 		E8B10C224A5F9177823B9011 /* ExecutiveCompanionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8B10C224A5F9177823B9012 /* ExecutiveCompanionView.swift */; };
 		D54171E00B0099900F796AA1 /* SecondMindHubTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63D91987886552ADF992ECF2 /* SecondMindHubTab.swift */; };
 		79C649BAC574B45BCA44D33D /* VaultAudioTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECF58C12DF124B924724FBCD /* VaultAudioTab.swift */; };
+		UCH00001A52B082132B04DFF /* UnifiedCaptureHubView.swift in Sources */ = {isa = PBXBuildFile; fileRef = UCH00003DF124B924724FBCD /* UnifiedCaptureHubView.swift */; };
 		D34521FC22FCDCF59D5A4371 /* VaultSettingsTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D93167850D03C771D14AFA2 /* VaultSettingsTab.swift */; };
 		20EA315DF7DAFCFCCCBFF4F6 /* SunboTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51D31CB9E54F0E89052EBEB0 /* SunboTheme.swift */; };
 		A1B2C3D4E5F6010100000001 /* CompanionPrivacyLockManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000001 /* CompanionPrivacyLockManager.swift */; };
@@ -57,6 +58,7 @@
 		MACD324CBFF733D974DFB553 /* ExecutiveCompanionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8B10C224A5F9177823B9012 /* ExecutiveCompanionView.swift */; };
 		MACECD3FA4C96BCE90FD223B /* SecondMindHubTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63D91987886552ADF992ECF2 /* SecondMindHubTab.swift */; };
 		MAC10E726C8AF9FE1AAE6FD7 /* VaultAudioTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECF58C12DF124B924724FBCD /* VaultAudioTab.swift */; };
+		UCH00002FF0A7A7D9C1DC93A /* UnifiedCaptureHubView.swift in Sources */ = {isa = PBXBuildFile; fileRef = UCH00003DF124B924724FBCD /* UnifiedCaptureHubView.swift */; };
 		MAC265EA8A595FE954F29870 /* VaultSettingsTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D93167850D03C771D14AFA2 /* VaultSettingsTab.swift */; };
 		MACA155F72CEF359F3792298 /* SunboTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51D31CB9E54F0E89052EBEB0 /* SunboTheme.swift */; };
 		MACC347170AC640FC753BD7C /* CompanionPrivacyLockManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000001 /* CompanionPrivacyLockManager.swift */; };
@@ -70,6 +72,7 @@
 		MAC68D87CD2AB9DE0AF8E409 /* PlatformCompat.swift in Sources */ = {isa = PBXBuildFile; fileRef = MACFD49AC1E55AC32E64C7E5 /* PlatformCompat.swift */; };
 		MACB214DEDF0D92E3562E030 /* MacCompanionPreferences.swift in Sources */ = {isa = PBXBuildFile; fileRef = MACE4627F7FAE74FF5660C61 /* MacCompanionPreferences.swift */; };
 		MAC13705BD4EEA592F6AE8B1 /* SystemMediaUsageMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC40603D491FF30429D7AEC /* SystemMediaUsageMonitor.swift */; };
+		MACMTG01BD4EEA592F6AE8B1 /* MacMeetingCaptureManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = MACMTG02D491FF30429D7AEC /* MacMeetingCaptureManager.swift */; };
 		MACCBE052108BAA442169B67 /* MacNotificationManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = MACD3A61CF1D198B8BFF6C7C /* MacNotificationManager.swift */; };
 		MACABF94EDBAA111E6BAF867 /* MacMenuBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MACC36A34649D2847DB7926B /* MacMenuBarView.swift */; };
 		MAC68CFAB92600234CEE4B94 /* MacRootShellView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC0339F72EAE0B07A93506E /* MacRootShellView.swift */; };
@@ -102,6 +105,7 @@
 		E8B10C224A5F9177823B9012 /* ExecutiveCompanionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExecutiveCompanionView.swift; sourceTree = "<group>"; };
 		63D91987886552ADF992ECF2 /* SecondMindHubTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecondMindHubTab.swift; sourceTree = "<group>"; };
 		ECF58C12DF124B924724FBCD /* VaultAudioTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultAudioTab.swift; sourceTree = "<group>"; };
+		UCH00003DF124B924724FBCD /* UnifiedCaptureHubView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnifiedCaptureHubView.swift; sourceTree = "<group>"; };
 		7D93167850D03C771D14AFA2 /* VaultSettingsTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultSettingsTab.swift; sourceTree = "<group>"; };
 		51D31CB9E54F0E89052EBEB0 /* SunboTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SunboTheme.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F6010200000001 /* CompanionPrivacyLockManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanionPrivacyLockManager.swift; sourceTree = "<group>"; };
@@ -114,6 +118,7 @@
 		MACFD49AC1E55AC32E64C7E5 /* PlatformCompat.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlatformCompat.swift; sourceTree = "<group>"; };
 		MACE4627F7FAE74FF5660C61 /* MacCompanionPreferences.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacCompanionPreferences.swift; sourceTree = "<group>"; };
 		MAC40603D491FF30429D7AEC /* SystemMediaUsageMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemMediaUsageMonitor.swift; sourceTree = "<group>"; };
+		MACMTG02D491FF30429D7AEC /* MacMeetingCaptureManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacMeetingCaptureManager.swift; sourceTree = "<group>"; };
 		MACD3A61CF1D198B8BFF6C7C /* MacNotificationManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacNotificationManager.swift; sourceTree = "<group>"; };
 		MACC36A34649D2847DB7926B /* MacMenuBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacMenuBarView.swift; sourceTree = "<group>"; };
 		MAC0339F72EAE0B07A93506E /* MacRootShellView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacRootShellView.swift; sourceTree = "<group>"; };
@@ -264,6 +269,7 @@
 				E8B10C224A5F9177823B9012 /* ExecutiveCompanionView.swift */,
 				63D91987886552ADF992ECF2 /* SecondMindHubTab.swift */,
 				ECF58C12DF124B924724FBCD /* VaultAudioTab.swift */,
+				UCH00003DF124B924724FBCD /* UnifiedCaptureHubView.swift */,
 				7D93167850D03C771D14AFA2 /* VaultSettingsTab.swift */,
 				A1B2C3D4E5F6010200000004 /* SessionDetailView.swift */,
 				A1B2C3D4E5F6010200000007 /* TranscriptChatTimelineView.swift */,
@@ -307,6 +313,7 @@
 			children = (
 				MACE4627F7FAE74FF5660C61 /* MacCompanionPreferences.swift */,
 				MAC40603D491FF30429D7AEC /* SystemMediaUsageMonitor.swift */,
+				MACMTG02D491FF30429D7AEC /* MacMeetingCaptureManager.swift */,
 				MACD3A61CF1D198B8BFF6C7C /* MacNotificationManager.swift */,
 			);
 			path = Services;
@@ -445,6 +452,7 @@
 				E8B10C224A5F9177823B9011 /* ExecutiveCompanionView.swift in Sources */,
 				D54171E00B0099900F796AA1 /* SecondMindHubTab.swift in Sources */,
 				79C649BAC574B45BCA44D33D /* VaultAudioTab.swift in Sources */,
+				UCH00001A52B082132B04DFF /* UnifiedCaptureHubView.swift in Sources */,
 				D34521FC22FCDCF59D5A4371 /* VaultSettingsTab.swift in Sources */,
 				20EA315DF7DAFCFCCCBFF4F6 /* SunboTheme.swift in Sources */,
 				MAC92550951DB3CCC9C4F83D /* PlatformCompat.swift in Sources */,
@@ -481,6 +489,7 @@
 				MACD324CBFF733D974DFB553 /* ExecutiveCompanionView.swift in Sources */,
 				MACECD3FA4C96BCE90FD223B /* SecondMindHubTab.swift in Sources */,
 				MAC10E726C8AF9FE1AAE6FD7 /* VaultAudioTab.swift in Sources */,
+				UCH00002FF0A7A7D9C1DC93A /* UnifiedCaptureHubView.swift in Sources */,
 				MAC265EA8A595FE954F29870 /* VaultSettingsTab.swift in Sources */,
 				MACA155F72CEF359F3792298 /* SunboTheme.swift in Sources */,
 				MACC347170AC640FC753BD7C /* CompanionPrivacyLockManager.swift in Sources */,
@@ -493,6 +502,7 @@
 				MAC68D87CD2AB9DE0AF8E409 /* PlatformCompat.swift in Sources */,
 				MACB214DEDF0D92E3562E030 /* MacCompanionPreferences.swift in Sources */,
 				MAC13705BD4EEA592F6AE8B1 /* SystemMediaUsageMonitor.swift in Sources */,
+				MACMTG01BD4EEA592F6AE8B1 /* MacMeetingCaptureManager.swift in Sources */,
 				MACCBE052108BAA442169B67 /* MacNotificationManager.swift in Sources */,
 				MACABF94EDBAA111E6BAF867 /* MacMenuBarView.swift in Sources */,
 				MAC68CFAB92600234CEE4B94 /* MacRootShellView.swift in Sources */,

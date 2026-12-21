@@ -1,8 +1,14 @@
 import SunboProtocol
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 public enum SunboRoute: Hashable {
     case sessions
+    case captureHub(CaptureHubModeFilter)
     case sessionDetail(String)
     case transcriptTimeline(String?)
     case actions
@@ -15,6 +21,7 @@ public struct RootShellView: View {
     @Bindable public var controller: RemoteSovereignController
 
     @State private var navPath: [SunboRoute] = []
+    @State private var hubModeFilter: CaptureHubModeFilter = .all
     @State private var secondMindSegment: SecondMindSegment = .vault
     @State private var isSidebarOpen: Bool = false
     @State private var drawerDragOffset: CGFloat = 0
@@ -37,6 +44,8 @@ public struct RootShellView: View {
     @State private var activeSourcesTurn: AskAnswerState?
     @State private var evidenceTarget: EvidenceLookupTarget?
     @State private var showDocFileImporter = false
+    @State private var showPasteDocSheet = false
+    @State private var previewAttachedDoc: AttachedChatDocument?
 
     public init(controller: RemoteSovereignController) {
         self.controller = controller
@@ -194,9 +203,34 @@ public struct RootShellView: View {
                 pendingPromptText = nil
             }
         }
+        .onChange(of: controller.generalChatTurns.last?.queryId) { _, _ in
+            if let q = pendingPromptText,
+               controller.generalChatTurns.last?.question == q {
+                pendingPromptText = nil
+            }
+        }
+        .onChange(of: controller.isAskingRemote) { _, isAsking in
+            if !isAsking, let q = pendingPromptText {
+                if activeDisplayedTurns.last?.question == q || controller.liveAskActivity.phase == .idle {
+                    pendingPromptText = nil
+                }
+            }
+        }
         .onAppear(perform: consumePrefillIfNeeded)
         .onChange(of: controller.prefillAskQuestion) { _, _ in
             consumePrefillIfNeeded()
+        }
+        .sheet(isPresented: $showPasteDocSheet) {
+            PasteGeneralDocSheet(controller: controller)
+        }
+        .sheet(item: $previewAttachedDoc) { doc in
+            AttachedDocPreviewSheet(
+                doc: doc,
+                onRemove: {
+                    controller.removeGeneralDocument(id: doc.id)
+                    previewAttachedDoc = nil
+                }
+            )
         }
         .fileImporter(
             isPresented: $showDocFileImporter,
@@ -226,40 +260,63 @@ public struct RootShellView: View {
                     BackgroundOperationsBanner(controller: controller) {
                         showSettingsSheet = true
                     }
-                    HStack(spacing: 6) {
-                        ForEach(RemoteSovereignController.CompanionChatMode.allCases, id: \.self) { mode in
-                            let selected = controller.activeChatMode == mode
-                            Button {
-                                controller.activeChatMode = mode
-                            } label: {
-                                Label(
-                                    mode == .vault ? "Vault Chat" : "General & Docs",
-                                    systemImage: mode == .vault ? "shield" : "doc.text"
-                                )
-                                .font(SunboTypography.labelSmall.weight(.semibold))
-                                .foregroundStyle(selected ? .white : SunboPalette.inkSecondary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(selected ? (mode == .general ? SunboPalette.violetAi : SunboPalette.linkBlue) : SunboPalette.tonalPill, in: Capsule())
+                    HStack(spacing: 8) {
+                        HStack(spacing: 3) {
+                            ForEach(RemoteSovereignController.CompanionChatMode.allCases, id: \.self) { mode in
+                                let selected = controller.activeChatMode == mode
+                                Button {
+                                    controller.activeChatMode = mode
+                                } label: {
+                                    Label(
+                                        mode == .vault ? "Vault Chat" : "General & Docs",
+                                        systemImage: mode == .vault ? "shield" : "doc.text"
+                                    )
+                                    .font(SunboTypography.labelSmall.weight(.semibold))
+                                    .foregroundStyle(selected ? .white : SunboPalette.inkSecondary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(selected ? (mode == .general ? SunboPalette.violetAi : SunboPalette.linkBlue) : Color.clear, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
+                        .padding(3)
+                        .background(SunboPalette.tonalPill, in: Capsule())
+                        .overlay(Capsule().stroke(SunboPalette.tonalPillBorder, lineWidth: 1))
+
                         Spacer()
+
                         if controller.activeChatMode == .general {
-                            Button {
-                                showDocFileImporter = true
+                            Menu {
+                                Button {
+                                    showDocFileImporter = true
+                                } label: {
+                                    Label("Attach Files (PDF, TXT, MD, CSV…)", systemImage: "doc.badge.plus")
+                                }
+                                Button {
+                                    showPasteDocSheet = true
+                                } label: {
+                                    Label("Paste Text / Snippet…", systemImage: "doc.on.clipboard")
+                                }
+                                if !controller.generalAttachedDocuments.isEmpty {
+                                    Divider()
+                                    Button(role: .destructive) {
+                                        controller.clearGeneralDocuments()
+                                    } label: {
+                                        Label("Clear Attached Docs", systemImage: "trash")
+                                    }
+                                }
                             } label: {
                                 Label(
-                                    controller.generalAttachedDocuments.isEmpty ? "Attach Doc" : "\(controller.generalAttachedDocuments.count) Doc(s)",
+                                    controller.generalAttachedDocuments.isEmpty ? "Attach" : "\(controller.generalAttachedDocuments.count) Doc\(controller.generalAttachedDocuments.count == 1 ? "" : "s")",
                                     systemImage: "paperclip"
                                 )
                                 .font(SunboTypography.labelSmall.weight(.semibold))
                                 .foregroundStyle(SunboPalette.violetAi)
-                                .padding(.horizontal, 9)
+                                .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
                                 .background(SunboPalette.violetAiSoft, in: Capsule())
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                     .padding(.horizontal, 14)
@@ -269,22 +326,48 @@ public struct RootShellView: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 6) {
                                 ForEach(controller.generalAttachedDocuments) { doc in
-                                    HStack(spacing: 4) {
-                                        Text(doc.fileName)
-                                            .font(SunboTypography.labelSmall)
-                                            .lineLimit(1)
+                                    HStack(spacing: 5) {
+                                        Button {
+                                            previewAttachedDoc = doc
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Image(systemName: doc.fileExtension == "pdf" ? "doc.richtext" : "doc.text")
+                                                    .font(.caption2.weight(.semibold))
+                                                Text(doc.fileName)
+                                                    .font(SunboTypography.labelSmall.weight(.medium))
+                                                    .lineLimit(1)
+                                                Text("(\(doc.shortSizeLabel))")
+                                                    .font(.system(size: 10).monospacedDigit())
+                                                    .foregroundStyle(SunboPalette.inkMuted)
+                                            }
+                                        }
+                                        .buttonStyle(.plain)
+
                                         Button {
                                             controller.removeGeneralDocument(id: doc.id)
                                         } label: {
                                             Image(systemName: "xmark.circle.fill")
                                                 .font(.caption2)
+                                                .foregroundStyle(SunboPalette.inkMuted)
                                         }
                                         .buttonStyle(.plain)
+                                        .accessibilityLabel("Remove \(doc.fileName)")
                                     }
                                     .foregroundStyle(SunboPalette.violetAi)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 4)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
                                     .background(SunboPalette.violetAiSoft, in: Capsule())
+                                }
+                                if controller.generalAttachedDocuments.count > 1 {
+                                    Button("Clear") {
+                                        controller.clearGeneralDocuments()
+                                    }
+                                    .font(SunboTypography.labelSmall.weight(.semibold))
+                                    .foregroundStyle(SunboPalette.heroCoral)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(SunboPalette.heroCoralSoft, in: Capsule())
+                                    .buttonStyle(.plain)
                                 }
                             }
                             .padding(.horizontal, 14)
@@ -300,11 +383,28 @@ public struct RootShellView: View {
                 .navigationDestination(for: SunboRoute.self) { route in
                     switch route {
                     case .sessions:
-                        VaultAudioTab(
+                        UnifiedCaptureHubView(
                             controller: controller,
+                            modeFilter: $hubModeFilter,
                             onOpenSettings: { showSettingsSheet = true },
-                            onOpenJournal: { showJournalSheet = true }
+                            onAskAboutContext: { prompt in
+                                navPath.removeAll()
+                                submitPromptText(prompt)
+                            }
                         )
+                    case .captureHub(let initialFilter):
+                        UnifiedCaptureHubView(
+                            controller: controller,
+                            modeFilter: $hubModeFilter,
+                            onOpenSettings: { showSettingsSheet = true },
+                            onAskAboutContext: { prompt in
+                                navPath.removeAll()
+                                submitPromptText(prompt)
+                            }
+                        )
+                        .onAppear {
+                            hubModeFilter = initialFilter
+                        }
                     case .sessionDetail(let sid):
                         SessionDetailView(controller: controller, sessionId: sid)
                     case .transcriptTimeline(let sid):
@@ -455,19 +555,22 @@ public struct RootShellView: View {
 
                 Button {
                     pendingPromptText = nil
-                    controller.startNewAskSession()
+                    if controller.activeChatMode == .general {
+                        controller.startNewGeneralChat()
+                    } else {
+                        controller.startNewAskSession()
+                    }
                 } label: {
+                    let isEmptyThread = activeDisplayedTurns.isEmpty
+                        && !controller.isAskingRemote
+                        && (controller.activeChatMode != .general || controller.generalAttachedDocuments.isEmpty)
                     Image(systemName: "square.and.pencil")
                         .font(.body.weight(.medium))
-                        .foregroundStyle(
-                            (controller.askSessionTurns.isEmpty && !controller.isAskingRemote)
-                                ? SunboPalette.inkMuted
-                                : SunboPalette.inkPrimary
-                        )
+                        .foregroundStyle(isEmptyThread ? SunboPalette.inkMuted : SunboPalette.inkPrimary)
                         .frame(width: 34, height: 34)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("New Chat")
+                .accessibilityLabel(controller.activeChatMode == .general ? "New General Chat" : "New Chat")
             }
         }
         .padding(.horizontal, 12)
@@ -512,21 +615,7 @@ public struct RootShellView: View {
                 LazyVStack(alignment: .leading, spacing: 18) {
                     if !hasActiveThread {
                         if controller.activeChatMode == .general {
-                            VStack(spacing: 12) {
-                                StatusPill("General & Docs • Isolated from Meetings", fg: SunboPalette.violetAi, bg: SunboPalette.violetAiSoft, systemImage: "lock.doc")
-                                Text("Ask anything or attach PDFs & docs")
-                                    .font(SunboTypography.titleLarge)
-                                    .foregroundStyle(SunboPalette.inkPrimary)
-                                Text("Uses your local Vault Text model without mixing into meeting notes or tasks.")
-                                    .font(SunboTypography.bodySmall)
-                                    .foregroundStyle(SunboPalette.inkSecondary)
-                                    .multilineTextAlignment(.center)
-                                SoftPillButton("Attach PDF, TXT, MD, CSV…", systemImage: "paperclip", fg: .white, bg: SunboPalette.violetAi, border: nil) {
-                                    showDocFileImporter = true
-                                }
-                            }
-                            .padding(.top, 42)
-                            .frame(maxWidth: .infinity)
+                            generalEmptyWelcomeState
                         } else {
                             emptyChatWelcomeState
                         }
@@ -566,7 +655,7 @@ public struct RootShellView: View {
                     proxy.scrollTo("chat_bottom", anchor: .bottom)
                 }
             }
-            .onChange(of: controller.askSessionTurns.count) { _, _ in
+            .onChange(of: activeDisplayedTurns.count) { _, _ in
                 withAnimation(.easeOut(duration: 0.2)) {
                     proxy.scrollTo("chat_bottom", anchor: .bottom)
                 }
@@ -619,6 +708,9 @@ public struct RootShellView: View {
 
             // One-tap Quick Built-In Tools (ChatGPT action strip style)
             HStack(spacing: 8) {
+                quickWelcomeToolButton(title: "Docs", systemImage: "doc.text", tint: SunboPalette.violetAi) {
+                    controller.activeChatMode = .general
+                }
                 quickWelcomeToolButton(title: "Timeline", systemImage: "bubble.left.and.text.bubble.right", tint: SunboPalette.heroCoral) {
                     navPath = [.transcriptTimeline(controller.activeChatSessionId)]
                 }
@@ -704,6 +796,102 @@ public struct RootShellView: View {
             }
 
             Spacer(minLength: 14)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private var generalEmptyWelcomeState: some View {
+        let hasDocs = !controller.generalAttachedDocuments.isEmpty
+        let starterPrompts: [String] = hasDocs
+            ? [
+                "Summarize the key points and takeaways from my attached document(s)",
+                "Extract every deadline, action item, and number from my attached document(s)",
+                "Identify risks, gaps, or open questions in my attached document(s)",
+                "Explain my attached document(s) in simple executive bullets"
+            ]
+            : [
+                "Help me draft a concise, executive-ready email",
+                "Explain pros and cons of local on-device AI vs cloud APIs",
+                "Turn rough bullet points into a clear structured plan",
+                "Brainstorm 5 sharp questions to ask in a vendor review"
+            ]
+
+        return VStack(spacing: 16) {
+            Spacer(minLength: 18)
+
+            VStack(spacing: 10) {
+                StatusPill(
+                    "General & Docs • Isolated from Meetings",
+                    fg: SunboPalette.violetAi,
+                    bg: SunboPalette.violetAiSoft,
+                    systemImage: "lock.doc"
+                )
+                Text("Ask anything or chat with docs")
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(SunboPalette.inkPrimary)
+                Text("Runs locally on your Vault Text model — separate from meetings, notes & tasks.")
+                    .font(.caption)
+                    .foregroundStyle(SunboPalette.inkMuted)
+                    .multilineTextAlignment(.center)
+            }
+
+            HStack(spacing: 10) {
+                SoftPillButton(
+                    "Attach Files",
+                    systemImage: "paperclip",
+                    fg: .white,
+                    bg: SunboPalette.violetAi,
+                    border: nil,
+                    fullWidth: true
+                ) {
+                    showDocFileImporter = true
+                }
+                SoftPillButton(
+                    "Paste Text",
+                    systemImage: "doc.on.clipboard",
+                    fg: SunboPalette.violetAi,
+                    bg: SunboPalette.violetAiSoft,
+                    border: SunboPalette.violetAi.opacity(0.25),
+                    fullWidth: true
+                ) {
+                    showPasteDocSheet = true
+                }
+            }
+
+            VStack(spacing: 8) {
+                ForEach(starterPrompts, id: \.self) { prompt in
+                    Button {
+                        submitPromptText(prompt)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text(prompt)
+                                .font(.subheadline)
+                                .foregroundStyle(SunboPalette.inkPrimary)
+                                .multilineTextAlignment(.leading)
+                            Spacer()
+                            Image(systemName: "arrow.up.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(SunboPalette.violetAi)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .background(SunboPalette.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(SunboPalette.border, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!controller.isReady)
+                    .opacity(controller.isReady ? 1 : 0.6)
+                }
+            }
+
+            if !controller.isReady {
+                Text("Connect to Sovereign Vault over Bluetooth to run local General & Docs inference.")
+                    .font(.caption2)
+                    .foregroundStyle(SunboPalette.inkMuted)
+                    .multilineTextAlignment(.center)
+            }
+
+            Spacer(minLength: 12)
         }
         .frame(maxWidth: .infinity)
     }
@@ -1020,7 +1208,39 @@ public struct RootShellView: View {
                         .background(thinkingPref == .off ? SunboPalette.surfaceMuted : SunboPalette.amberSoft, in: Capsule())
                 }
 
-                if let sess = scopedSession {
+                if controller.activeChatMode == .general {
+                    Label("Isolated • No Meetings", systemImage: "lock.doc")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(SunboPalette.violetAi)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(SunboPalette.violetAiSoft, in: Capsule())
+
+                    Button {
+                        showDocFileImporter = true
+                    } label: {
+                        Label("+ File", systemImage: "paperclip")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(SunboPalette.violetAi)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(SunboPalette.surfaceMuted, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        showPasteDocSheet = true
+                    } label: {
+                        Label("+ Paste Text", systemImage: "doc.on.clipboard")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(SunboPalette.violetAi)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(SunboPalette.surfaceMuted, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    if let sess = scopedSession {
                         let label = sess.title.isEmpty
                             ? (UnifiedRecordingMode.fromWire(sess.captureModeName)?.displayName ?? "Session")
                             : sess.title
@@ -1075,6 +1295,7 @@ public struct RootShellView: View {
                         .padding(.vertical, 5)
                         .background(SunboPalette.surfaceMuted, in: Capsule())
                     }
+                }
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 6)
@@ -1086,105 +1307,172 @@ public struct RootShellView: View {
     private var chatComposerBar: some View {
         let trimmed = questionText.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        let isGeneral = controller.activeChatMode == .general
+        let composerPlaceholder: String = {
+            if isGeneral {
+                let n = controller.generalAttachedDocuments.count
+                return n > 0
+                    ? "Ask about your \(n) attached doc\(n == 1 ? "" : "s")…"
+                    : "Ask anything or attach docs…"
+            }
+            return "Message Sunbo"
+        }()
+
         return HStack(alignment: .bottom, spacing: 8) {
-            Menu {
-                Section("Quick Built-in Tools") {
+            if isGeneral {
+                Menu {
                     Button {
-                        showFaqToolsSheet = true
+                        showDocFileImporter = true
                     } label: {
-                        Label("FAQs & Custom Prompts…", systemImage: "sparkles.rectangle.stack")
+                        Label("Attach Files (PDF, TXT, MD, CSV…)", systemImage: "doc.badge.plus")
                     }
                     Button {
-                        showQuickTaskSheet = true
+                        showPasteDocSheet = true
                     } label: {
-                        Label("Add Task / Reminder…", systemImage: "checklist")
+                        Label("Paste Text / Snippet…", systemImage: "doc.on.clipboard")
+                    }
+                    if !controller.generalAttachedDocuments.isEmpty {
+                        Divider()
+                        Button(role: .destructive) {
+                            controller.clearGeneralDocuments()
+                        } label: {
+                            Label("Clear Attached Docs", systemImage: "trash")
+                        }
+                    }
+                    Divider()
+                    Button {
+                        pendingPromptText = nil
+                        controller.startNewGeneralChat()
+                    } label: {
+                        Label("New General Chat", systemImage: "square.and.pencil")
                     }
                     Button {
-                        showCaptureSheet = true
+                        controller.activeChatMode = .vault
                     } label: {
-                        Label("Save Quick Text Note…", systemImage: "note.text.badge.plus")
+                        Label("Switch to Vault Chat", systemImage: "shield")
                     }
-                    Button {
-                        showScopePickerSheet = true
-                    } label: {
-                        Label(
-                            controller.activeChatSessionId == nil ? "Scope Chat to Session…" : "Change Chat Scope…",
-                            systemImage: "scope"
-                        )
-                    }
-                    Button {
-                        showRenameSpeakerSheet = true
-                    } label: {
-                        Label("Rename Diarized Speaker…", systemImage: "person.crop.circle.badge.checkmark")
-                    }
-                    .disabled(controller.snapshot.conversationSessions.isEmpty)
-                    Button {
-                        submitPromptText("Summarize my latest meeting end-to-end with decisions and action items")
-                    } label: {
-                        Label("Summarize Latest Meeting", systemImage: "doc.text.magnifyingglass")
-                    }
-                    .disabled(!controller.isReady)
-                    Button {
-                        controller.generateReport(.dailyExecutiveBriefing)
-                    } label: {
-                        Label("Generate Today's Brief", systemImage: "newspaper")
-                    }
-                    .disabled(!controller.isReady)
+                } label: {
+                    Image(systemName: "paperclip")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 34, height: 34)
+                        .background(SunboPalette.violetAi, in: Circle())
                 }
-
-                Section("Record on Sovereign Vault") {
-                    Button {
-                        Task { await controller.startAndroidRecording(.meeting) }
-                    } label: {
-                        Label("Start Meeting", systemImage: "person.2.wave.2")
+                .accessibilityLabel("Attach documents or switch chat mode")
+            } else {
+                Menu {
+                    Section("General & Docs Chat") {
+                        Button {
+                            showDocFileImporter = true
+                        } label: {
+                            Label("Attach Doc (General Chat)…", systemImage: "paperclip")
+                        }
+                        Button {
+                            controller.activeChatMode = .general
+                            showPasteDocSheet = true
+                        } label: {
+                            Label("Paste Text (General Chat)…", systemImage: "doc.on.clipboard")
+                        }
                     }
-                    .disabled(!controller.isReady || controller.isAndroidSessionActive)
 
-                    Button {
-                        namedMeetingTitle = ""
-                        showNamedMeetingAlert = true
-                    } label: {
-                        Label("Named Meeting…", systemImage: "square.and.pencil")
+                    Section("Quick Built-in Tools") {
+                        Button {
+                            showFaqToolsSheet = true
+                        } label: {
+                            Label("FAQs & Custom Prompts…", systemImage: "sparkles.rectangle.stack")
+                        }
+                        Button {
+                            showQuickTaskSheet = true
+                        } label: {
+                            Label("Add Task / Reminder…", systemImage: "checklist")
+                        }
+                        Button {
+                            showCaptureSheet = true
+                        } label: {
+                            Label("Save Quick Text Note…", systemImage: "note.text.badge.plus")
+                        }
+                        Button {
+                            showScopePickerSheet = true
+                        } label: {
+                            Label(
+                                controller.activeChatSessionId == nil ? "Scope Chat to Session…" : "Change Chat Scope…",
+                                systemImage: "scope"
+                            )
+                        }
+                        Button {
+                            showRenameSpeakerSheet = true
+                        } label: {
+                            Label("Rename Diarized Speaker…", systemImage: "person.crop.circle.badge.checkmark")
+                        }
+                        .disabled(controller.snapshot.conversationSessions.isEmpty)
+                        Button {
+                            submitPromptText("Summarize my latest meeting end-to-end with decisions and action items")
+                        } label: {
+                            Label("Summarize Latest Meeting", systemImage: "doc.text.magnifyingglass")
+                        }
+                        .disabled(!controller.isReady)
+                        Button {
+                            controller.generateReport(.dailyExecutiveBriefing)
+                        } label: {
+                            Label("Generate Today's Brief", systemImage: "newspaper")
+                        }
+                        .disabled(!controller.isReady)
                     }
-                    .disabled(!controller.isReady || controller.isAndroidSessionActive)
 
-                    Button {
-                        Task { await controller.startAndroidRecording(.ambient) }
-                    } label: {
-                        Label("Start Ambient Listening", systemImage: "mic.fill")
+                    Section("Record on Sovereign Vault") {
+                        Button {
+                            Task { await controller.startAndroidRecording(.meeting) }
+                        } label: {
+                            Label("Start Meeting", systemImage: "person.2.wave.2")
+                        }
+                        .disabled(!controller.isReady || controller.isAndroidSessionActive)
+
+                        Button {
+                            namedMeetingTitle = ""
+                            showNamedMeetingAlert = true
+                        } label: {
+                            Label("Named Meeting…", systemImage: "square.and.pencil")
+                        }
+                        .disabled(!controller.isReady || controller.isAndroidSessionActive)
+
+                        Button {
+                            Task { await controller.startAndroidRecording(.ambient) }
+                        } label: {
+                            Label("Start Ambient Listening", systemImage: "mic.fill")
+                        }
+                        .disabled(!controller.isReady || controller.isAndroidSessionActive)
                     }
-                    .disabled(!controller.isReady || controller.isAndroidSessionActive)
+
+                    Section("Capture on iPhone") {
+                        Button {
+                            Task { await controller.startIphoneRecording(.voiceJournal) }
+                        } label: {
+                            Label("Voice Journal", systemImage: "book.closed")
+                        }
+                        Button {
+                            Task { await controller.startQuickCaptureOneTap() }
+                        } label: {
+                            Label("1-Tap Quick Voice", systemImage: "iphone")
+                        }
+                    }
+
+                    Section("Settings") {
+                        Button {
+                            showSettingsSheet = true
+                        } label: {
+                            Label("Customize Tool Prompts & AI…", systemImage: "slider.horizontal.3")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(SunboPalette.inkSecondary)
+                        .frame(width: 34, height: 34)
+                        .background(SunboPalette.surfaceMuted, in: Circle())
                 }
-
-                Section("Capture on iPhone") {
-                    Button {
-                        Task { await controller.startIphoneRecording(.voiceJournal) }
-                    } label: {
-                        Label("Voice Journal", systemImage: "book.closed")
-                    }
-                    Button {
-                        Task { await controller.startQuickCaptureOneTap() }
-                    } label: {
-                        Label("1-Tap Quick Voice", systemImage: "iphone")
-                    }
-                }
-
-                Section("Settings") {
-                    Button {
-                        showSettingsSheet = true
-                    } label: {
-                        Label("Customize Tool Prompts & AI…", systemImage: "slider.horizontal.3")
-                    }
-                }
-            } label: {
-                Image(systemName: "plus")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(SunboPalette.inkSecondary)
-                    .frame(width: 34, height: 34)
-                    .background(SunboPalette.surfaceMuted, in: Circle())
             }
 
-            TextField("Message Sunbo", text: $questionText, axis: .vertical)
+            TextField(composerPlaceholder, text: $questionText, axis: .vertical)
                 .lineLimit(1...5)
                 .focused($composerFocused)
                 .font(.subheadline)
@@ -1318,7 +1606,21 @@ public struct RootShellView: View {
                         badge: nil
                     ) {
                         pendingPromptText = nil
-                        controller.startNewAskSession()
+                        if controller.activeChatMode == .general {
+                            controller.startNewGeneralChat()
+                        } else {
+                            controller.startNewAskSession()
+                        }
+                        closeSidebar()
+                    }
+
+                    drawerNavRow(
+                        title: "General & Docs",
+                        systemImage: "doc.text",
+                        badge: controller.generalAttachedDocuments.isEmpty ? nil : "\(controller.generalAttachedDocuments.count)"
+                    ) {
+                        controller.activeChatMode = .general
+                        navPath = []
                         closeSidebar()
                     }
 
@@ -1332,12 +1634,13 @@ public struct RootShellView: View {
                     }
 
                     drawerNavRow(
-                        title: "Sessions",
-                        systemImage: "text.bubble",
+                        title: "Capture Hub",
+                        systemImage: "waveform.circle",
                         badge: controller.snapshot.conversationSessions.isEmpty ? nil : "\(controller.snapshot.conversationSessions.count)"
                     ) {
                         closeSidebar()
-                        navPath = [.sessions]
+                        hubModeFilter = .all
+                        navPath = [.captureHub(.all)]
                     }
 
                     drawerNavRow(
@@ -2098,5 +2401,129 @@ struct ChatRenameSpeakerSheet: View {
                 }
             }
         }
+    }
+}
+
+private struct PasteGeneralDocSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Bindable var controller: RemoteSovereignController
+    @State private var title: String = ""
+    @State private var content: String = ""
+
+    private var charCount: Int {
+        content.trimmingCharacters(in: .whitespacesAndNewlines).count
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Title (Optional)") {
+                    TextField("e.g. Vendor Contract Notes", text: $title)
+                }
+                Section {
+                    HStack {
+                        Text("\(charCount) / \(AttachedDocumentExtractor.maxCharsPerDocument) chars")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(charCount > AttachedDocumentExtractor.maxCharsPerDocument ? SunboPalette.amber : SunboPalette.inkMuted)
+                        Spacer()
+                        Button {
+                            #if canImport(UIKit)
+                            if let str = UIPasteboard.general.string, !str.isEmpty {
+                                content = str
+                            }
+                            #elseif canImport(AppKit)
+                            if let str = NSPasteboard.general.string(forType: .string), !str.isEmpty {
+                                content = str
+                            }
+                            #endif
+                        } label: {
+                            Label("Paste from Clipboard", systemImage: "doc.on.clipboard")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(SunboPalette.violetAi)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    TextEditor(text: $content)
+                        .frame(minHeight: 220)
+                        .font(.subheadline)
+                } header: {
+                    Text("Document Text")
+                } footer: {
+                    Text("Processed 100% locally on your Sovereign Vault Text model — zero cloud upload and isolated from meeting notes. Text above 8,000 characters is truncated.")
+                }
+            }
+            .navigationTitle("Paste Text")
+            .sunboInlineNavigationBar()
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Attach") {
+                        controller.activeChatMode = .general
+                        controller.attachGeneralPastedText(title: title, text: content)
+                        dismiss()
+                    }
+                    .disabled(charCount == 0)
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 460, minHeight: 420)
+        #endif
+    }
+}
+
+private struct AttachedDocPreviewSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let doc: AttachedChatDocument
+    let onRemove: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 8) {
+                        StatusPill(
+                            doc.fileExtension.uppercased(),
+                            fg: SunboPalette.violetAi,
+                            bg: SunboPalette.violetAiSoft,
+                            systemImage: doc.fileExtension == "pdf" ? "doc.richtext" : "doc.text"
+                        )
+                        StatusPill(doc.shortSizeLabel, fg: SunboPalette.inkSecondary, bg: SunboPalette.tonalPill)
+                        if doc.wasTruncated {
+                            StatusPill("Truncated at 8k chars", fg: SunboPalette.amber, bg: SunboPalette.amberSoft)
+                        }
+                        Spacer()
+                    }
+
+                    Text(doc.extractedText)
+                        .font(.callout.monospaced())
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                        .background(SunboPalette.surfaceMuted, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .padding(16)
+            }
+            .navigationTitle(doc.fileName)
+            .sunboInlineNavigationBar()
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Remove", role: .destructive) {
+                        onRemove()
+                        dismiss()
+                    }
+                    .foregroundStyle(SunboPalette.heroCoral)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 500, minHeight: 440)
+        #endif
     }
 }

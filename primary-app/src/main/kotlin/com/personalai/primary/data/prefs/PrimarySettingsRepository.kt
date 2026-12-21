@@ -71,7 +71,8 @@ data class PrimaryAppSettings(
     val appLockEnabled: Boolean = false,
     val appLockTimeoutSeconds: Int = 60,
     val customAskInstructions: String = "",
-    val askToolPolicyMode: String = "AUTO_ALL"
+    val askToolPolicyMode: String = "AUTO_ALL",
+    val autoLoadAllModels: Boolean = false
 )
 
 @Singleton
@@ -105,6 +106,7 @@ class PrimarySettingsRepository @Inject constructor(
         val APP_LOCK_TIMEOUT_SECONDS = intPreferencesKey("app_lock_timeout_seconds")
         val CUSTOM_ASK_INSTRUCTIONS = stringPreferencesKey("custom_ask_instructions")
         val ASK_TOOL_POLICY_MODE = stringPreferencesKey("ask_tool_policy_mode")
+        val AUTO_LOAD_ALL_MODELS = booleanPreferencesKey("auto_load_all_models")
     }
 
     val settingsFlow: Flow<PrimaryAppSettings> = context.primaryDataStore.data.map { prefs ->
@@ -152,7 +154,8 @@ class PrimarySettingsRepository @Inject constructor(
             appLockEnabled = prefs[Keys.APP_LOCK_ENABLED] ?: false,
             appLockTimeoutSeconds = (prefs[Keys.APP_LOCK_TIMEOUT_SECONDS] ?: 60).coerceIn(0, 3600),
             customAskInstructions = prefs[Keys.CUSTOM_ASK_INSTRUCTIONS].orEmpty(),
-            askToolPolicyMode = prefs[Keys.ASK_TOOL_POLICY_MODE]?.takeIf { it.isNotBlank() } ?: "AUTO_ALL"
+            askToolPolicyMode = prefs[Keys.ASK_TOOL_POLICY_MODE]?.takeIf { it.isNotBlank() } ?: "AUTO_ALL",
+            autoLoadAllModels = prefs[Keys.AUTO_LOAD_ALL_MODELS] ?: false
         )
     }
 
@@ -278,5 +281,9 @@ class PrimarySettingsRepository @Inject constructor(
 
     suspend fun setAskToolPolicyMode(mode: String) {
         context.primaryDataStore.edit { it[Keys.ASK_TOOL_POLICY_MODE] = mode.trim().ifEmpty { "AUTO_ALL" } }
+    }
+
+    suspend fun setAutoLoadAllModels(enabled: Boolean) {
+        context.primaryDataStore.edit { it[Keys.AUTO_LOAD_ALL_MODELS] = enabled }
     }
 }

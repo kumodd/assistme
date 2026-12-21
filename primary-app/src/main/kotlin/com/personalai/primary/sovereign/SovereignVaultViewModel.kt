@@ -129,6 +129,7 @@ data class SovereignVaultUiState(
     val aiRuntimeState: AiRuntimeInstallState = AiRuntimeInstallState.Checking,
     val localModels: List<LocalModelStatus> = emptyList(),
     val busyModelIds: Set<String> = emptySet(),
+    val isLoadingAllModels: Boolean = false,
     val localAiNotice: String? = null,
     val insights: SecondMindInsightsSnapshot = SecondMindInsightsSnapshot(),
     val tasks: List<TaskReminderEntity> = emptyList(),
@@ -137,6 +138,7 @@ data class SovereignVaultUiState(
     val completedMeetingSessionId: String? = null,
     val recentMeetings: List<ConversationSessionEntity> = emptyList(),
     val recentJournalAndQuickSessions: List<ConversationSessionEntity> = emptyList(),
+    val allSessions: List<ConversationSessionEntity> = emptyList(),
     val voiceProfiles: List<VoiceProfileEntity> = emptyList(),
     val peopleCount: Int = 0,
     val companiesCount: Int = 0,
@@ -438,13 +440,13 @@ class SovereignVaultViewModel @Inject constructor(
     }
 
     private val runtimeBundleFlow = combine(
-        deviceTierManager.snapshot,
+        combine(deviceTierManager.snapshot, deviceTierManager.isLoadingAllModels) { s, loadingAll -> s to loadingAll },
         aiRuntimeManager.state,
         localModelRegistry.models,
         _localAiNotice,
         _busyModelIds
-    ) { snap, runtimeState, models, notice, busyIds ->
-        RuntimeBundle(snap, runtimeState, models, notice, busyIds)
+    ) { (snap, loadingAll), runtimeState, models, notice, busyIds ->
+        RuntimeBundle(snap, runtimeState, models, notice, busyIds, loadingAll)
     }
 
     private val executiveSummaryCountsFlow = combine(
@@ -590,6 +592,7 @@ class SovereignVaultViewModel @Inject constructor(
             aiRuntimeState = rtB.aiRuntimeState,
             localModels = rtB.models,
             busyModelIds = rtB.busyModelIds,
+            isLoadingAllModels = rtB.isLoadingAllModels,
             localAiNotice = rtB.notice,
             insights = memB.insights,
             tasks = memB.tasks,
@@ -598,6 +601,7 @@ class SovereignVaultViewModel @Inject constructor(
             completedMeetingSessionId = modeBundle.completedMeetingSessionId,
             recentMeetings = modeBundle.meetings,
             recentJournalAndQuickSessions = modeBundle.journals,
+            allSessions = audB.sessionMetadataById.values.sortedByDescending { maxOf(it.updatedAtMs, it.startTimestampMs) },
             voiceProfiles = modeBundle.profiles,
             peopleCount = modeBundle.peopleCount,
             companiesCount = modeBundle.companiesCount,
@@ -826,6 +830,39 @@ class SovereignVaultViewModel @Inject constructor(
         viewModelScope.launch(Dispatchers.IO) {
             deviceTierManager.releaseTransientModelsImmediately("Manual RAM release on Vault")
             _localAiNotice.value = "Released LLM & embedding RAM while keeping Silero VAD + ASR active."
+        }
+    }
+
+    fun loadAllModelsFromHome() {
+        if (deviceTierManager.isLoadingAllModels.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = deviceTierManager.ensureAllInstalledModelsLoaded(
+                reason = "Vault Home Load All",
+                isAutomatic = false
+            )
+            _storageNotice.value = when {
+                res.loadedCount > 0 && res.failedMessages.isNotEmpty() ->
+                    "Loaded ${res.loadedCount} model(s). Failed: ${res.failedMessages.first()}"
+                res.loadedCount > 0 ->
+                    "Loaded ${res.loadedCount} installed model(s) into Vault RAM."
+                res.failedMessages.isNotEmpty() ->
+                    "Load failed: ${res.failedMessages.first()}"
+                res.alreadyLoadedCount > 0 ->
+                    "All installed models are already loaded."
+                else ->
+                    "No local models downloaded yet."
+            }
+        }
+    }
+
+    fun setAutoLoadAllModels(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            primarySettingsRepo.setAutoLoadAllModels(enabled)
+            _storageNotice.value = if (enabled) {
+                "Auto-Load All Models enabled — unloaded models will reload automatically."
+            } else {
+                "Auto-Load All Models disabled."
+            }
         }
     }
 
@@ -1443,7 +1480,8 @@ class SovereignVaultViewModel @Inject constructor(
         val aiRuntimeState: AiRuntimeInstallState,
         val models: List<LocalModelStatus>,
         val notice: String?,
-        val busyModelIds: Set<String> = emptySet()
+        val busyModelIds: Set<String> = emptySet(),
+        val isLoadingAllModels: Boolean = false
     )
 
     private data class ExecutiveCountsSnapshot(

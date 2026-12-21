@@ -190,6 +190,8 @@ fun SovereignVaultShell(
     onRunNightDeepBriefNow: () -> Unit,
     onLoadModel: (LocalModelStatus) -> Unit = {},
     onUnloadModel: (LocalModelStatus) -> Unit = {},
+    onLoadAllModels: () -> Unit = {},
+    onSetAutoLoadAllModels: (Boolean) -> Unit = {},
     onOpenModelManager: () -> Unit,
     onOpenBenchmarkLab: () -> Unit,
     onRunPendingAsrNow: () -> Unit,
@@ -542,6 +544,8 @@ fun SovereignVaultShell(
                         onOpenModelManager = onOpenModelManager,
                         onLoadModel = onLoadModel,
                         onUnloadModel = onUnloadModel,
+                        onLoadAllModels = onLoadAllModels,
+                        onSetAutoLoadAllModels = onSetAutoLoadAllModels,
                         onInstallAiRuntime = onInstallAiRuntime,
                         onCancelAiRuntimeInstall = onCancelAiRuntimeInstall,
                         onConfirmAiRuntimeInstall = onConfirmAiRuntimeInstall,
@@ -616,7 +620,9 @@ fun SovereignVaultShell(
                         onSetLlmProvider = onSetLlmProvider,
                         onSetUseStreamingAsr = onSetUseStreamingAsr,
                         onSetAutoTranscribe = onSetAutoTranscribe,
-                        onSetAutoExtractMemory = onSetAutoExtractMemory
+                        onSetAutoExtractMemory = onSetAutoExtractMemory,
+                        onLoadAllModels = onLoadAllModels,
+                        onSetAutoLoadAllModels = onSetAutoLoadAllModels
                     )
 
                     else -> SovereignSettingsTab(
@@ -977,6 +983,8 @@ private fun SovereignApplianceDashboard(
     onOpenModelManager: () -> Unit,
     onLoadModel: (LocalModelStatus) -> Unit,
     onUnloadModel: (LocalModelStatus) -> Unit,
+    onLoadAllModels: () -> Unit,
+    onSetAutoLoadAllModels: (Boolean) -> Unit,
     onInstallAiRuntime: () -> Unit,
     onCancelAiRuntimeInstall: () -> Unit,
     onConfirmAiRuntimeInstall: (android.app.Activity?, androidx.activity.result.ActivityResultLauncher<androidx.activity.result.IntentSenderRequest>) -> Unit,
@@ -1320,6 +1328,11 @@ private fun SovereignApplianceDashboard(
             val llmDownloaded = downloadedModels.any { it.spec.category == AiModelCategory.LLM }
             val asrDownloaded = downloadedModels.any { it.spec.category == AiModelCategory.ASR }
             val embDownloaded = downloadedModels.any { it.spec.category == AiModelCategory.EMBEDDINGS }
+            val speakerDownloaded = downloadedModels.any { it.spec.category == AiModelCategory.SPEAKER }
+            val hasUnloadedCoreModel = (llmDownloaded && !res.llmResident) ||
+                (asrDownloaded && !res.asrResident) ||
+                (embDownloaded && !res.embeddingResident) ||
+                (speakerDownloaded && !res.speakerResident)
 
             VaultSectionCard {
                 Row(
@@ -1331,12 +1344,69 @@ private fun SovereignApplianceDashboard(
                         Icon(Icons.Default.Memory, contentDescription = null, tint = SecondMindColors.CyanAccent, modifier = Modifier.size(18.dp))
                         Text("Local AI Models", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = SecondMindColors.PrimaryInk)
                     }
-                    SoftPillButton(
-                        text = "Manage",
-                        compact = true,
-                        containerColor = SecondMindColors.BlueSoftContainer,
-                        contentColor = SecondMindColors.CyanAccent,
-                        onClick = onOpenModelManager
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (downloadedModels.isNotEmpty()) {
+                            if (uiState.isLoadingAllModels) {
+                                SoftPillButton(
+                                    text = "Loading All…",
+                                    compact = true,
+                                    enabled = false,
+                                    containerColor = SecondMindColors.CardElevated,
+                                    contentColor = SecondMindColors.MutedText,
+                                    onClick = {}
+                                )
+                            } else if (hasUnloadedCoreModel) {
+                                SoftPillButton(
+                                    text = "Load All",
+                                    icon = Icons.Default.PlayArrow,
+                                    compact = true,
+                                    containerColor = SecondMindColors.EmeraldPrivacy,
+                                    contentColor = Color.White,
+                                    onClick = onLoadAllModels
+                                )
+                            } else {
+                                StatusPill(
+                                    label = if (uiState.primarySettings.autoLoadAllModels) "All Loaded · Auto" else "All Loaded",
+                                    dotColor = SecondMindColors.EmeraldPrivacy,
+                                    containerColor = SecondMindColors.EmeraldContainer
+                                )
+                            }
+                        }
+                        SoftPillButton(
+                            text = "Manage",
+                            compact = true,
+                            containerColor = SecondMindColors.BlueSoftContainer,
+                            contentColor = SecondMindColors.CyanAccent,
+                            onClick = onOpenModelManager
+                        )
+                    }
+                }
+
+                // Auto-Load All Models toggle row
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Auto-Load All Models",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = SecondMindColors.PrimaryInk
+                        )
+                        Text(
+                            "Automatically load & recover models if unloaded",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SecondMindColors.MutedText
+                        )
+                    }
+                    Switch(
+                        checked = uiState.primarySettings.autoLoadAllModels,
+                        onCheckedChange = onSetAutoLoadAllModels,
+                        colors = vaultDarkSwitchColors()
                     )
                 }
 
@@ -1551,6 +1621,7 @@ private fun SovereignApplianceDashboard(
     }
 
     pendingUnloadModel?.let { model ->
+        val autoOn = uiState.primarySettings.autoLoadAllModels
         AlertDialog(
             onDismissRequest = { pendingUnloadModel = null },
             containerColor = SecondMindColors.CardSurface,
@@ -1559,17 +1630,33 @@ private fun SovereignApplianceDashboard(
             },
             text = {
                 Text(
-                    "This frees Vault RAM immediately. The next chat or transcription needing this model will take a few seconds to reload it from disk.",
+                    if (autoOn) {
+                        "This frees Vault RAM immediately. Auto-Load All Models is ON, so this model will reload automatically unless Auto-Load is turned off."
+                    } else {
+                        "This frees Vault RAM immediately. The next chat or transcription needing this model will take a few seconds to reload it from disk."
+                    },
                     color = SecondMindColors.MutedText
                 )
             },
             confirmButton = {
-                TextButton(onClick = {
-                    val target = model
-                    pendingUnloadModel = null
-                    onUnloadModel(target)
-                }) {
-                    Text("Unload", color = SecondMindColors.CoralAlert, fontWeight = FontWeight.Bold)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (autoOn) {
+                        TextButton(onClick = {
+                            val target = model
+                            pendingUnloadModel = null
+                            onSetAutoLoadAllModels(false)
+                            onUnloadModel(target)
+                        }) {
+                            Text("Unload & Disable Auto", color = SecondMindColors.CoralAlert, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    TextButton(onClick = {
+                        val target = model
+                        pendingUnloadModel = null
+                        onUnloadModel(target)
+                    }) {
+                        Text("Unload", color = SecondMindColors.CoralAlert, fontWeight = FontWeight.Bold)
+                    }
                 }
             },
             dismissButton = {
@@ -1661,10 +1748,21 @@ private fun SovereignVaultArchiveTab(
             SoftPillButton(text = "Voice (${uiState.voiceProfiles.size})", icon = Icons.Default.RecordVoiceOver, compact = true, containerColor = SecondMindColors.CardSurface, contentColor = SecondMindColors.PrimaryInk, onClick = onOpenVoiceProfiles)
         }
 
+        val allHubSessions = remember(uiState.allSessions, uiState.recentMeetings, uiState.recentJournalAndQuickSessions) {
+            if (uiState.allSessions.isNotEmpty()) {
+                uiState.allSessions
+            } else {
+                (uiState.recentMeetings + uiState.recentJournalAndQuickSessions)
+                    .distinctBy { it.sessionId }
+                    .sortedByDescending { maxOf(it.updatedAtMs, it.startTimestampMs) }
+            }
+        }
+        var hubFilter by rememberSaveable { mutableStateOf("ALL") }
+
         VaultSegmentedTabs(
             labels = listOf(
                 "Timeline ($transcriptCount)",
-                "Sessions (${uiState.recentMeetings.size + uiState.recentJournalAndQuickSessions.size})",
+                "Capture Hub (${allHubSessions.size})",
                 "Clips (${uiState.segmentsWithTranscripts.size})"
             ),
             selectedIndex = modeIdx,
@@ -1673,8 +1771,23 @@ private fun SovereignVaultArchiveTab(
         )
 
         if (modeIdx == 1) {
-            val combined = (uiState.recentMeetings + uiState.recentJournalAndQuickSessions)
-                .sortedByDescending { it.updatedAtMs }
+            val filteredSessions = remember(allHubSessions, hubFilter) {
+                when (hubFilter) {
+                    "MEETING" -> allHubSessions.filter { it.captureMode == CaptureMode.MEETING }
+                    "AMBIENT" -> allHubSessions.filter { it.captureMode == CaptureMode.AMBIENT }
+                    "JOURNALS" -> allHubSessions.filter {
+                        it.captureMode == CaptureMode.VOICE_JOURNAL || it.captureMode == CaptureMode.QUICK_CAPTURE
+                    }
+                    else -> allHubSessions
+                }
+            }
+            val filterOptions = listOf(
+                "ALL" to "All (${allHubSessions.size})",
+                "MEETING" to "Meetings (${allHubSessions.count { it.captureMode == CaptureMode.MEETING }})",
+                "AMBIENT" to "Ambient (${allHubSessions.count { it.captureMode == CaptureMode.AMBIENT }})",
+                "JOURNALS" to "Journals (${allHubSessions.count { it.captureMode == CaptureMode.VOICE_JOURNAL || it.captureMode == CaptureMode.QUICK_CAPTURE }})"
+            )
+
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
@@ -1682,31 +1795,79 @@ private fun SovereignVaultArchiveTab(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp)
             ) {
-                if (combined.isEmpty()) {
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        filterOptions.forEach { (code, label) ->
+                            val selected = hubFilter == code
+                            SoftPillButton(
+                                text = label,
+                                compact = true,
+                                containerColor = if (selected) SecondMindColors.CyanAccent else SecondMindColors.CardSurface,
+                                contentColor = if (selected) Color.White else SecondMindColors.PrimaryInk,
+                                onClick = { hubFilter = code }
+                            )
+                        }
+                    }
+                }
+                if (filteredSessions.isEmpty()) {
                     item {
                         VaultSectionCard {
-                            Text("No sessions stored yet", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = SecondMindColors.PrimaryInk)
+                            Text("No captures match this filter", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = SecondMindColors.PrimaryInk)
                             Text(
-                                "Start listening from Home or record a Voice Journal from your iPhone Companion to populate your encrypted archive.",
+                                "Start Ambient or Meeting capture on the Vault, Mac, or record a Voice Journal from your iPhone Companion — everything unifies here.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = SecondMindColors.MutedText
                             )
                         }
                     }
                 } else {
-                    items(combined, key = { it.sessionId }) { session ->
+                    items(filteredSessions, key = { it.sessionId }) { session ->
+                        val originLabel = when {
+                            session.captureDevice.equals("MACOS", ignoreCase = true) ||
+                                session.sourceDeviceId.startsWith("mac_", ignoreCase = true) ||
+                                session.sessionId.startsWith("mac_") -> "Mac"
+                            session.captureDevice.equals("IPHONE", ignoreCase = true) ||
+                                session.sourceDeviceId.startsWith("iphone", ignoreCase = true) ||
+                                session.sessionId.startsWith("ip_") -> "iPhone"
+                            else -> "Vault"
+                        }
+                        val accentColor = when (session.captureMode) {
+                            CaptureMode.MEETING -> Color(0xFFF26D5B)
+                            CaptureMode.VOICE_JOURNAL, CaptureMode.QUICK_CAPTURE -> Color(0xFFA78BFA)
+                            else -> SecondMindColors.CyanAccent
+                        }
                         VaultSectionCard(
                             modifier = Modifier.clickable {
-                                if (session.captureMode == CaptureMode.MEETING) onOpenMeetingDetail(session.sessionId)
-                                else onOpenJournalDetail(session.sessionId)
+                                when (session.captureMode) {
+                                    CaptureMode.MEETING -> onOpenMeetingDetail(session.sessionId)
+                                    CaptureMode.VOICE_JOURNAL, CaptureMode.QUICK_CAPTURE -> onOpenJournalDetail(session.sessionId)
+                                    else -> modeIdx = 0
+                                }
                             }
                         ) {
-                            Text(
-                                session.title.ifBlank { session.captureMode.displayName },
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = SecondMindColors.PrimaryInk
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    session.title.ifBlank { session.captureMode.displayName },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = SecondMindColors.PrimaryInk,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                StatusPill(
+                                    label = originLabel,
+                                    dotColor = accentColor,
+                                    containerColor = SecondMindColors.CardSurface
+                                )
+                            }
                             Text(
                                 "${session.captureMode.displayName} · ${formatHumanEnum(session.processingState)}",
                                 style = MaterialTheme.typography.labelSmall,
@@ -2575,7 +2736,9 @@ private fun SovereignAiModelsTab(
     onSetLlmProvider: (LlmProviderType) -> Unit,
     onSetUseStreamingAsr: (Boolean) -> Unit,
     onSetAutoTranscribe: (Boolean) -> Unit,
-    onSetAutoExtractMemory: (Boolean) -> Unit
+    onSetAutoExtractMemory: (Boolean) -> Unit,
+    onLoadAllModels: () -> Unit = {},
+    onSetAutoLoadAllModels: (Boolean) -> Unit = {}
 ) {
     val pri = uiState.primarySettings
     val sv = uiState.sovereignSettings
@@ -2713,6 +2876,23 @@ private fun SovereignAiModelsTab(
                     Text("Multi-Token Prediction (GPU MTP)", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = SecondMindColors.PrimaryInk)
                     Switch(checked = pri.enableMtp, onCheckedChange = onSetEnableMtp, colors = switchColors)
                 }
+                HorizontalDivider(thickness = 0.5.dp, color = SecondMindColors.HairlineBorder)
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Auto-Load All Models", style = MaterialTheme.typography.bodyMedium, color = SecondMindColors.PrimaryInk)
+                        Text("Automatically load installed models on startup and reload if somehow unloaded.", style = MaterialTheme.typography.labelSmall, color = SecondMindColors.MutedText)
+                    }
+                    Switch(checked = pri.autoLoadAllModels, onCheckedChange = onSetAutoLoadAllModels, colors = switchColors)
+                }
+                SoftPillButton(
+                    text = if (uiState.isLoadingAllModels) "Loading All Models…" else "Load All Installed Models",
+                    icon = Icons.Default.PlayArrow,
+                    enabled = !uiState.isLoadingAllModels,
+                    containerColor = SecondMindColors.EmeraldPrivacy,
+                    contentColor = Color.White,
+                    onClick = onLoadAllModels,
+                    modifier = Modifier.fillMaxWidth()
+                )
                 Text("Thinking Token Budget (EOD & Analytical)", style = MaterialTheme.typography.labelMedium, color = SecondMindColors.MutedText)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf(0, 256, 512, 1024, 2048).forEach { budget ->

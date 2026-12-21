@@ -312,6 +312,36 @@ class SovereignProtocolTest {
         assertTrue(CaptureModePolicy.canIphoneCapture("VOICE_JOURNAL"))
         assertTrue(CaptureModePolicy.canIphoneCapture("QUICK_CAPTURE"))
         assertFalse(CaptureModePolicy.canIphoneCapture("AMBIENT"))
+        assertTrue(CaptureModePolicy.canMacosCapture("MEETING"))
+        assertFalse(CaptureModePolicy.canMacosCapture("AMBIENT"))
+        assertFalse(CaptureModePolicy.canMacosCapture("VOICE_JOURNAL"))
+        assertTrue(CaptureModePolicy.canCompanionPushAudio("MEETING", captureDeviceName = "MACOS"))
+        assertTrue(CaptureModePolicy.canCompanionPushAudio("MEETING", sourceDeviceId = "mac_abc123"))
+        assertFalse(CaptureModePolicy.canCompanionPushAudio("AMBIENT", captureDeviceName = "MACOS"))
+        assertFalse(CaptureModePolicy.canCompanionPushAudio("MEETING", captureDeviceName = "IPHONE"))
+
+        val macSeg = IphoneAudioSegmentDescriptor(
+            segmentId = "mac_mic_1",
+            sessionId = "mac_mtg_1",
+            sequenceNumber = 1L,
+            startTimestampMs = 1_000L,
+            endTimestampMs = 2_000L,
+            durationMs = 1_000L,
+            wavSizeBytes = 32_044L,
+            sha256Checksum = "abc",
+            audioStreamRole = "MIC"
+        )
+        val macReq = RegisterIphoneAudioSessionRequestPayload(
+            sessionId = "mac_mtg_1",
+            captureModeName = "MEETING",
+            sourceDeviceId = "mac_cli1",
+            startTimestampMs = 1_000L,
+            segments = listOf(macSeg),
+            captureDeviceName = "MACOS"
+        )
+        val macDecoded = json.decodeFromString<RegisterIphoneAudioSessionRequestPayload>(json.encodeToString(macReq))
+        assertEquals("MACOS", macDecoded.captureDeviceName)
+        assertEquals("MIC", macDecoded.segments.single().audioStreamRole)
 
         // L2CAP Push Audio request round-trip + tamper rejection
         val hmacKey = ByteArray(32).also { SecureRandom().nextBytes(it) }
@@ -519,5 +549,71 @@ class SovereignProtocolTest {
             """{"modelId":"gemma-3-1b","categoryName":"LLM","displayName":"Gemma 3 1B","recommendedTier":"Tier 0","isPresent":true,"isLoaded":false,"sizeBytes":0,"approxDownloadMb":600}"""
         )
         assertFalse(legacyModel.supportsThinking)
+    }
+
+    @Test
+    fun `speech audio codec IMA-ADPCM WAV compresses ~4x and round-trips cleanly`() {
+        val sampleRate = 16_000
+        val count = sampleRate * 2 // 2 seconds
+        val pcm = ShortArray(count) { i ->
+            val t = i.toDouble() / sampleRate
+            val v = 0.35 * kotlin.math.sin(2.0 * kotlin.math.PI * 440.0 * t) +
+                0.20 * kotlin.math.sin(2.0 * kotlin.math.PI * 1150.0 * t)
+            (v * 32_767.0).toInt().coerceIn(-32768, 32767).toShort()
+        }
+        val rawWav = SpeechAudioCodec.encodePcm16ToWav(pcm, sampleRate)
+        val compressed = SpeechAudioCodec.encodePcm16ToImaAdpcmWav(pcm, sampleRate)
+
+        assertTrue(SpeechAudioCodec.isImaAdpcmWav(compressed))
+        assertFalse(SpeechAudioCodec.isImaAdpcmWav(rawWav))
+        // ~4x smaller than PCM16
+        assertTrue("Expected compressed=${compressed.size} < 28% of raw=${rawWav.size}", compressed.size < rawWav.size * 0.28)
+
+        val (decoded, sr) = SpeechAudioCodec.decodeImaAdpcmWavToPcm16(compressed)
+        assertEquals(sampleRate, sr)
+        assertEquals(count, decoded.size)
+
+        var sigPower = 0.0
+        var noisePower = 0.0
+        for (i in 0 until count) {
+            val s = pcm[i].toDouble()
+            val err = s - decoded[i].toDouble()
+            sigPower += s * s
+            noisePower += err * err
+        }
+        val snrDb = 10.0 * kotlin.math.log10(sigPower / maxOf(1.0, noisePower))
+        assertTrue("Expected SNR > 30 dB, got $snrDb dB", snrDb > 30.0)
+    }
+
+    @Test
+    fun `auto load all models actions and state flag round-trip`() {
+        val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val reqLoadAll = SovereignModelActionRequestPayload(action = SovereignModelAction.LOAD_ALL_MODELS)
+        val reqAutoToggle = SovereignModelActionRequestPayload(
+            action = SovereignModelAction.SET_AUTO_LOAD_ALL_MODELS,
+            value = "true"
+        )
+        assertEquals(reqLoadAll, json.decodeFromString<SovereignModelActionRequestPayload>(json.encodeToString(reqLoadAll)))
+        assertEquals(reqAutoToggle, json.decodeFromString<SovereignModelActionRequestPayload>(json.encodeToString(reqAutoToggle)))
+
+        val state = SovereignModelsStatePayload(
+            activeProfileLabel = "Mode B",
+            tierOverrideName = "AUTO",
+            detectedRamGb = 12f,
+            totalPssMb = 1200,
+            hardPssLimitMb = 4200,
+            freeStorageBytes = 8_000_000_000L,
+            preferredLlmModelId = "qwen3-1.7b",
+            activeAsrBackendId = "whisper_base",
+            activeEmbeddingBackendId = "minilm",
+            autoLoadAllModels = true
+        )
+        val decoded = json.decodeFromString<SovereignModelsStatePayload>(json.encodeToString(state))
+        assertTrue(decoded.autoLoadAllModels)
+
+        val legacy = json.decodeFromString<SovereignModelsStatePayload>(
+            """{"activeProfileLabel":"Mode B","tierOverrideName":"AUTO","detectedRamGb":12.0,"totalPssMb":100,"hardPssLimitMb":4000,"freeStorageBytes":1000,"preferredLlmModelId":"auto","activeAsrBackendId":"whisper_base","activeEmbeddingBackendId":"minilm"}"""
+        )
+        assertFalse(legacy.autoLoadAllModels)
     }
 }

@@ -9,6 +9,7 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.Debug
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import com.personalai.primary.ai.contracts.AsrBackendId
 import com.personalai.primary.ai.contracts.AsrEngine
@@ -29,11 +30,22 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
+
+data class LoadAllModelsResult(
+    val loadedCount: Int,
+    val alreadyLoadedCount: Int,
+    val failedMessages: List<String>
+)
 
 enum class DeviceTierProfile(
     val label: String,
@@ -180,6 +192,14 @@ class DeviceTierManager @Inject constructor(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val residencyMutex = Mutex()
     private var idleUnloadJob: Job? = null
+    private var autoLoadWatchdogJob: Job? = null
+    private var postTrimRecoveryJob: Job? = null
+    private val loadAllInFlight = AtomicBoolean(false)
+    private val failedAutoLoadBackoffUntilMs = ConcurrentHashMap<String, Long>()
+    private val failedAutoLoadAttempts = ConcurrentHashMap<String, Int>()
+
+    private val _isLoadingAllModels = MutableStateFlow(false)
+    val isLoadingAllModels: StateFlow<Boolean> = _isLoadingAllModels.asStateFlow()
 
     private val _snapshot = MutableStateFlow(RuntimeResidencySnapshot())
     val snapshot: StateFlow<RuntimeResidencySnapshot> = _snapshot.asStateFlow()
@@ -187,6 +207,239 @@ class DeviceTierManager @Inject constructor(
     init {
         scope.launch {
             refreshTelemetry()
+        }
+        scope.launch {
+            settingsRepo.settingsFlow
+                .map { it.autoLoadAllModels }
+                .distinctUntilChanged()
+                .collect { enabled ->
+                    if (enabled) {
+                        idleUnloadJob?.cancel()
+                        startAutoLoadWatchdog()
+                        triggerAutoLoadAllAsync("Auto-load enabled")
+                    } else {
+                        autoLoadWatchdogJob?.cancel()
+                        autoLoadWatchdogJob = null
+                        postTrimRecoveryJob?.cancel()
+                        postTrimRecoveryJob = null
+                    }
+                }
+        }
+    }
+
+    private fun startAutoLoadWatchdog() {
+        if (autoLoadWatchdogJob?.isActive == true) return
+        autoLoadWatchdogJob = scope.launch {
+            while (isActive) {
+                delay(AUTO_LOAD_WATCHDOG_INTERVAL_MS)
+                val settings = settingsRepo.getSettings()
+                if (!settings.autoLoadAllModels) break
+                val snap = refreshTelemetry()
+                if (hasAnyUnloadedInstalledCoreModel(settings, snap)) {
+                    ensureAllInstalledModelsLoaded(reason = "Auto-reload watchdog", isAutomatic = true)
+                }
+            }
+        }
+    }
+
+    private fun hasAnyUnloadedInstalledCoreModel(
+        settings: PrimaryAppSettings,
+        snap: RuntimeResidencySnapshot
+    ): Boolean {
+        val llmMissingLoad = !llmEngine.isLoaded() &&
+            TierPolicyResolver.preferredLlmModelOrder(snap.activeProfile, settings, false).any {
+                modelRegistry.getStatus(it)?.let { st -> st.isPresent && st.resolvedFile != null } == true
+            } &&
+            !isInBackoff("LLM")
+
+        val asrMissingLoad = !asrEngine.activeBackendLoaded() &&
+            hasInstalledLocalAsr(settings) &&
+            !isInBackoff("ASR")
+
+        val embMissingLoad = settings.embeddingBackendId != EmbeddingBackendId.LOCAL_HASH_FALLBACK &&
+            !(embeddingEngine.isLoaded() && embeddingEngine.activeBackendId != EmbeddingBackendId.LOCAL_HASH_FALLBACK) &&
+            hasInstalledNeuralEmbedding() &&
+            !isInBackoff("EMBEDDINGS")
+
+        val speakerMissingLoad = !speakerEmbeddingService.isLoaded() &&
+            modelRegistry.resolveModelFile(SpeakerEmbeddingService.EMBEDDING_MODEL_ID) != null &&
+            !isInBackoff("SPEAKER")
+
+        return llmMissingLoad || asrMissingLoad || embMissingLoad || speakerMissingLoad
+    }
+
+    private fun hasInstalledLocalAsr(settings: PrimaryAppSettings): Boolean {
+        if (settings.asrBackendId != AsrBackendId.ANDROID_ON_DEVICE_FALLBACK &&
+            modelRegistry.resolveModelFile(settings.asrBackendId.wireId) != null
+        ) {
+            return true
+        }
+        return AsrBackendId.LOCAL_PRIORITY_ORDER.any { modelRegistry.resolveModelFile(it.wireId) != null }
+    }
+
+    private fun hasInstalledNeuralEmbedding(): Boolean = listOf(
+        EmbeddingBackendId.EMBEDDING_GEMMA_2,
+        EmbeddingBackendId.MULTILINGUAL_E5_SMALL
+    ).any { modelRegistry.resolveModelFile(it.wireId) != null }
+
+    private fun isInBackoff(categoryKey: String): Boolean {
+        val until = failedAutoLoadBackoffUntilMs[categoryKey] ?: return false
+        return SystemClock.elapsedRealtime() < until
+    }
+
+    private fun recordCategoryFailure(categoryKey: String) {
+        val attempts = (failedAutoLoadAttempts[categoryKey] ?: 0) + 1
+        failedAutoLoadAttempts[categoryKey] = attempts
+        val cooldownMs = if (attempts <= 1) 60_000L else 300_000L
+        failedAutoLoadBackoffUntilMs[categoryKey] = SystemClock.elapsedRealtime() + cooldownMs
+    }
+
+    private fun clearCategoryBackoff(categoryKey: String) {
+        failedAutoLoadAttempts.remove(categoryKey)
+        failedAutoLoadBackoffUntilMs.remove(categoryKey)
+    }
+
+    fun triggerAutoLoadAllAsync(reason: String) {
+        scope.launch {
+            ensureAllInstalledModelsLoaded(reason = reason, isAutomatic = true)
+        }
+    }
+
+    /**
+     * Loads all installed core models in optimal order: Text LLM -> Speech ASR -> Search Embeddings -> Speaker.
+     * When [isAutomatic] is true, enforces thermal, night-brief, available-RAM, and failure-backoff guards
+     * so auto-reload never loops or causes OOM pressure. Manual button taps clear backoff first.
+     */
+    suspend fun ensureAllInstalledModelsLoaded(
+        reason: String,
+        isAutomatic: Boolean = false
+    ): LoadAllModelsResult {
+        if (!loadAllInFlight.compareAndSet(false, true)) {
+            return LoadAllModelsResult(loadedCount = 0, alreadyLoadedCount = 0, failedMessages = emptyList())
+        }
+        _isLoadingAllModels.value = true
+        var loadedCount = 0
+        var alreadyLoadedCount = 0
+        val failedMessages = mutableListOf<String>()
+
+        try {
+            if (!isAutomatic) {
+                failedAutoLoadBackoffUntilMs.clear()
+                failedAutoLoadAttempts.clear()
+            }
+
+            if (modelRegistry.models.value.isEmpty()) {
+                runCatching { modelRegistry.refresh() }
+            }
+
+            val settings = settingsRepo.getSettings()
+            val memInfo = readActivityMemoryInfo()
+            val availMemMb = memInfo.availMem / (1024L * 1024L)
+            val thermal = readThermalStatus()
+            val profile = TierPolicyResolver.resolveProfile(memInfo.totalMem, settings.deviceTierOverride)
+
+            if (isAutomatic) {
+                if (_snapshot.value.nightBriefActive) {
+                    return LoadAllModelsResult(0, 0, emptyList())
+                }
+                if (thermal >= PowerManager.THERMAL_STATUS_SEVERE) {
+                    Log.w(TAG, "Skipping auto-load ($reason): thermal=$thermal")
+                    return LoadAllModelsResult(0, 0, emptyList())
+                }
+                if (availMemMb < MIN_AUTO_LOAD_AVAIL_RAM_MB) {
+                    Log.w(TAG, "Skipping auto-load ($reason): low avail RAM=${availMemMb}MB")
+                    return LoadAllModelsResult(0, 0, emptyList())
+                }
+            }
+
+            Log.i(TAG, "ensureAllInstalledModelsLoaded(reason=$reason, auto=$isAutomatic, availRam=${availMemMb}MB)")
+
+            // 1. Text LLM first
+            val hasInstalledLlm = TierPolicyResolver.preferredLlmModelOrder(profile, settings, false).any {
+                modelRegistry.getStatus(it)?.let { st -> st.isPresent && st.resolvedFile != null } == true
+            }
+            if (llmEngine.isLoaded()) {
+                alreadyLoadedCount++
+                clearCategoryBackoff("LLM")
+            } else if (hasInstalledLlm && (!isAutomatic || !isInBackoff("LLM"))) {
+                ensureLlmReady(isNightDeepBrief = false)
+                    .onSuccess {
+                        loadedCount++
+                        clearCategoryBackoff("LLM")
+                    }
+                    .onFailure { err ->
+                        recordCategoryFailure("LLM")
+                        failedMessages.add("Text LLM: ${err.message ?: "load failed"}")
+                        Log.w(TAG, "Auto-load LLM failed: ${err.message}")
+                    }
+            }
+
+            // 2. Speech ASR
+            if (asrEngine.activeBackendLoaded()) {
+                alreadyLoadedCount++
+                clearCategoryBackoff("ASR")
+            } else if (hasInstalledLocalAsr(settings) && (!isAutomatic || !isInBackoff("ASR"))) {
+                ensureAsrResident()
+                    .onSuccess {
+                        loadedCount++
+                        clearCategoryBackoff("ASR")
+                    }
+                    .onFailure { err ->
+                        recordCategoryFailure("ASR")
+                        failedMessages.add("Speech ASR: ${err.message ?: "load failed"}")
+                        Log.w(TAG, "Auto-load ASR failed: ${err.message}")
+                    }
+            }
+
+            // 3. Search Embeddings
+            val embResident = embeddingEngine.isLoaded() && embeddingEngine.activeBackendId != EmbeddingBackendId.LOCAL_HASH_FALLBACK
+            if (embResident) {
+                alreadyLoadedCount++
+                clearCategoryBackoff("EMBEDDINGS")
+            } else if (
+                settings.embeddingBackendId != EmbeddingBackendId.LOCAL_HASH_FALLBACK &&
+                hasInstalledNeuralEmbedding() &&
+                (!isAutomatic || !isInBackoff("EMBEDDINGS"))
+            ) {
+                ensureEmbeddingReady()
+                    .onSuccess {
+                        loadedCount++
+                        clearCategoryBackoff("EMBEDDINGS")
+                    }
+                    .onFailure { err ->
+                        recordCategoryFailure("EMBEDDINGS")
+                        failedMessages.add("Embeddings: ${err.message ?: "load failed"}")
+                        Log.w(TAG, "Auto-load Embeddings failed: ${err.message}")
+                    }
+            }
+
+            // 4. Speaker Embedding (optional if installed)
+            val hasSpeaker = modelRegistry.resolveModelFile(SpeakerEmbeddingService.EMBEDDING_MODEL_ID) != null
+            if (speakerEmbeddingService.isLoaded()) {
+                alreadyLoadedCount++
+                clearCategoryBackoff("SPEAKER")
+            } else if (hasSpeaker && (!isAutomatic || !isInBackoff("SPEAKER"))) {
+                speakerEmbeddingService.preload()
+                    .onSuccess {
+                        loadedCount++
+                        clearCategoryBackoff("SPEAKER")
+                    }
+                    .onFailure { err ->
+                        recordCategoryFailure("SPEAKER")
+                        failedMessages.add("Speaker: ${err.message ?: "load failed"}")
+                        Log.w(TAG, "Auto-load Speaker failed: ${err.message}")
+                    }
+            }
+
+            refreshTelemetry()
+            return LoadAllModelsResult(
+                loadedCount = loadedCount,
+                alreadyLoadedCount = alreadyLoadedCount,
+                failedMessages = failedMessages
+            )
+        } finally {
+            _isLoadingAllModels.value = false
+            loadAllInFlight.set(false)
         }
     }
 
@@ -288,7 +541,12 @@ class DeviceTierManager @Inject constructor(
     }
 
     suspend fun onUserInteractionFinished() {
+        val settings = settingsRepo.getSettings()
         val snap = refreshTelemetry()
+        if (settings.autoLoadAllModels) {
+            idleUnloadJob?.cancel()
+            return
+        }
         if (!snap.activeProfile.keepEmbeddingResident &&
             embeddingEngine.activeBackendId != EmbeddingBackendId.LOCAL_HASH_FALLBACK
         ) {
@@ -328,6 +586,15 @@ class DeviceTierManager @Inject constructor(
             if (TierPolicyResolver.shouldEvictTransientOnTrim(snap.activeProfile, level, snap.totalPssMb)) {
                 Log.w(TAG, "onTrimMemory(level=$level, pss=${snap.totalPssMb}MB) — releasing LLM & Embeddings; keeping VAD+ASR alive")
                 releaseTransientModelsImmediately("Trim level $level at ${snap.totalPssMb} MB PSS")
+                if (settingsRepo.getSettings().autoLoadAllModels) {
+                    postTrimRecoveryJob?.cancel()
+                    postTrimRecoveryJob = scope.launch {
+                        delay(POST_TRIM_AUTO_RELOAD_DELAY_MS)
+                        if (settingsRepo.getSettings().autoLoadAllModels) {
+                            ensureAllInstalledModelsLoaded(reason = "Post-trim recovery", isAutomatic = true)
+                        }
+                    }
+                }
             }
         }
     }
@@ -372,6 +639,9 @@ class DeviceTierManager @Inject constructor(
             }
             _snapshot.value = _snapshot.value.copy(nightBriefActive = false)
             refreshTelemetry()
+            if (settings.autoLoadAllModels) {
+                triggerAutoLoadAllAsync("Post-night-brief restore")
+            }
         }
     }
 
@@ -425,10 +695,11 @@ class DeviceTierManager @Inject constructor(
         idleUnloadJob?.cancel()
         idleUnloadJob = scope.launch {
             delay(delayMs)
+            if (settingsRepo.getSettings().autoLoadAllModels) return@launch
             val snap = refreshTelemetry()
             if (!snap.activeProfile.keepLlmResident && llmEngine.isLoaded()) {
                 residencyMutex.withLock {
-                    if (llmEngine.isLoaded()) {
+                    if (llmEngine.isLoaded() && !settingsRepo.getSettings().autoLoadAllModels) {
                         llmEngine.unload()
                     }
                 }
@@ -484,6 +755,9 @@ class DeviceTierManager @Inject constructor(
     companion object {
         private const val TAG = "DeviceTierManager"
         private const val MODE_B_IDLE_UNLOAD_DELAY_MS = 300_000L
+        private const val AUTO_LOAD_WATCHDOG_INTERVAL_MS = 10_000L
+        private const val POST_TRIM_AUTO_RELOAD_DELAY_MS = 45_000L
+        private const val MIN_AUTO_LOAD_AVAIL_RAM_MB = 900L
 
         fun formatThermalStatus(status: Int): String = when (status) {
             PowerManager.THERMAL_STATUS_NONE -> "Nominal"

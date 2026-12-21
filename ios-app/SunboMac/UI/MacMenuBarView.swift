@@ -9,6 +9,7 @@ public struct MacMenuBarView: View {
     @Bindable public var preferences: MacCompanionPreferences
     @Bindable public var mediaMonitor: SystemMediaUsageMonitor
     @Bindable public var notificationManager: MacNotificationManager
+    @Bindable public var macMeetingCapture: MacMeetingCaptureManager
     public let onOpenMainWindow: (MacDestination?) -> Void
 
     public var body: some View {
@@ -133,7 +134,31 @@ public struct MacMenuBarView: View {
 
     private var captureSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if controller.isAndroidSessionActive {
+            if macMeetingCapture.isCapturing {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(SunboPalette.heroCoral)
+                        .frame(width: 7, height: 7)
+                    Text("Mac Meeting (Mic + System)")
+                        .font(SunboTypography.labelMedium.weight(.semibold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                        .lineLimit(1)
+                    Spacer()
+                    Text(SunboFormatters.formatDurationFriendly(seconds: Int(macMeetingCapture.recordingDurationSeconds)))
+                        .font(SunboTypography.labelSmall.monospacedDigit())
+                        .foregroundStyle(SunboPalette.inkMuted)
+                }
+                SoftPillButton(
+                    "Stop & Process",
+                    systemImage: "stop.fill",
+                    fg: .white,
+                    bg: SunboPalette.heroCoral,
+                    border: nil,
+                    fullWidth: true
+                ) {
+                    Task { _ = await macMeetingCapture.stopMeeting() }
+                }
+            } else if controller.isAndroidSessionActive {
                 HStack(spacing: 6) {
                     Image(systemName: "waveform")
                         .font(.system(size: 12, weight: .semibold))
@@ -174,10 +199,9 @@ public struct MacMenuBarView: View {
                         fg: .white,
                         bg: SunboPalette.heroCoral,
                         border: nil,
-                        fullWidth: true,
-                        disabled: !controller.isReady
+                        fullWidth: true
                     ) {
-                        Task { await controller.startAndroidRecording(.meeting, title: "") }
+                        Task { _ = await macMeetingCapture.startMeeting(title: "") }
                     }
                     SoftPillButton(
                         "Ambient",

@@ -42,6 +42,8 @@ public final class IosRecordingSessionManager {
     public private(set) var activeUserContext: String = ""
     public private(set) var recordingDurationSeconds: TimeInterval = 0
     public private(set) var liveInputLevelDb: Float = -60
+    public private(set) var vadSpeechActive: Bool = false
+    public private(set) var filteredSilenceSeconds: Int = 0
     public private(set) var micPermissionAuthorized: Bool = false
     public private(set) var lastError: String?
 
@@ -57,12 +59,21 @@ public final class IosRecordingSessionManager {
     private final class WriterQueueState: @unchecked Sendable {
         var converter: AVAudioConverter?
         var targetFormat: AVAudioFormat?
-        var currentSegmentId: String?
-        var currentSegmentURL: URL?
-        var currentSegmentHandle: FileHandle?
-        var currentSegmentStartMs: Int64 = 0
-        var currentSegmentPcmBytes: Int64 = 0
-        var checkpointCounter: Int = 0
+        var vad = SpeechActivityDetector(
+            config: SpeechActivityDetector.Config(
+                sampleRateHz: SpeechAudioCodec.sampleRateHz,
+                frameSamples: 320,
+                absoluteMinRms: 0.005,
+                noiseFloorSnrMultiplier: 2.5,
+                preRollFrames: 18,
+                onsetSpeechFrames: 3,
+                hangoverFrames: 45,
+                minUtteranceSamples: 6_400,
+                maxUtteranceSamples: SpeechAudioCodec.sampleRateHz * 15
+            )
+        )
+        var currentSessionId: String?
+        var lastTelemetryEmitAt: CFAbsoluteTime = 0
     }
 
     private var audioEngine: AVAudioEngine?
@@ -234,6 +245,7 @@ public final class IosRecordingSessionManager {
 
         recordingState = .paused
         liveInputLevelDb = -60
+        vadSpeechActive = false
         try? database.updateSessionState(sessionId: sid, recordingState: .paused, transferState: .queued)
         refreshSnapshot()
         onSessionFinalizedForTransfer?(sid)
@@ -295,6 +307,7 @@ public final class IosRecordingSessionManager {
         recordingDurationSeconds = 0
         accumulatedActiveSec = 0
         liveInputLevelDb = -60
+        vadSpeechActive = false
         recordingState = .idle
         pausedByInterruption = false
 
@@ -339,6 +352,8 @@ public final class IosRecordingSessionManager {
         writerQueue.sync {
             wState.targetFormat = desiredFormat
             wState.converter = audioConverter
+            wState.currentSessionId = sessionId
+            wState.vad.reset()
         }
 
         Self.installNonisolatedAudioTap(
@@ -349,11 +364,13 @@ public final class IosRecordingSessionManager {
             writerState: wState,
             database: db,
             maxBytes: maxBytes
-        ) { [weak self] dbLevel, didRotate in
+        ) { [weak self] dbLevel, speechActive, filteredSec, didEmitSegment in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.liveInputLevelDb = dbLevel
-                if didRotate {
+                self.vadSpeechActive = speechActive
+                self.filteredSilenceSeconds = filteredSec
+                if didEmitSegment {
                     self.refreshSnapshot()
                     self.onSessionFinalizedForTransfer?(sessionId)
                 }
@@ -366,48 +383,15 @@ public final class IosRecordingSessionManager {
     }
 
     private func openNewSegmentFileSync(sessionId: String) throws {
-        let segId = "ip_seg_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(12))"
-        let seq = try database.nextSequenceNumber()
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        let (fileURL, relPath) = try database.prepareSegmentFileURL(sessionId: sessionId, segmentId: segId)
-        let handle = try FileHandle(forWritingTo: fileURL)
-        try handle.seekToEnd()
-
-        let segRecord = IosLocalSegmentRecord(
-            segmentId: segId,
-            sessionId: sessionId,
-            sequenceNumber: seq,
-            startTimestampMs: nowMs,
-            endTimestampMs: nowMs,
-            durationMs: 0,
-            wavRelativePath: relPath,
-            wavSizeBytes: Int64(WavFileHelper.headerSize),
-            sha256Hex: "",
-            transferState: .queued,
-            uploadedBytes: 0,
-            retryCount: 0,
-            lastError: nil,
-            committedOnAndroid: false,
-            isFinalized: false,
-            createdAtMs: nowMs,
-            updatedAtMs: nowMs
-        )
-        try database.upsertSegment(segRecord)
-
+        // Segments are now created dynamically per VAD speech utterance (no empty silence files).
         let wState = self.writerState
         writerQueue.sync {
-            wState.currentSegmentId = segId
-            wState.currentSegmentURL = fileURL
-            wState.currentSegmentHandle = handle
-            wState.currentSegmentStartMs = nowMs
-            wState.currentSegmentPcmBytes = 0
-            wState.checkpointCounter = 0
+            wState.currentSessionId = sessionId
         }
     }
 
     /// Installs the `AVAudioEngine` input tap from a strictly `nonisolated static` context so Swift 6
-    /// never binds the Objective-C `AVAudioNodeTapBlock` closure to `@MainActor` (which would trap
-    /// with `_swift_task_checkIsolatedSwift` / `_dispatch_assert_queue_fail` on `RealtimeMessenger.mServiceQueue`).
+    /// never binds the Objective-C `AVAudioNodeTapBlock` closure to `@MainActor`.
     private nonisolated static func installNonisolatedAudioTap(
         on inputNode: AVAudioInputNode,
         hwFormat: AVAudioFormat,
@@ -416,10 +400,9 @@ public final class IosRecordingSessionManager {
         writerState: WriterQueueState,
         database: IosAudioSessionDatabase,
         maxBytes: Int64,
-        onSampleProcessed: @Sendable @escaping (Float, Bool) -> Void
+        onSampleProcessed: @Sendable @escaping (Float, Bool, Int, Bool) -> Void
     ) {
         inputNode.installTap(onBus: 0, bufferSize: 4096, format: hwFormat) { buffer, _ in
-            // Safe to transfer `AVAudioPCMBuffer` serially onto `writerQueue` where conversion and file I/O run.
             writerQueue.async {
                 Self.convertAndWriteAudioBuffer(
                     buffer: buffer,
@@ -439,10 +422,9 @@ public final class IosRecordingSessionManager {
         state: WriterQueueState,
         database: IosAudioSessionDatabase,
         maxBytes: Int64,
-        onSampleProcessed: @Sendable @escaping (Float, Bool) -> Void
+        onSampleProcessed: @Sendable @escaping (Float, Bool, Int, Bool) -> Void
     ) {
-        guard let handle = state.currentSegmentHandle,
-              let converter = state.converter,
+        guard let converter = state.converter,
               let targetFormat = state.targetFormat else { return }
 
         let ratio = targetFormat.sampleRate / buffer.format.sampleRate
@@ -461,118 +443,88 @@ public final class IosRecordingSessionManager {
             return buffer
         }
         guard status != .error, convErr == nil, outBuffer.frameLength > 0,
-              let int16Ptr = outBuffer.int16ChannelData else { return }
+              let int16Ptr = outBuffer.int16ChannelData?[0] else { return }
 
-        let sampleCount = Int(outBuffer.frameLength) * Int(targetFormat.channelCount)
-        let pcmData = Data(bytes: int16Ptr[0], count: sampleCount * 2)
+        let sampleCount = Int(outBuffer.frameLength)
+        let samples = Array(UnsafeBufferPointer(start: int16Ptr, count: sampleCount))
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let utterances = state.vad.process(samples: samples, chunkEndTimestampMs: nowMs)
 
-        // Compute RMS input dB for live meter
-        var sumSq = 0.0
-        for idx in 0..<sampleCount {
-            let s = Double(int16Ptr[0][idx]) / 32768.0
-            sumSq += s * s
-        }
-        let rms = sampleCount > 0 ? sqrt(sumSq / Double(sampleCount)) : 0.0
-        let dbLevel = Float(max(-60.0, 20.0 * log10(max(rms, 1e-6))))
-
-        try? handle.write(contentsOf: pcmData)
-        state.currentSegmentPcmBytes += Int64(pcmData.count)
-        state.checkpointCounter += 1
-        if state.checkpointCounter >= 4 {
-            state.checkpointCounter = 0
-            if let url = state.currentSegmentURL {
-                _ = try? WavFileHelper.patchHeaderOnly(at: url)
+        var emittedAny = false
+        for utt in utterances {
+            if persistCompressedUtterance(utt, sessionId: sessionId, database: database) {
+                emittedAny = true
             }
         }
 
-        let shouldRotate = state.currentSegmentPcmBytes >= maxBytes
-        if shouldRotate {
-            finalizeActiveSegmentOnWriterQueueLocked(state: state, database: database)
-            try? openNewSegmentFileOnWriterQueueLocked(sessionId: sessionId, state: state, database: database)
+        let nowT = CFAbsoluteTimeGetCurrent()
+        if emittedAny || (nowT - state.lastTelemetryEmitAt) >= 0.12 {
+            state.lastTelemetryEmitAt = nowT
+            onSampleProcessed(state.vad.lastFrameDb, state.vad.isSpeechActive, state.vad.filteredSilenceSeconds, emittedAny)
         }
-
-        onSampleProcessed(dbLevel, shouldRotate)
     }
 
     private nonisolated func closeAndFinalizeCurrentSegment() {
         let wState = self.writerState
         let db = self.database
         writerQueue.sync {
-            Self.finalizeActiveSegmentOnWriterQueueLocked(state: wState, database: db)
+            if let sid = wState.currentSessionId,
+               let tail = wState.vad.flush(endTimestampMs: Int64(Date().timeIntervalSince1970 * 1000)) {
+                _ = Self.persistCompressedUtterance(tail, sessionId: sid, database: db)
+            }
+            wState.currentSessionId = nil
         }
     }
 
-    private nonisolated static func finalizeActiveSegmentOnWriterQueueLocked(
-        state: WriterQueueState,
-        database: IosAudioSessionDatabase
-    ) {
-        guard let segId = state.currentSegmentId, let fileURL = state.currentSegmentURL else { return }
-        try? state.currentSegmentHandle?.synchronize()
-        try? state.currentSegmentHandle?.close()
-        state.currentSegmentHandle = nil
-        state.currentSegmentId = nil
-        state.currentSegmentURL = nil
-
-        let startMs = state.currentSegmentStartMs
-        let pcmCount = state.currentSegmentPcmBytes
-        state.currentSegmentPcmBytes = 0
-
-        guard pcmCount > 1_600 else { // Ignore < 50ms empty tails
-            try? FileManager.default.removeItem(at: fileURL)
-            try? database.markSegmentTransferFailure(segmentId: segId, error: "Skipped empty audio segment")
-            return
-        }
-
-        if let res = try? WavFileHelper.finalizeAndHashWavFile(at: fileURL) {
-            try? database.markSegmentFinalized(
-                segmentId: segId,
-                endTimestampMs: startMs + res.durationMs,
-                durationMs: res.durationMs,
-                wavSizeBytes: res.fileSizeBytes,
-                sha256Hex: res.sha256Hex
-            )
-        }
-    }
-
-    private nonisolated static func openNewSegmentFileOnWriterQueueLocked(
+    private nonisolated static func persistCompressedUtterance(
+        _ utterance: SpeechUtterance,
         sessionId: String,
-        state: WriterQueueState,
         database: IosAudioSessionDatabase
-    ) throws {
-        let segId = "ip_seg_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(12))"
-        let seq = try database.nextSequenceNumber()
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        let (fileURL, relPath) = try database.prepareSegmentFileURL(sessionId: sessionId, segmentId: segId)
-        let handle = try FileHandle(forWritingTo: fileURL)
-        try handle.seekToEnd()
+    ) -> Bool {
+        let pcm = utterance.samples
+        guard pcm.count >= 6_400 else { return false }
 
+        // Compress speech utterance to 16 kHz mono 4-bit IMA-ADPCM WAV (~4x smaller than PCM16)
+        let compressed = SpeechAudioCodec.encodePcm16ToImaAdpcmWav(samples: pcm, sampleRateHz: SpeechAudioCodec.sampleRateHz)
+        let segId = "ip_seg_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(12))"
+        guard let (fileURL, relPath) = try? database.prepareSegmentFileURL(sessionId: sessionId, segmentId: segId) else {
+            return false
+        }
+        do {
+            try compressed.write(to: fileURL, options: .atomic)
+        } catch {
+            try? FileManager.default.removeItem(at: fileURL)
+            return false
+        }
+        guard let sha = try? WavFileHelper.streamingSha256Hex(fileURL: fileURL),
+              let seq = try? database.nextSequenceNumber() else {
+            try? FileManager.default.removeItem(at: fileURL)
+            return false
+        }
+        let durationMs = SpeechAudioCodec.durationMs(forWavData: compressed)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let segRecord = IosLocalSegmentRecord(
             segmentId: segId,
             sessionId: sessionId,
             sequenceNumber: seq,
-            startTimestampMs: nowMs,
-            endTimestampMs: nowMs,
-            durationMs: 0,
+            startTimestampMs: utterance.startTimestampMs,
+            endTimestampMs: max(utterance.startTimestampMs + 100, utterance.startTimestampMs + durationMs),
+            durationMs: durationMs,
             wavRelativePath: relPath,
-            wavSizeBytes: Int64(WavFileHelper.headerSize),
-            sha256Hex: "",
+            wavSizeBytes: Int64(compressed.count),
+            sha256Hex: sha,
             transferState: .queued,
             uploadedBytes: 0,
             retryCount: 0,
             lastError: nil,
             committedOnAndroid: false,
-            isFinalized: false,
+            isFinalized: true,
+            audioStreamRole: nil,
             createdAtMs: nowMs,
             updatedAtMs: nowMs
         )
-        try database.upsertSegment(segRecord)
-
-        state.currentSegmentId = segId
-        state.currentSegmentURL = fileURL
-        state.currentSegmentHandle = handle
-        state.currentSegmentStartMs = nowMs
-        state.currentSegmentPcmBytes = 0
-        state.checkpointCounter = 0
+        try? database.upsertSegment(segRecord)
+        return true
     }
 
     private func cleanupEngineOnly() {

@@ -2,6 +2,7 @@ package com.personalai.primary.ai.asr
 
 import com.personalai.primary.ai.contracts.TimedTranscriptSegment
 import com.personalai.primary.ai.contracts.TranscriptScriptMetadata
+import com.personalai.protocol.SpeechAudioCodec
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -20,6 +21,13 @@ object WavAudioUtils {
      * in [-1.0f, 1.0f], resampled linearly to 16 kHz if needed.
      */
     fun decodeWavToMono16k(wavBytes: ByteArray, fallbackRateHz: Int = 16_000): DecodedPcmAudio {
+        if (SpeechAudioCodec.isImaAdpcmWav(wavBytes)) {
+            val (pcm16, sr) = SpeechAudioCodec.decodeImaAdpcmWavToPcm16(wavBytes)
+            val floats = FloatArray(pcm16.size) { idx -> pcm16[idx] / 32768.0f }
+            val mono16k = if (sr == 16_000) floats else resampleLinear(floats, sr, 16_000)
+            val durMs = ((mono16k.size * 1000.0) / 16_000.0).roundToInt().toLong().coerceAtLeast(1L)
+            return DecodedPcmAudio(mono16k, 16_000, durMs)
+        }
         if (wavBytes.size < 44 ||
             String(wavBytes, 0, 4, Charsets.US_ASCII) != "RIFF" ||
             String(wavBytes, 8, 4, Charsets.US_ASCII) != "WAVE"

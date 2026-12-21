@@ -394,6 +394,22 @@ public final class IosAudioSessionDatabase: @unchecked Sendable {
         }
     }
 
+    public func updateSessionTitle(
+        sessionId: String,
+        title: String,
+        updatedAtMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws {
+        let clean = String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+        guard !sessionId.isEmpty, !clean.isEmpty else { return }
+        try queue.sync {
+            try exec("""
+            UPDATE ios_capture_sessions
+            SET title = ?, updatedAtMs = ?
+            WHERE sessionId = ?
+            """, params: [clean, updatedAtMs, sessionId])
+        }
+    }
+
     public func upsertSegment(_ seg: IosLocalSegmentRecord) throws {
         try queue.sync {
             try exec("""

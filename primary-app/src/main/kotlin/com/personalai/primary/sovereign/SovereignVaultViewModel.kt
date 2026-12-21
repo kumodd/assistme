@@ -833,6 +833,35 @@ class SovereignVaultViewModel @Inject constructor(
         }
     }
 
+    fun renameSession(sessionId: String, newTitle: String) {
+        val clean = newTitle.trim().take(120)
+        if (sessionId.isBlank() || clean.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val existing = executiveDao.getConversationSession(sessionId) ?: run {
+                _storageNotice.value = "Session not found."
+                return@launch
+            }
+            executiveDao.upsertConversationSession(
+                existing.copy(
+                    title = clean,
+                    updatedAtMs = System.currentTimeMillis()
+                )
+            )
+            syncExporter.notifyVaultMutated("session_renamed")
+            _storageNotice.value = "Renamed session to \"$clean\"."
+        }
+    }
+
+    fun setVaultTabEnabledLocallyIfUnpaired(enabled: Boolean) {
+        if (bleHostManager.pairingState.value.isPaired && enabled) {
+            _storageNotice.value = "Re-enable Android Vault Tab Access from your paired iPhone or Mac."
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            sovereignSettingsRepo.setVaultTabEnabled(enabled)
+        }
+    }
+
     fun loadAllModelsFromHome() {
         if (deviceTierManager.isLoadingAllModels.value) return
         viewModelScope.launch(Dispatchers.IO) {

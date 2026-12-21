@@ -51,6 +51,8 @@ public struct MacRootShellView: View {
     @State private var hubModeFilter: CaptureHubModeFilter = .all
     @State private var selectedMacSessionId: String? = nil
     @State private var showMacJournalSheet = false
+    @State private var sidebarSessionToRename: RemoteConversationSessionDto? = nil
+    @State private var sidebarRenameDraft: String = ""
     @State private var questionText: String = ""
     @State private var showCaptureSheet = false
     @State private var showFaqToolsSheet = false
@@ -215,6 +217,21 @@ public struct MacRootShellView: View {
             case .failure(let err):
                 controller.showNotice("Could not open document: \(err.localizedDescription)")
             }
+        }
+        .alert("Rename Session", isPresented: Binding(
+            get: { sidebarSessionToRename != nil },
+            set: { if !$0 { sidebarSessionToRename = nil } }
+        )) {
+            TextField("Session title", text: $sidebarRenameDraft)
+            Button("Save") {
+                if let target = sidebarSessionToRename {
+                    controller.renameSession(sessionId: target.sessionId, newTitle: sidebarRenameDraft)
+                }
+                sidebarSessionToRename = nil
+            }
+            Button("Cancel", role: .cancel) { sidebarSessionToRename = nil }
+        } message: {
+            Text("Syncs across your Sovereign Vault, iPhone, and Mac.")
         }
     }
 
@@ -706,6 +723,14 @@ public struct MacRootShellView: View {
                                         .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
+                                    .contextMenu {
+                                        Button {
+                                            sidebarRenameDraft = sess.title.isEmpty ? SessionOrganizer.displayTitle(for: sess) : sess.title
+                                            sidebarSessionToRename = sess
+                                        } label: {
+                                            Label("Rename Session…", systemImage: "pencil")
+                                        }
+                                    }
 
                                     Button {
                                         controller.activeChatSessionId = sess.sessionId
@@ -995,63 +1020,144 @@ public struct MacRootShellView: View {
         controller.activeChatMode == .general ? controller.generalChatTurns : controller.askSessionTurns
     }
 
+    private var macModelCompactStatusPill: some View {
+        Group {
+            if !controller.isReady {
+                EmptyView()
+            } else if controller.isLoadingAllModels {
+                Button {
+                    settingsSegment = 1
+                    selection = .settings
+                } label: {
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.mini).tint(SunboPalette.linkBlue)
+                        Text("Loading…")
+                            .font(SunboTypography.labelSmall.weight(.semibold))
+                    }
+                    .foregroundStyle(SunboPalette.linkBlue)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(SunboPalette.linkBlueSoft, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .frame(minWidth: 92)
+            } else if let station = controller.modelStation {
+                if station.allCoreLoaded {
+                    Button {
+                        settingsSegment = 1
+                        selection = .settings
+                    } label: {
+                        HStack(spacing: 4) {
+                            Circle().fill(SunboPalette.emerald).frame(width: 6, height: 6)
+                            Text(controller.autoLoadAllModelsOnVault ? "Models Auto" : "Models Ready")
+                                .font(SunboTypography.labelSmall.weight(.semibold))
+                        }
+                        .foregroundStyle(SunboPalette.emerald)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(SunboPalette.emeraldSoft, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("All Vault AI models loaded — click to manage")
+                } else if !station.unloadedDownloadedModelsTextFirst.isEmpty {
+                    Button {
+                        controller.loadAllDownloadedModelsTextFirst()
+                    } label: {
+                        Label("Load All", systemImage: "play.fill")
+                            .font(SunboTypography.labelSmall.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(SunboPalette.heroCoral, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Load all downloaded Vault AI models (Text first)")
+                } else {
+                    Button {
+                        settingsSegment = 1
+                        selection = .settings
+                    } label: {
+                        Label("Models", systemImage: "cpu")
+                            .font(SunboTypography.labelSmall.weight(.semibold))
+                            .foregroundStyle(SunboPalette.amber)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(SunboPalette.amberSoft, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .transaction { $0.animation = nil }
+    }
+
     private var macAskWorkspace: some View {
         let isGeneral = controller.activeChatMode == .general
+        let hasActiveThread = !activeTurns.isEmpty
+            || controller.isAskingRemote
+            || controller.askPartialInterrupted
+            || controller.liveAskActivity.phase == .failed
         return VStack(spacing: 0) {
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 HStack(spacing: 3) {
-                    chatModePill("Vault Chat", systemImage: "shield", mode: .vault)
+                    chatModePill("Vault", systemImage: "shield", mode: .vault)
                     chatModePill("General & Docs", systemImage: "doc.text", mode: .general)
                 }
                 .padding(3)
                 .background(SunboPalette.tonalPill, in: Capsule())
                 .overlay(Capsule().stroke(SunboPalette.tonalPillBorder, lineWidth: 1))
 
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(isGeneral ? "Isolated General Chat" : (controller.activeChatSessionId.flatMap { controller.sessionLookupById[$0]?.title } ?? "All synced meetings, notes & tasks"))
-                        .font(SunboTypography.labelMedium)
-                        .foregroundStyle(SunboPalette.inkMuted)
-                        .lineLimit(1)
+                if !isGeneral, let sid = controller.activeChatSessionId, let scopedTitle = controller.sessionLookupById[sid]?.title {
+                    Button {
+                        showScopePickerSheet = true
+                    } label: {
+                        Label(scopedTitle.isEmpty ? "Scoped" : scopedTitle, systemImage: "scope")
+                            .font(SunboTypography.labelSmall.weight(.semibold))
+                            .foregroundStyle(SunboPalette.heroCoral)
+                            .lineLimit(1)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(SunboPalette.heroCoralSoft, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
+
                 Spacer()
 
+                macModelCompactStatusPill
+
                 if isGeneral {
-                    headerPillButton("Attach Docs", systemImage: "paperclip", active: !controller.generalAttachedDocuments.isEmpty) {
+                    headerPillButton("Attach", systemImage: "paperclip", active: !controller.generalAttachedDocuments.isEmpty) {
                         showDocFileImporter = true
                     }
-                    headerPillButton("New Chat", systemImage: "square.and.pencil") {
+                    headerPillButton("New", systemImage: "square.and.pencil") {
                         controller.startNewGeneralChat()
                     }
                 } else {
                     headerPillButton(
-                        controller.activeChatSessionId == nil ? "Scope" : "Scoped",
+                        "Scope",
                         systemImage: "line.3.horizontal.decrease.circle",
                         active: controller.activeChatSessionId != nil
                     ) {
                         showScopePickerSheet = true
                     }
 
-                    headerPillButton("Prompts & Tools", systemImage: "wand.and.stars") {
+                    headerPillButton("Tools", systemImage: "wand.and.stars") {
                         showFaqToolsSheet = true
                     }
 
-                    headerPillButton("New Chat", systemImage: "square.and.pencil") {
+                    headerPillButton("New", systemImage: "square.and.pencil") {
                         controller.startNewAskSession()
                     }
                 }
             }
             .padding(.horizontal, 20)
-            .padding(.vertical, 8)
+            .padding(.vertical, 9)
             .background(SunboPalette.topBarSurface)
 
             Rectangle()
                 .fill(SunboPalette.border)
                 .frame(height: 1)
-
-            VaultModelStationStrip(controller: controller) {
-                settingsSegment = 1
-                selection = .settings
-            }
 
             BackgroundOperationsBanner(controller: controller) {
                 settingsSegment = 1
@@ -1061,7 +1167,7 @@ public struct MacRootShellView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 16) {
-                        if activeTurns.isEmpty && !controller.isAskingRemote {
+                        if !hasActiveThread {
                             if isGeneral {
                                 macGeneralEmptyState
                             } else {
@@ -1071,38 +1177,46 @@ public struct MacRootShellView: View {
                             ForEach(activeTurns) { turn in
                                 macAskTurnCard(turn)
                             }
-                            if controller.isAskingRemote {
-                                MindSurfaceCard(padding: 16) {
-                                    StatusPill(
-                                        controller.liveAskActivity.phase.title,
-                                        fg: SunboPalette.linkBlue,
-                                        bg: SunboPalette.linkBlueSoft,
-                                        systemImage: "sparkles"
-                                    )
-                                    if !controller.streamingAskText.isEmpty {
-                                        MarkdownBlockText(controller.streamingAskText, font: SunboTypography.bodyMedium)
-                                    } else {
-                                        HStack(spacing: 8) {
-                                            ProgressView()
-                                                .controlSize(.small)
-                                                .tint(SunboPalette.linkBlue)
-                                            Text(controller.liveAskActivity.detail.isEmpty ? "Querying your air-gapped Sovereign Vault…" : controller.liveAskActivity.detail)
-                                                .font(SunboTypography.bodySmall)
-                                                .foregroundStyle(SunboPalette.inkMuted)
-                                        }
+                            if controller.isAskingRemote || controller.askPartialInterrupted || controller.liveAskActivity.phase == .failed {
+                                if !controller.activeAskQuestion.isEmpty && activeTurns.last?.question != controller.activeAskQuestion {
+                                    HStack {
+                                        Spacer(minLength: 80)
+                                        Text(controller.activeAskQuestion)
+                                            .font(SunboTypography.bodyMedium.weight(.medium))
+                                            .foregroundStyle(SunboPalette.inkPrimary)
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 10)
+                                            .background(SunboPalette.tonalPill, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                                     }
                                 }
+                                LiveAskActivityCard(
+                                    activity: controller.liveAskActivity,
+                                    streamingText: controller.streamingAskText,
+                                    partialInterrupted: controller.askPartialInterrupted,
+                                    onStop: { controller.stopAskAi() },
+                                    onRetry: { controller.retryLastAsk() },
+                                    onOpenModels: {
+                                        settingsSegment = 1
+                                        selection = .settings
+                                    }
+                                )
                             }
                         }
                         Color.clear.frame(height: 1).id("mac-chat-bottom")
                     }
                     .padding(.horizontal, 24)
                     .padding(.vertical, 20)
-                    .frame(maxWidth: 840)
+                    .frame(maxWidth: 820)
                     .frame(maxWidth: .infinity)
                 }
                 .onChange(of: activeTurns.count) { _, _ in
-                    withAnimation { proxy.scrollTo("mac-chat-bottom", anchor: .bottom) }
+                    proxy.scrollTo("mac-chat-bottom", anchor: .bottom)
+                }
+                .onChange(of: controller.isAskingRemote) { _, _ in
+                    proxy.scrollTo("mac-chat-bottom", anchor: .bottom)
+                }
+                .onChange(of: controller.activeAskQuestion) { _, _ in
+                    proxy.scrollTo("mac-chat-bottom", anchor: .bottom)
                 }
                 .onChange(of: controller.streamingAskText) { _, _ in
                     proxy.scrollTo("mac-chat-bottom", anchor: .bottom)
@@ -1361,16 +1475,14 @@ public struct MacRootShellView: View {
         ]
         let presets = Array(controller.keyBundle.effectiveCustomToolPrompts.prefix(4))
 
-        return VStack(alignment: .leading, spacing: 22) {
-            VStack(alignment: .leading, spacing: 10) {
-                StarEyebrowBadge("Sovereign Chief of Staff")
-
+        return VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 6) {
                 Text(SunboFormatters.greetingForCurrentHour())
                     .sunboHeadlineLarge()
                     .foregroundStyle(SunboPalette.inkPrimary)
 
                 Text("Ask your Sovereign Vault anything — 100% local, zero cloud sync.")
-                    .sunboBodyLarge()
+                    .sunboBodyMedium()
                     .foregroundStyle(SunboPalette.inkSecondary)
             }
 

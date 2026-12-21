@@ -119,6 +119,8 @@ public struct UnifiedCaptureHubView: View {
     @State private var showJournalRecorderSheet: Bool = false
     @State private var showMeetingPromptAlert: Bool = false
     @State private var pendingMeetingTitle: String = ""
+    @State private var sessionToRename: RemoteConversationSessionDto?
+    @State private var renameSessionDraft: String = ""
 
     public init(
         controller: RemoteSovereignController,
@@ -261,6 +263,14 @@ public struct UnifiedCaptureHubView: View {
                                                     unifiedRemoteRow(session)
                                                 }
                                                 .buttonStyle(.plain)
+                                                .contextMenu {
+                                                    Button {
+                                                        renameSessionDraft = session.title.isEmpty ? SessionOrganizer.displayTitle(for: session) : session.title
+                                                        sessionToRename = session
+                                                    } label: {
+                                                        Label("Rename Session…", systemImage: "pencil")
+                                                    }
+                                                }
                                             } else {
                                                 NavigationLink {
                                                     SessionDetailView(controller: controller, sessionId: session.sessionId)
@@ -268,6 +278,14 @@ public struct UnifiedCaptureHubView: View {
                                                     unifiedRemoteRow(session)
                                                 }
                                                 .buttonStyle(.plain)
+                                                .contextMenu {
+                                                    Button {
+                                                        renameSessionDraft = session.title.isEmpty ? SessionOrganizer.displayTitle(for: session) : session.title
+                                                        sessionToRename = session
+                                                    } label: {
+                                                        Label("Rename Session…", systemImage: "pencil")
+                                                    }
+                                                }
                                             }
                                         case .local(let local):
                                             unifiedLocalRow(local)
@@ -345,6 +363,21 @@ public struct UnifiedCaptureHubView: View {
             }
         } message: {
             Text("Captures on your Sovereign Vault with speaker diarization and automatic executive summary.")
+        }
+        .alert("Rename Session", isPresented: Binding(
+            get: { sessionToRename != nil },
+            set: { if !$0 { sessionToRename = nil } }
+        )) {
+            TextField("Session title", text: $renameSessionDraft)
+            Button("Save") {
+                if let target = sessionToRename {
+                    controller.renameSession(sessionId: target.sessionId, newTitle: renameSessionDraft)
+                }
+                sessionToRename = nil
+            }
+            Button("Cancel", role: .cancel) { sessionToRename = nil }
+        } message: {
+            Text("Syncs across your Sovereign Vault, iPhone, and Mac.")
         }
     }
 
@@ -627,6 +660,17 @@ public struct UnifiedCaptureHubView: View {
                             .foregroundStyle(SunboPalette.inkPrimary)
                             .lineLimit(1)
                         Spacer()
+                        Button {
+                            renameSessionDraft = session.title.isEmpty ? SessionOrganizer.displayTitle(for: session) : session.title
+                            sessionToRename = session
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(SunboPalette.inkMuted)
+                                .padding(4)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Rename Session")
                         if !timeStr.isEmpty {
                             Text(timeStr)
                                 .font(SunboTypography.labelSmall.monospacedDigit())

@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Home
@@ -124,6 +125,7 @@ import com.personalai.primary.audio.AudioRetentionPolicy
 import com.personalai.primary.audio.ExportedAudioResult
 import com.personalai.primary.data.db.AsrProcessingStatus
 import com.personalai.primary.data.db.CaptureMode
+import com.personalai.primary.data.db.ConversationSessionEntity
 import com.personalai.primary.data.db.MemoryCategory
 import com.personalai.primary.data.db.MemoryItemEntity
 import com.personalai.primary.data.db.SummaryType
@@ -192,6 +194,8 @@ fun SovereignVaultShell(
     onUnloadModel: (LocalModelStatus) -> Unit = {},
     onLoadAllModels: () -> Unit = {},
     onSetAutoLoadAllModels: (Boolean) -> Unit = {},
+    onRenameSession: (String, String) -> Unit = { _, _ -> },
+    onSetVaultTabEnabledLocal: (Boolean) -> Unit = {},
     onOpenModelManager: () -> Unit,
     onOpenBenchmarkLab: () -> Unit,
     onRunPendingAsrNow: () -> Unit,
@@ -452,7 +456,9 @@ fun SovereignVaultShell(
                             NavigationBarItem(
                                 selected = selectedTab == TAB_VAULT,
                                 onClick = {
-                                    if (BiometricAppLockManager.isLockEnforced(context) && !vaultUnlocked) {
+                                    if (!uiState.sovereignSettings.vaultTabEnabled) {
+                                        selectedTab = TAB_VAULT
+                                    } else if (BiometricAppLockManager.isLockEnforced(context) && !vaultUnlocked) {
                                         triggerVaultUnlock()
                                     } else {
                                         vaultUnlocked = true
@@ -460,7 +466,12 @@ fun SovereignVaultShell(
                                     }
                                 },
                                 colors = itemColors,
-                                icon = { Icon(Icons.Default.Storage, contentDescription = "Vault") },
+                                icon = {
+                                    Icon(
+                                        if (uiState.sovereignSettings.vaultTabEnabled) Icons.Default.Storage else Icons.Default.Lock,
+                                        contentDescription = "Vault"
+                                    )
+                                },
                                 label = { Text("Vault", maxLines = 1) }
                             )
                             NavigationBarItem(
@@ -562,7 +573,9 @@ fun SovereignVaultShell(
                         onOpenSettings = { selectedTab = TAB_SETTINGS },
                         onOpenAiModels = { selectedTab = TAB_AI },
                         onOpenTimeline = {
-                            if (BiometricAppLockManager.isLockEnforced(context) && !vaultUnlocked) {
+                            if (!uiState.sovereignSettings.vaultTabEnabled) {
+                                selectedTab = TAB_VAULT
+                            } else if (BiometricAppLockManager.isLockEnforced(context) && !vaultUnlocked) {
                                 triggerVaultUnlock()
                             } else {
                                 vaultUnlocked = true
@@ -573,10 +586,13 @@ fun SovereignVaultShell(
 
                     TAB_VAULT -> SovereignVaultArchiveTab(
                         uiState = uiState,
+                        isVaultTabEnabled = uiState.sovereignSettings.vaultTabEnabled,
                         isUnlocked = !lockFlagEnabled || vaultUnlocked,
                         listState = audioListState,
                         playbackProgressFlow = playbackProgressFlow,
                         onUnlock = triggerVaultUnlock,
+                        onSetVaultTabEnabledLocal = onSetVaultTabEnabledLocal,
+                        onRenameSession = onRenameSession,
                         onOpenDailyBriefing = onOpenDailyBriefing,
                         onOpenExecutiveHub = { onOpenExecutiveHub(0) },
                         onOpenJournalHub = onOpenJournalHub,
@@ -1220,14 +1236,22 @@ private fun SovereignApplianceDashboard(
                         SoftPillButton(text = "End & Process", icon = Icons.Default.Stop, compact = true, containerColor = SecondMindColors.HeroCoralSoft, contentColor = SecondMindColors.CoralAlert, onClick = onRequestStopListening)
                     }
 
-                    SoftPillButton(
-                        text = "Timeline",
-                        icon = Icons.Default.AutoAwesome,
-                        compact = true,
-                        containerColor = SecondMindColors.BlueSoftContainer,
-                        contentColor = SecondMindColors.CyanAccent,
-                        onClick = onOpenTimeline
-                    )
+                    if (uiState.sovereignSettings.vaultTabEnabled) {
+                        SoftPillButton(
+                            text = "Timeline",
+                            icon = Icons.Default.AutoAwesome,
+                            compact = true,
+                            containerColor = SecondMindColors.BlueSoftContainer,
+                            contentColor = SecondMindColors.CyanAccent,
+                            onClick = onOpenTimeline
+                        )
+                    } else {
+                        StatusPill(
+                            label = "Vault Locked (Private)",
+                            dotColor = SecondMindColors.CoralAlert,
+                            containerColor = SecondMindColors.HeroCoralSoft
+                        )
+                    }
                     if (!bleHost.isHosting && hasBlePerms) {
                         SoftPillButton(text = "Start BLE Host", icon = Icons.Default.Bluetooth, compact = true, containerColor = SecondMindColors.BlueSoftContainer, contentColor = SecondMindColors.CyanAccent, onClick = onStartRemoteBleHost)
                     } else if (bleHost.isHosting && !pairing.isPaired && !pairing.pairingWindowOpen) {
@@ -1675,10 +1699,13 @@ private fun SovereignApplianceDashboard(
 @Composable
 private fun SovereignVaultArchiveTab(
     uiState: SovereignVaultUiState,
+    isVaultTabEnabled: Boolean,
     isUnlocked: Boolean,
     listState: LazyListState,
     playbackProgressFlow: StateFlow<Float>,
     onUnlock: () -> Unit,
+    onSetVaultTabEnabledLocal: (Boolean) -> Unit,
+    onRenameSession: (String, String) -> Unit,
     onOpenDailyBriefing: () -> Unit,
     onOpenExecutiveHub: () -> Unit,
     onOpenJournalHub: () -> Unit,
@@ -1703,6 +1730,45 @@ private fun SovereignVaultArchiveTab(
     onStopAskAi: () -> Unit,
     onClearAskAnswer: () -> Unit
 ) {
+    // Hard zero-leak privacy shield when disabled from companion settings (no counts, titles, or snippets rendered).
+    if (!isVaultTabEnabled) {
+        Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+            VaultSectionCard(
+                containerColor = SecondMindColors.CardSurface,
+                borderColor = SecondMindColors.CoralAlert.copy(alpha = 0.4f)
+            ) {
+                Icon(
+                    Icons.Default.Lock,
+                    contentDescription = null,
+                    tint = SecondMindColors.CoralAlert,
+                    modifier = Modifier.size(32.dp)
+                )
+                Text(
+                    "Vault Reading Disabled",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = SecondMindColors.PrimaryInk
+                )
+                Text(
+                    "Viewing transcripts, sessions, and notes on this Android Vault is disabled for privacy. Re-enable 'Android Vault Tab Access' from your paired iPhone or Mac Companion Settings to unlock.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SecondMindColors.MutedText
+                )
+                if (!uiState.blePairingState.isPaired) {
+                    SoftPillButton(
+                        text = "Re-enable Locally",
+                        icon = Icons.Default.Lock,
+                        containerColor = SecondMindColors.CyanAccent,
+                        contentColor = Color.White,
+                        onClick = { onSetVaultTabEnabledLocal(true) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        }
+        return
+    }
+
     if (!isUnlocked) {
         Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
             VaultSectionCard {
@@ -1726,43 +1792,36 @@ private fun SovereignVaultArchiveTab(
         return
     }
 
-    var modeIdx by rememberSaveable { mutableIntStateOf(0) } // 0 = Timeline (default), 1 = Sessions, 2 = Clips
-    val chipColors = vaultDarkChipColors()
+    var modeIdx by rememberSaveable { mutableIntStateOf(0) } // 0 = Capture Hub (default), 1 = Timeline, 2 = Clips
+    var hubFilter by rememberSaveable { mutableStateOf("ALL") }
+    var hubSearch by rememberSaveable { mutableStateOf("") }
+    var renameTarget by remember { mutableStateOf<ConversationSessionEntity?>(null) }
+    var renameDraft by remember { mutableStateOf("") }
+    val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+    val shortDateFmt = remember { SimpleDateFormat("MMM d", Locale.getDefault()) }
+
     val transcriptCount = remember(uiState.segmentsWithTranscripts) {
         uiState.segmentsWithTranscripts.count { !it.transcript?.text.isNullOrBlank() }
     }
+    val allHubSessions = remember(uiState.allSessions, uiState.recentMeetings, uiState.recentJournalAndQuickSessions) {
+        if (uiState.allSessions.isNotEmpty()) {
+            uiState.allSessions
+        } else {
+            (uiState.recentMeetings + uiState.recentJournalAndQuickSessions)
+                .distinctBy { it.sessionId }
+                .sortedByDescending { maxOf(it.updatedAtMs, it.startTimestampMs) }
+        }
+    }
+    val clipCountsBySession = remember(uiState.segmentsWithTranscripts) {
+        uiState.segmentsWithTranscripts.groupingBy { it.segment.sessionId }.eachCount()
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Quick-access strip for rich sub-screens
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            SoftPillButton(text = "Daily Brief", icon = Icons.Default.AutoAwesome, compact = true, containerColor = SecondMindColors.CardSurface, contentColor = SecondMindColors.CyanAccent, onClick = onOpenDailyBriefing)
-            SoftPillButton(text = "Executive Hub", icon = Icons.Default.Insights, compact = true, containerColor = SecondMindColors.CardSurface, contentColor = SecondMindColors.PrimaryInk, onClick = onOpenExecutiveHub)
-            SoftPillButton(text = "Journal", icon = Icons.AutoMirrored.Filled.MenuBook, compact = true, containerColor = SecondMindColors.CardSurface, contentColor = SecondMindColors.PrimaryInk, onClick = onOpenJournalHub)
-            SoftPillButton(text = "People (${uiState.peopleCount})", icon = Icons.Default.Groups, compact = true, containerColor = SecondMindColors.CardSurface, contentColor = SecondMindColors.PrimaryInk, onClick = onOpenExecutiveDirectory)
-            SoftPillButton(text = "Voice (${uiState.voiceProfiles.size})", icon = Icons.Default.RecordVoiceOver, compact = true, containerColor = SecondMindColors.CardSurface, contentColor = SecondMindColors.PrimaryInk, onClick = onOpenVoiceProfiles)
-        }
-
-        val allHubSessions = remember(uiState.allSessions, uiState.recentMeetings, uiState.recentJournalAndQuickSessions) {
-            if (uiState.allSessions.isNotEmpty()) {
-                uiState.allSessions
-            } else {
-                (uiState.recentMeetings + uiState.recentJournalAndQuickSessions)
-                    .distinctBy { it.sessionId }
-                    .sortedByDescending { maxOf(it.updatedAtMs, it.startTimestampMs) }
-            }
-        }
-        var hubFilter by rememberSaveable { mutableStateOf("ALL") }
-
+        Spacer(Modifier.height(6.dp))
         VaultSegmentedTabs(
             labels = listOf(
-                "Timeline ($transcriptCount)",
                 "Capture Hub (${allHubSessions.size})",
+                "Timeline ($transcriptCount)",
                 "Clips (${uiState.segmentsWithTranscripts.size})"
             ),
             selectedIndex = modeIdx,
@@ -1770,15 +1829,64 @@ private fun SovereignVaultArchiveTab(
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
         )
 
-        if (modeIdx == 1) {
-            val filteredSessions = remember(allHubSessions, hubFilter) {
-                when (hubFilter) {
-                    "MEETING" -> allHubSessions.filter { it.captureMode == CaptureMode.MEETING }
-                    "AMBIENT" -> allHubSessions.filter { it.captureMode == CaptureMode.AMBIENT }
-                    "JOURNALS" -> allHubSessions.filter {
-                        it.captureMode == CaptureMode.VOICE_JOURNAL || it.captureMode == CaptureMode.QUICK_CAPTURE
+        if (modeIdx == 0) {
+            val filteredSessions = remember(allHubSessions, hubFilter, hubSearch) {
+                val q = hubSearch.trim().lowercase(Locale.getDefault())
+                allHubSessions.filter { s ->
+                    val modeOk = when (hubFilter) {
+                        "MEETING" -> s.captureMode == CaptureMode.MEETING
+                        "AMBIENT" -> s.captureMode == CaptureMode.AMBIENT
+                        "JOURNALS" -> s.captureMode == CaptureMode.VOICE_JOURNAL || s.captureMode == CaptureMode.QUICK_CAPTURE
+                        else -> true
                     }
-                    else -> allHubSessions
+                    if (!modeOk) return@filter false
+                    if (q.isEmpty()) return@filter true
+                    val origin = when {
+                        s.captureDevice.equals("MACOS", ignoreCase = true) || s.sourceDeviceId.startsWith("mac_", ignoreCase = true) || s.sessionId.startsWith("mac_") -> "mac"
+                        s.captureDevice.equals("IPHONE", ignoreCase = true) || s.sourceDeviceId.startsWith("iphone", ignoreCase = true) || s.sessionId.startsWith("ip_") -> "iphone"
+                        else -> "vault"
+                    }
+                    s.title.lowercase(Locale.getDefault()).contains(q) ||
+                        s.captureMode.displayName.lowercase(Locale.getDefault()).contains(q) ||
+                        origin.contains(q)
+                }
+            }
+            val grouped = remember(filteredSessions) {
+                val nowCal = java.util.Calendar.getInstance()
+                val todayYear = nowCal.get(java.util.Calendar.YEAR)
+                val todayDay = nowCal.get(java.util.Calendar.DAY_OF_YEAR)
+                val yestCal = java.util.Calendar.getInstance().apply { add(java.util.Calendar.DAY_OF_YEAR, -1) }
+                val weekStartMs = java.util.Calendar.getInstance().apply {
+                    add(java.util.Calendar.DAY_OF_YEAR, -6)
+                    set(java.util.Calendar.HOUR_OF_DAY, 0)
+                    set(java.util.Calendar.MINUTE, 0)
+                    set(java.util.Calendar.SECOND, 0)
+                    set(java.util.Calendar.MILLISECOND, 0)
+                }.timeInMillis
+
+                val today = mutableListOf<ConversationSessionEntity>()
+                val yesterday = mutableListOf<ConversationSessionEntity>()
+                val thisWeek = mutableListOf<ConversationSessionEntity>()
+                val earlier = mutableListOf<ConversationSessionEntity>()
+                for (s in filteredSessions) {
+                    val ts = maxOf(s.updatedAtMs, s.startTimestampMs)
+                    if (ts <= 0L) {
+                        earlier.add(s)
+                        continue
+                    }
+                    val cal = java.util.Calendar.getInstance().apply { timeInMillis = ts }
+                    when {
+                        cal.get(java.util.Calendar.YEAR) == todayYear && cal.get(java.util.Calendar.DAY_OF_YEAR) == todayDay -> today.add(s)
+                        cal.get(java.util.Calendar.YEAR) == yestCal.get(java.util.Calendar.YEAR) && cal.get(java.util.Calendar.DAY_OF_YEAR) == yestCal.get(java.util.Calendar.DAY_OF_YEAR) -> yesterday.add(s)
+                        ts >= weekStartMs -> thisWeek.add(s)
+                        else -> earlier.add(s)
+                    }
+                }
+                buildList {
+                    if (today.isNotEmpty()) add("Today" to today)
+                    if (yesterday.isNotEmpty()) add("Yesterday" to yesterday)
+                    if (thisWeek.isNotEmpty()) add("This Week" to thisWeek)
+                    if (earlier.isNotEmpty()) add("Earlier" to earlier)
                 }
             }
             val filterOptions = listOf(
@@ -1795,6 +1903,58 @@ private fun SovereignVaultArchiveTab(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp)
             ) {
+                // Organized Intelligence Hubs card (moved out of Timeline/Clips)
+                item {
+                    VaultSectionCard {
+                        Text(
+                            "INTELLIGENCE",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = SecondMindColors.MutedText
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            SoftPillButton(text = "Daily Brief", icon = Icons.Default.AutoAwesome, compact = true, containerColor = SecondMindColors.BlueSoftContainer, contentColor = SecondMindColors.CyanAccent, onClick = onOpenDailyBriefing)
+                            SoftPillButton(text = "Executive", icon = Icons.Default.Insights, compact = true, containerColor = SecondMindColors.CardElevated, contentColor = SecondMindColors.PrimaryInk, onClick = onOpenExecutiveHub)
+                            SoftPillButton(text = "Journal", icon = Icons.AutoMirrored.Filled.MenuBook, compact = true, containerColor = SecondMindColors.CardElevated, contentColor = SecondMindColors.PrimaryInk, onClick = onOpenJournalHub)
+                            SoftPillButton(text = "People (${uiState.peopleCount})", icon = Icons.Default.Groups, compact = true, containerColor = SecondMindColors.CardElevated, contentColor = SecondMindColors.PrimaryInk, onClick = onOpenExecutiveDirectory)
+                            SoftPillButton(text = "Voices (${uiState.voiceProfiles.size})", icon = Icons.Default.RecordVoiceOver, compact = true, containerColor = SecondMindColors.CardElevated, contentColor = SecondMindColors.PrimaryInk, onClick = onOpenVoiceProfiles)
+                        }
+                    }
+                }
+
+                item {
+                    OutlinedTextField(
+                        value = hubSearch,
+                        onValueChange = { hubSearch = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp),
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = SecondMindColors.CyanAccent,
+                            unfocusedBorderColor = SecondMindColors.HairlineBorder,
+                            focusedContainerColor = SecondMindColors.CardSurface,
+                            unfocusedContainerColor = SecondMindColors.CardSurface,
+                            focusedTextColor = SecondMindColors.PrimaryInk,
+                            unfocusedTextColor = SecondMindColors.PrimaryInk,
+                            cursorColor = SecondMindColors.CyanAccent
+                        ),
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = SecondMindColors.MutedText, modifier = Modifier.size(18.dp)) },
+                        trailingIcon = {
+                            if (hubSearch.isNotEmpty()) {
+                                IconButton(onClick = { hubSearch = "" }, modifier = Modifier.size(28.dp)) {
+                                    Icon(Icons.Default.Close, contentDescription = "Clear", tint = SecondMindColors.MutedText, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        },
+                        placeholder = { Text("Search sessions, titles, devices…", color = SecondMindColors.MutedText, style = MaterialTheme.typography.bodySmall) }
+                    )
+                }
+
                 item {
                     Row(
                         modifier = Modifier
@@ -1814,7 +1974,8 @@ private fun SovereignVaultArchiveTab(
                         }
                     }
                 }
-                if (filteredSessions.isEmpty()) {
+
+                if (grouped.isEmpty()) {
                     item {
                         VaultSectionCard {
                             Text("No captures match this filter", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = SecondMindColors.PrimaryInk)
@@ -1826,58 +1987,100 @@ private fun SovereignVaultArchiveTab(
                         }
                     }
                 } else {
-                    items(filteredSessions, key = { it.sessionId }) { session ->
-                        val originLabel = when {
-                            session.captureDevice.equals("MACOS", ignoreCase = true) ||
-                                session.sourceDeviceId.startsWith("mac_", ignoreCase = true) ||
-                                session.sessionId.startsWith("mac_") -> "Mac"
-                            session.captureDevice.equals("IPHONE", ignoreCase = true) ||
-                                session.sourceDeviceId.startsWith("iphone", ignoreCase = true) ||
-                                session.sessionId.startsWith("ip_") -> "iPhone"
-                            else -> "Vault"
-                        }
-                        val accentColor = when (session.captureMode) {
-                            CaptureMode.MEETING -> Color(0xFFF26D5B)
-                            CaptureMode.VOICE_JOURNAL, CaptureMode.QUICK_CAPTURE -> Color(0xFFA78BFA)
-                            else -> SecondMindColors.CyanAccent
-                        }
-                        VaultSectionCard(
-                            modifier = Modifier.clickable {
-                                when (session.captureMode) {
-                                    CaptureMode.MEETING -> onOpenMeetingDetail(session.sessionId)
-                                    CaptureMode.VOICE_JOURNAL, CaptureMode.QUICK_CAPTURE -> onOpenJournalDetail(session.sessionId)
-                                    else -> modeIdx = 0
-                                }
-                            }
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    session.title.ifBlank { session.captureMode.displayName },
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = SecondMindColors.PrimaryInk,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                StatusPill(
-                                    label = originLabel,
-                                    dotColor = accentColor,
-                                    containerColor = SecondMindColors.CardSurface
-                                )
-                            }
+                    grouped.forEach { (bucketTitle, sessions) ->
+                        item(key = "hdr_$bucketTitle") {
                             Text(
-                                "${session.captureMode.displayName} · ${formatHumanEnum(session.processingState)}",
+                                "${bucketTitle.uppercase(Locale.getDefault())} (${sessions.size})",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = SecondMindColors.MutedText
+                                fontWeight = FontWeight.Bold,
+                                color = SecondMindColors.MutedText,
+                                modifier = Modifier.padding(top = 6.dp, start = 4.dp)
                             )
+                        }
+                        items(sessions, key = { it.sessionId }) { session ->
+                            val originLabel = when {
+                                session.captureDevice.equals("MACOS", ignoreCase = true) ||
+                                    session.sourceDeviceId.startsWith("mac_", ignoreCase = true) ||
+                                    session.sessionId.startsWith("mac_") -> "Mac"
+                                session.captureDevice.equals("IPHONE", ignoreCase = true) ||
+                                    session.sourceDeviceId.startsWith("iphone", ignoreCase = true) ||
+                                    session.sessionId.startsWith("ip_") -> "iPhone"
+                                else -> "Vault"
+                            }
+                            val accentColor = when (session.captureMode) {
+                                CaptureMode.MEETING -> Color(0xFFF26D5B)
+                                CaptureMode.VOICE_JOURNAL, CaptureMode.QUICK_CAPTURE -> Color(0xFFA78BFA)
+                                else -> SecondMindColors.CyanAccent
+                            }
+                            val ts = maxOf(session.updatedAtMs, session.startTimestampMs)
+                            val whenText = if (ts > 0L) {
+                                if (bucketTitle == "Today" || bucketTitle == "Yesterday") timeFmt.format(Date(ts))
+                                else shortDateFmt.format(Date(ts))
+                            } else ""
+                            val clips = clipCountsBySession[session.sessionId] ?: 0
+                            val metaLine = buildList {
+                                add(session.captureMode.displayName)
+                                if (whenText.isNotEmpty()) add(whenText)
+                                if (clips > 0) add("$clips clip${if (clips == 1) "" else "s"}")
+                                add(formatHumanEnum(session.processingState))
+                            }.joinToString(" · ")
+
+                            VaultSectionCard(
+                                modifier = Modifier.clickable {
+                                    when (session.captureMode) {
+                                        CaptureMode.MEETING -> onOpenMeetingDetail(session.sessionId)
+                                        CaptureMode.VOICE_JOURNAL, CaptureMode.QUICK_CAPTURE -> onOpenJournalDetail(session.sessionId)
+                                        else -> modeIdx = 1
+                                    }
+                                }
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        session.title.ifBlank { session.captureMode.displayName },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = SecondMindColors.PrimaryInk,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        onClick = {
+                                            renameDraft = session.title.ifBlank { session.captureMode.displayName }
+                                            renameTarget = session
+                                        },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Edit,
+                                            contentDescription = "Rename Session",
+                                            tint = SecondMindColors.MutedText,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                    StatusPill(
+                                        label = originLabel,
+                                        dotColor = accentColor,
+                                        containerColor = SecondMindColors.CardElevated
+                                    )
+                                }
+                                Text(
+                                    metaLine,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SecondMindColors.MutedText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }
             }
-        } else if (modeIdx == 0) {
+        } else if (modeIdx == 1) {
             SovereignTranscriptTimelineView(
                 uiState = uiState,
                 onToggleAudioPlayback = onToggleAudioPlayback,
@@ -1905,6 +2108,41 @@ private fun SovereignVaultArchiveTab(
                 onOpenSettings = onOpenSettings
             )
         }
+    }
+
+    renameTarget?.let { session ->
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            containerColor = SecondMindColors.CardSurface,
+            title = { Text("Rename Session", color = SecondMindColors.PrimaryInk) },
+            text = {
+                OutlinedTextField(
+                    value = renameDraft,
+                    onValueChange = { renameDraft = it },
+                    singleLine = true,
+                    placeholder = { Text("Session title") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = renameDraft.trim().isNotEmpty(),
+                    onClick = {
+                        val clean = renameDraft.trim()
+                        val sid = session.sessionId
+                        renameTarget = null
+                        onRenameSession(sid, clean)
+                    }
+                ) {
+                    Text("Save", color = SecondMindColors.CyanAccent, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) {
+                    Text("Cancel", color = SecondMindColors.MutedText)
+                }
+            }
+        )
     }
 }
 
@@ -2245,24 +2483,42 @@ private fun SovereignTranscriptTimelineView(
             }
         }
 
-        // Common AI Asks prompt rail
+        // Collapsible Quick Prompts rail so Timeline stays clean and scannable
+        var showQuickPrompts by rememberSaveable { mutableStateOf(false) }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            commonPrompts.forEach { (label, prompt) ->
-                FilterChip(
-                    selected = false,
-                    enabled = !isAsking,
-                    onClick = { sendAsk(prompt) },
-                    colors = vaultDarkChipColors(),
-                    border = BorderStroke(0.5.dp, SecondMindColors.CyanAccent.copy(alpha = 0.4f)),
-                    shape = RoundedCornerShape(50),
-                    label = { Text(label, style = MaterialTheme.typography.labelSmall, color = SecondMindColors.CyanAccent) }
-                )
+            FilterChip(
+                selected = showQuickPrompts,
+                onClick = { showQuickPrompts = !showQuickPrompts },
+                colors = vaultDarkChipColors(),
+                border = BorderStroke(0.5.dp, SecondMindColors.CyanAccent.copy(alpha = 0.45f)),
+                shape = RoundedCornerShape(50),
+                label = {
+                    Text(
+                        if (showQuickPrompts) "Hide Prompts" else "Quick Prompts",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SecondMindColors.CyanAccent
+                    )
+                }
+            )
+            if (showQuickPrompts) {
+                commonPrompts.forEach { (label, prompt) ->
+                    FilterChip(
+                        selected = false,
+                        enabled = !isAsking,
+                        onClick = { sendAsk(prompt) },
+                        colors = vaultDarkChipColors(),
+                        border = BorderStroke(0.5.dp, SecondMindColors.CyanAccent.copy(alpha = 0.4f)),
+                        shape = RoundedCornerShape(50),
+                        label = { Text(label, style = MaterialTheme.typography.labelSmall, color = SecondMindColors.CyanAccent) }
+                    )
+                }
             }
         }
 

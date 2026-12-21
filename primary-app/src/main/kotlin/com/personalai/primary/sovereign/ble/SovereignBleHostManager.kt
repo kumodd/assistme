@@ -1646,6 +1646,7 @@ class SovereignBleHostManager @Inject constructor(
             stateMachine.dispatch(SovereignCaptureEvent.PrivacyDisabledChanged(disabled))
             if (disabled) SovereignVaultService.stop(context)
         }
+        req.vaultTabEnabled?.let { sovereignSettingsRepo.setVaultTabEnabled(it) }
         req.asrLanguageName?.let { name ->
             runCatching { AsrLanguageMode.valueOf(name) }.getOrNull()?.let { primarySettingsRepo.setAsrLanguage(it) }
         }
@@ -2328,6 +2329,7 @@ class SovereignBleHostManager @Inject constructor(
             audioSourceName = sv.audioSource.name,
             useStreamingAsr = sv.useStreamingAsr,
             privacyKillSwitch = sv.privacyKillSwitch,
+            vaultTabEnabled = sv.vaultTabEnabled,
             batteryPct = battPct,
             isCharging = charging,
             thermalStatus = thermal,

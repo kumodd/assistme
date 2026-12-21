@@ -281,8 +281,12 @@ public final class RemoteSovereignController {
     public var autoLoadAllModelsOnVault: Bool = false
     public var isLoadingAllModels: Bool = false
     public var loadingAllProgressLabel: String?
+    public private(set) var cachedModelStation: VaultModelStationSummary?
     public var modelStation: VaultModelStationSummary? {
-        modelsState.map { VaultModelAdvisor.summarizeStation(modelsState: $0) }
+        cachedModelStation
+    }
+    public var isVaultTabEnabledOnAndroid: Bool {
+        liveStatus?.vaultTabEnabled ?? true
     }
 
     // Model Advisor & Thinking Preferences
@@ -359,7 +363,7 @@ public final class RemoteSovereignController {
     private var mirrorStore: SovereignMirrorStore
     private let bleManager: SovereignBleCentralManager
     private var activeAskQueryId: String?
-    private var activeAskQuestion: String = ""
+    public private(set) var activeAskQuestion: String = ""
     private var askTimeoutTask: Task<Void, Never>?
     private var watchdogTask: Task<Void, Never>?
     private var syncInFlight = false
@@ -1068,6 +1072,7 @@ public final class RemoteSovereignController {
         } else if !isAskingRemote {
             askPartialInterrupted = false
             liveAskActivity = .idle
+            activeAskQuestion = ""
         }
         showNotice("Started a fresh General & Docs chat.")
     }
@@ -1187,6 +1192,7 @@ public final class RemoteSovereignController {
 
         activeAskIsTimeline = false
         activeAskIsGeneralChat = true
+        activeAskQuestion = q
         pendingAskRetryArgs = (sessionId: nil, question: q, extraInstruction: nil, isTimelineAsk: false, isGeneralChat: true)
         streamingAskText = ""
         askPartialInterrupted = false
@@ -1370,6 +1376,7 @@ public final class RemoteSovereignController {
             return
         }
 
+        activeAskQuestion = q
         pendingAskRetryArgs = (sessionId: sessionId, question: q, extraInstruction: extraInstruction, isTimelineAsk: isTimeline, isGeneralChat: false)
         streamingAskText = ""
         askPartialInterrupted = false
@@ -1769,6 +1776,7 @@ public final class RemoteSovereignController {
         askStageLabel = nil
         liveAskActivity = .idle
         askSessionTurns = []
+        activeAskQuestion = ""
     }
 
     public func openHistoricalAskItem(_ item: RemoteAskAuditDto) {
@@ -1876,6 +1884,7 @@ public final class RemoteSovereignController {
         askTimeoutTask?.cancel()
         askTimeoutTask = nil
         activeAskQueryId = nil
+        activeAskQuestion = ""
         isAskingRemote = false
         askStageLabel = nil
         askPartialInterrupted = false
@@ -2084,6 +2093,26 @@ public final class RemoteSovereignController {
             )
         )
         showNotice("Moment bookmarked")
+    }
+
+    public func setAndroidVaultTabEnabled(_ enabled: Bool) {
+        updateRemoteConfig(SovereignConfigUpdatePayload(vaultTabEnabled: enabled))
+    }
+
+    public func renameSession(sessionId: String, newTitle: String) {
+        let clean = String(newTitle.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+        guard !sessionId.isEmpty, !clean.isEmpty else { return }
+        SunboHaptics.impact(.light)
+        try? iosRecorder.database.updateSessionTitle(sessionId: sessionId, title: clean)
+        iosRecorder.refreshSnapshot()
+        submitMutation(
+            SovereignVaultMutationPayload(
+                type: .renameSession,
+                title: clean,
+                sessionId: sessionId
+            )
+        )
+        showNotice("Renamed session to \"\(clean)\"")
     }
 
     public func renameSpeakerCluster(sessionId: String, turnId: String?, oldLabel: String, newName: String) {
@@ -2757,15 +2786,24 @@ public final class RemoteSovereignController {
         let loadedLlm = state.models.first(where: {
             $0.categoryName.uppercased() == "LLM" && !$0.isVirtualSharedLlm && $0.isLoaded
         })
-        isTextModelLoaded = (loadedLlm != nil)
-        loadedTextModelId = loadedLlm?.modelId
-        autoLoadAllModelsOnVault = state.autoLoadAllModels
+        let nextLoaded = (loadedLlm != nil)
+        if isTextModelLoaded != nextLoaded { isTextModelLoaded = nextLoaded }
+        if loadedTextModelId != loadedLlm?.modelId { loadedTextModelId = loadedLlm?.modelId }
+        if autoLoadAllModelsOnVault != state.autoLoadAllModels { autoLoadAllModelsOnVault = state.autoLoadAllModels }
+        let nextStation = VaultModelAdvisor.summarizeStation(modelsState: state)
+        if cachedModelStation != nextStation {
+            cachedModelStation = nextStation
+        }
     }
 
     private func syncLoadedModelFlagsFromLiveStatus(_ status: SovereignLiveStatusPayload) {
-        isTextModelLoaded = status.textModelLoaded
-        loadedTextModelId = status.textModelLoaded ? status.loadedTextModelId : nil
+        let nextLoaded = status.textModelLoaded
+        let nextId = status.textModelLoaded ? status.loadedTextModelId : nil
+        if isTextModelLoaded != nextLoaded { isTextModelLoaded = nextLoaded }
+        if loadedTextModelId != nextId { loadedTextModelId = nextId }
 
+        // Avoid overwriting local model pills mid-load/unload to prevent Ready <-> Loaded flicker.
+        guard !isLoadingAllModels && busyModelIds.isEmpty else { return }
         guard let current = modelsState else { return }
         let patchedModels = current.models.map { item -> RemoteModelItemDto in
             let cat = item.categoryName.uppercased()
@@ -2811,7 +2849,7 @@ public final class RemoteSovereignController {
             )
         }
         if patchedModels != current.models {
-            modelsState = SovereignModelsStatePayload(
+            let updated = SovereignModelsStatePayload(
                 activeProfileLabel: current.activeProfileLabel,
                 tierOverrideName: current.tierOverrideName,
                 detectedRamGb: current.detectedRamGb,
@@ -2827,6 +2865,11 @@ public final class RemoteSovereignController {
                 models: patchedModels,
                 timestampMs: current.timestampMs
             )
+            modelsState = updated
+            let nextStation = VaultModelAdvisor.summarizeStation(modelsState: updated)
+            if cachedModelStation != nextStation {
+                cachedModelStation = nextStation
+            }
         }
     }
 
@@ -3124,7 +3167,10 @@ public final class RemoteSovereignController {
         }
         bleManager.onModelsStatePush = { [weak self] state in
             Task { @MainActor in
-                guard let self, self.modelsState != state else { return }
+                guard let self else { return }
+                if let existing = self.modelsState, existing.isEquivalentIgnoringTelemetryNoise(to: state) {
+                    return
+                }
                 self.modelsState = state
                 self.syncLoadedModelFlagsFromModelsState(state)
                 self.checkPendingModelDownloadCompletion(state)
@@ -3291,6 +3337,7 @@ public final class RemoteSovereignController {
         }
         streamingAskText = ""
         activeAskQueryId = nil
+        activeAskQuestion = ""
         liveAskActivity = .idle
         if ev.vaultRevision > 0 {
             Task { await self.syncDeltaNow(forceFull: false) }

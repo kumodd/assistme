@@ -629,8 +629,9 @@ public struct RootShellView: View {
                         }
 
                         if controller.isAskingRemote || controller.askPartialInterrupted || controller.liveAskActivity.phase == .failed {
-                            if let pending = pendingPromptText {
-                                userBubble(pending)
+                            let shownPrompt = pendingPromptText ?? (controller.activeAskQuestion.isEmpty ? nil : controller.activeAskQuestion)
+                            if let shownPrompt, activeDisplayedTurns.last?.question != shownPrompt {
+                                userBubble(shownPrompt)
                             }
                             streamingAssistantView
                         }

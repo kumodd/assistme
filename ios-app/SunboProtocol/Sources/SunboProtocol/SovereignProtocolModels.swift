@@ -372,6 +372,7 @@ public struct SovereignLiveStatusPayload: Codable, Sendable, Equatable {
     public let loadedTextModelId: String?
     public let asrModelLoaded: Bool
     public let embeddingModelLoaded: Bool
+    public let vaultTabEnabled: Bool
 
     public init(
         captureStateName: String,
@@ -435,7 +436,8 @@ public struct SovereignLiveStatusPayload: Codable, Sendable, Equatable {
         textModelLoaded: Bool = false,
         loadedTextModelId: String? = nil,
         asrModelLoaded: Bool = false,
-        embeddingModelLoaded: Bool = false
+        embeddingModelLoaded: Bool = false,
+        vaultTabEnabled: Bool = true
     ) {
         self.captureStateName = captureStateName
         self.sessionId = sessionId
@@ -499,6 +501,7 @@ public struct SovereignLiveStatusPayload: Codable, Sendable, Equatable {
         self.loadedTextModelId = loadedTextModelId
         self.asrModelLoaded = asrModelLoaded
         self.embeddingModelLoaded = embeddingModelLoaded
+        self.vaultTabEnabled = vaultTabEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -565,6 +568,7 @@ public struct SovereignLiveStatusPayload: Codable, Sendable, Equatable {
         self.loadedTextModelId = try c.decodeIfPresent(String.self, forKey: .loadedTextModelId)
         self.asrModelLoaded = try c.decodeIfPresent(Bool.self, forKey: .asrModelLoaded) ?? false
         self.embeddingModelLoaded = try c.decodeIfPresent(Bool.self, forKey: .embeddingModelLoaded) ?? false
+        self.vaultTabEnabled = try c.decodeIfPresent(Bool.self, forKey: .vaultTabEnabled) ?? true
     }
 
     public var isListening: Bool {
@@ -642,6 +646,7 @@ public struct SovereignLiveStatusPayload: Codable, Sendable, Equatable {
             && loadedTextModelId == other.loadedTextModelId
             && asrModelLoaded == other.asrModelLoaded
             && embeddingModelLoaded == other.embeddingModelLoaded
+            && vaultTabEnabled == other.vaultTabEnabled
     }
 }
 
@@ -674,6 +679,7 @@ public struct SovereignConfigUpdatePayload: Codable, Sendable, Equatable {
     public var autoTranscribe: Bool?
     public var autoExtractMemory: Bool?
     public var audioRetentionPolicyName: String?
+    public var vaultTabEnabled: Bool?
 
     public init(
         vadThreshold: Float? = nil,
@@ -688,7 +694,8 @@ public struct SovereignConfigUpdatePayload: Codable, Sendable, Equatable {
         llmProviderName: String? = nil,
         autoTranscribe: Bool? = nil,
         autoExtractMemory: Bool? = nil,
-        audioRetentionPolicyName: String? = nil
+        audioRetentionPolicyName: String? = nil,
+        vaultTabEnabled: Bool? = nil
     ) {
         self.vadThreshold = vadThreshold
         self.silenceTimeoutMs = silenceTimeoutMs
@@ -703,6 +710,7 @@ public struct SovereignConfigUpdatePayload: Codable, Sendable, Equatable {
         self.autoTranscribe = autoTranscribe
         self.autoExtractMemory = autoExtractMemory
         self.audioRetentionPolicyName = audioRetentionPolicyName
+        self.vaultTabEnabled = vaultTabEnabled
     }
 }
 
@@ -986,6 +994,7 @@ public enum SovereignMutationType: String, Codable, Sendable {
     case renameSpeakerCluster = "RENAME_SPEAKER_CLUSTER"
     case editTranscriptText = "EDIT_TRANSCRIPT_TEXT"
     case updateCommitmentOwner = "UPDATE_COMMITMENT_OWNER"
+    case renameSession = "RENAME_SESSION"
 }
 
 public struct SovereignVaultMutationPayload: Codable, Sendable, Equatable {
@@ -2710,5 +2719,19 @@ public struct SovereignModelsStatePayload: Codable, Sendable, Equatable {
         self.autoLoadAllModels = try c.decodeIfPresent(Bool.self, forKey: .autoLoadAllModels) ?? false
         self.models = try c.decodeIfPresent([RemoteModelItemDto].self, forKey: .models) ?? []
         self.timestampMs = try c.decodeIfPresent(Int64.self, forKey: .timestampMs) ?? 0
+    }
+
+    public func isEquivalentIgnoringTelemetryNoise(to other: SovereignModelsStatePayload) -> Bool {
+        activeProfileLabel == other.activeProfileLabel
+            && tierOverrideName == other.tierOverrideName
+            && hardPssLimitMb == other.hardPssLimitMb
+            && preferredLlmModelId == other.preferredLlmModelId
+            && activeAsrBackendId == other.activeAsrBackendId
+            && activeEmbeddingBackendId == other.activeEmbeddingBackendId
+            && hasHfToken == other.hasHfToken
+            && activeDownloadCount == other.activeDownloadCount
+            && autoLoadAllModels == other.autoLoadAllModels
+            && models == other.models
+            && abs(totalPssMb - other.totalPssMb) < 32
     }
 }

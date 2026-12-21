@@ -867,6 +867,20 @@ class SovereignVaultSyncExporter @Inject constructor(
                 val rev = notifyVaultMutated("commitment_owner_updated")
                 rev to "Reassigned commitment to $newOwner"
             }
+            SovereignMutationType.RENAME_SESSION -> {
+                val sessionId = requireNotNull(req.sessionId?.takeIf { it.isNotBlank() }) { "sessionId required" }
+                val cleanTitle = requireNotNull(req.title?.trim()?.take(120)?.takeIf { it.isNotBlank() }) { "Session title required" }
+                val existing = executiveDao.getConversationSession(sessionId)
+                    ?: throw IllegalArgumentException("Session not found: $sessionId")
+                executiveDao.upsertConversationSession(
+                    existing.copy(
+                        title = cleanTitle,
+                        updatedAtMs = System.currentTimeMillis()
+                    )
+                )
+                val rev = notifyVaultMutated("session_renamed")
+                rev to "Renamed session to \"$cleanTitle\""
+            }
         }
     }
 }

@@ -254,7 +254,8 @@ data class SovereignLiveStatusPayload(
     val textModelLoaded: Boolean = false,
     val loadedTextModelId: String? = null,
     val asrModelLoaded: Boolean = false,
-    val embeddingModelLoaded: Boolean = false
+    val embeddingModelLoaded: Boolean = false,
+    val vaultTabEnabled: Boolean = true
 )
 
 @Serializable
@@ -280,7 +281,8 @@ data class SovereignConfigUpdatePayload(
     val llmProviderName: String? = null,
     val autoTranscribe: Boolean? = null,
     val autoExtractMemory: Boolean? = null,
-    val audioRetentionPolicyName: String? = null
+    val audioRetentionPolicyName: String? = null,
+    val vaultTabEnabled: Boolean? = null
 )
 
 @Serializable
@@ -385,7 +387,8 @@ enum class SovereignMutationType {
     ADD_SESSION_BOOKMARK,
     RENAME_SPEAKER_CLUSTER,
     EDIT_TRANSCRIPT_TEXT,
-    UPDATE_COMMITMENT_OWNER
+    UPDATE_COMMITMENT_OWNER,
+    RENAME_SESSION
 }
 
 @Serializable

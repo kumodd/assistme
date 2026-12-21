@@ -937,6 +937,18 @@ public actor SovereignMirrorStore {
                     Self.bindText($0, 6, row.0)
                 }
             }
+        case .renameSession:
+            guard let sessionId = payload.sessionId, !sessionId.isEmpty else { return }
+            let newTitle = String((payload.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+            guard !newTitle.isEmpty else { return }
+            try runStatement(
+                db,
+                "UPDATE conversation_sessions SET title = ?, updatedAtMs = ? WHERE sessionId = ?;"
+            ) {
+                Self.bindText($0, 1, newTitle)
+                sqlite3_bind_int64($0, 2, now)
+                Self.bindText($0, 3, sessionId)
+            }
         default:
             break
         }

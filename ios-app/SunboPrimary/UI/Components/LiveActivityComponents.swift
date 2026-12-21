@@ -262,6 +262,7 @@ public struct BackgroundOperationsBanner: View {
                 .background(SunboPalette.linkBlueSoft)
             }
             .buttonStyle(.plain)
+            .transaction { $0.animation = nil }
         } else if controller.isSyncingTier2Transcripts {
             HStack(spacing: 8) {
                 ProgressView()
@@ -494,56 +495,46 @@ public struct VaultModelStationStrip: View {
 
     public var body: some View {
         if controller.isReady, let station = controller.modelStation {
-            VStack(alignment: .leading, spacing: 6) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(station.categories) { cat in
-                            categoryPill(cat)
-                        }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(station.categories) { cat in
+                        categoryPill(cat)
+                    }
 
-                        if controller.isLoadingAllModels {
-                            HStack(spacing: 5) {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .tint(SunboPalette.linkBlue)
-                                Text(controller.loadingAllProgressLabel ?? "Loading…")
-                                    .font(SunboTypography.labelSmall.weight(.semibold))
-                                    .foregroundStyle(SunboPalette.linkBlue)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(SunboPalette.linkBlueSoft, in: Capsule())
-                        } else if station.allCoreLoaded {
-                            StatusPill(
-                                controller.autoLoadAllModelsOnVault ? "All Loaded • Auto" : "All Loaded",
-                                fg: SunboPalette.emerald,
-                                bg: SunboPalette.emeraldSoft,
-                                systemImage: controller.autoLoadAllModelsOnVault ? "bolt.fill" : "checkmark.circle.fill"
-                            )
-                        } else if !station.unloadedDownloadedModelsTextFirst.isEmpty {
-                            Button {
-                                controller.loadAllDownloadedModelsTextFirst()
-                            } label: {
-                                Label("Load All Models", systemImage: "play.fill")
-                                    .font(SunboTypography.labelSmall.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 4)
-                                    .background(SunboPalette.heroCoral, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .help("Loads Text model first, then Speech, Search & Speaker models on Vault")
-                            if !station.canOneClickLoadAll {
-                                Button("Choose", action: onOpenModels)
-                                    .font(SunboTypography.labelSmall.weight(.semibold))
-                                    .foregroundStyle(SunboPalette.linkBlue)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 4)
-                                    .background(SunboPalette.linkBlueSoft, in: Capsule())
-                                    .buttonStyle(.plain)
-                            }
-                        } else {
-                            Button("Manage Models", action: onOpenModels)
+                    if controller.isLoadingAllModels {
+                        HStack(spacing: 5) {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(SunboPalette.linkBlue)
+                            Text(controller.loadingAllProgressLabel ?? "Loading…")
+                                .font(SunboTypography.labelSmall.weight(.semibold))
+                                .foregroundStyle(SunboPalette.linkBlue)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(SunboPalette.linkBlueSoft, in: Capsule())
+                    } else if station.allCoreLoaded {
+                        StatusPill(
+                            controller.autoLoadAllModelsOnVault ? "All Loaded • Auto" : "All Loaded",
+                            fg: SunboPalette.emerald,
+                            bg: SunboPalette.emeraldSoft,
+                            systemImage: controller.autoLoadAllModelsOnVault ? "bolt.fill" : "checkmark.circle.fill"
+                        )
+                    } else if !station.unloadedDownloadedModelsTextFirst.isEmpty {
+                        Button {
+                            controller.loadAllDownloadedModelsTextFirst()
+                        } label: {
+                            Label("Load All", systemImage: "play.fill")
+                                .font(SunboTypography.labelSmall.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(SunboPalette.heroCoral, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Loads Text model first, then Speech, Search & Speaker models on Vault")
+                        if !station.canOneClickLoadAll {
+                            Button("Choose", action: onOpenModels)
                                 .font(SunboTypography.labelSmall.weight(.semibold))
                                 .foregroundStyle(SunboPalette.linkBlue)
                                 .padding(.horizontal, 9)
@@ -551,41 +542,40 @@ public struct VaultModelStationStrip: View {
                                 .background(SunboPalette.linkBlueSoft, in: Capsule())
                                 .buttonStyle(.plain)
                         }
-                    }
-                }
-
-                if let missingText = station.missingCategories.first(where: { $0.categoryName == "LLM" }),
-                   let rec = missingText.recommendedDownload,
-                   !missingText.isDownloading {
-                    HStack(spacing: 8) {
-                        Image(systemName: "arrow.down.circle.fill")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(SunboPalette.amber)
-                        Text("Suggested for \(station.capacitySummaryLabel): \(rec.displayName) (~\(rec.approxDownloadMb) MB)")
-                            .font(SunboTypography.labelSmall)
-                            .foregroundStyle(SunboPalette.inkSecondary)
-                            .lineLimit(1)
-                        Spacer()
-                        Button("Download") {
+                    } else if let missingText = station.missingCategories.first(where: { $0.categoryName == "LLM" }),
+                              let rec = missingText.recommendedDownload,
+                              !missingText.isDownloading {
+                        Button {
                             controller.downloadRemoteModel(rec.modelId)
+                        } label: {
+                            Label("Download \(rec.displayName)", systemImage: "arrow.down.circle.fill")
+                                .font(SunboTypography.labelSmall.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(SunboPalette.linkBlue, in: Capsule())
                         }
-                        .font(SunboTypography.labelSmall.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(SunboPalette.linkBlue, in: Capsule())
                         .buttonStyle(.plain)
+                    } else {
+                        Button("Manage", action: onOpenModels)
+                            .font(SunboTypography.labelSmall.weight(.semibold))
+                            .foregroundStyle(SunboPalette.linkBlue)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(SunboPalette.linkBlueSoft, in: Capsule())
+                            .buttonStyle(.plain)
                     }
                 }
+                .padding(.horizontal, 16)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 7)
+            .frame(height: 36)
             .background(SunboPalette.surfaceMuted)
             .overlay(alignment: .bottom) {
                 Rectangle()
                     .fill(SunboPalette.border)
                     .frame(height: 1)
             }
+            .transaction { $0.animation = nil }
         }
     }
 

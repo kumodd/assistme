@@ -655,6 +655,20 @@ private fun SovereignVaultHost(
     }
     var activeToolOverlay by rememberSaveable { mutableStateOf<String?>(null) }
 
+    LaunchedEffect(uiState.sovereignSettings.vaultTabEnabled) {
+        if (!uiState.sovereignSettings.vaultTabEnabled) {
+            val current = activeToolOverlay
+            if (current != null &&
+                current != "MODEL_MANAGER" &&
+                current != "BENCHMARK_LAB" &&
+                current != "VOICE_PROFILES" &&
+                current != "PRIVACY_SECURITY"
+            ) {
+                activeToolOverlay = null
+            }
+        }
+    }
+
     LaunchedEffect(activeToolOverlay) {
         if (activeToolOverlay == null) {
             viewModel.refreshLocalAiAndResumeQueue()
@@ -808,14 +822,16 @@ private fun SovereignVaultHost(
         },
         onArmPendingCapture = viewModel::armPendingOrStart,
         onDismissCompletedMeeting = viewModel::dismissCompletedMeetingBanner,
-        onOpenMeetingDetail = { sid -> activeToolOverlay = "MEETING_DETAIL:$sid" },
-        onOpenJournalHub = { activeToolOverlay = "JOURNAL_HUB" },
-        onOpenJournalDetail = { sid -> activeToolOverlay = "JOURNAL_DETAIL:$sid" },
+        onOpenMeetingDetail = { sid -> if (uiState.sovereignSettings.vaultTabEnabled) activeToolOverlay = "MEETING_DETAIL:$sid" },
+        onOpenJournalHub = { if (uiState.sovereignSettings.vaultTabEnabled) activeToolOverlay = "JOURNAL_HUB" },
+        onOpenJournalDetail = { sid -> if (uiState.sovereignSettings.vaultTabEnabled) activeToolOverlay = "JOURNAL_DETAIL:$sid" },
         onOpenVoiceProfiles = { activeToolOverlay = "VOICE_PROFILES" },
-        onOpenExecutiveDirectory = { activeToolOverlay = "EXECUTIVE_DIRECTORY" },
-        onOpenExecutiveHub = { tabIdx -> activeToolOverlay = "EXECUTIVE_HUB:$tabIdx" },
-        onOpenDailyBriefing = { activeToolOverlay = "DAILY_BRIEFING" },
+        onOpenExecutiveDirectory = { if (uiState.sovereignSettings.vaultTabEnabled) activeToolOverlay = "EXECUTIVE_DIRECTORY" },
+        onOpenExecutiveHub = { tabIdx -> if (uiState.sovereignSettings.vaultTabEnabled) activeToolOverlay = "EXECUTIVE_HUB:$tabIdx" },
+        onOpenDailyBriefing = { if (uiState.sovereignSettings.vaultTabEnabled) activeToolOverlay = "DAILY_BRIEFING" },
         onOpenPrivacySecurity = { activeToolOverlay = "PRIVACY_SECURITY" },
+        onRenameSession = viewModel::renameSession,
+        onSetVaultTabEnabledLocal = viewModel::setVaultTabEnabledLocallyIfUnpaired,
         externalAskPrefill = pendingExecutiveAsk,
         onConsumeExternalAskPrefill = { pendingExecutiveAsk = null },
         onPauseStandby = viewModel::pauseStandby,

@@ -616,4 +616,33 @@ class SovereignProtocolTest {
         )
         assertFalse(legacy.autoLoadAllModels)
     }
+
+    @Test
+    fun `rename session mutation and vaultTabEnabled privacy flag round-trip`() {
+        val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val renamePayload = SovereignVaultMutationPayload(
+            mutationId = "m-rename-1",
+            type = SovereignMutationType.RENAME_SESSION,
+            title = "Q4 Strategy Review",
+            sessionId = "sess-123"
+        )
+        assertEquals(
+            renamePayload,
+            json.decodeFromString<SovereignVaultMutationPayload>(json.encodeToString(renamePayload))
+        )
+
+        val status = SovereignLiveStatusPayload(
+            captureStateName = "IDLE",
+            vaultTabEnabled = false
+        )
+        assertFalse(
+            json.decodeFromString<SovereignLiveStatusPayload>(json.encodeToString(status)).vaultTabEnabled
+        )
+
+        val legacyStatus = json.decodeFromString<SovereignLiveStatusPayload>("""{"captureStateName":"IDLE"}""")
+        assertTrue(legacyStatus.vaultTabEnabled)
+
+        val cfg = SovereignConfigUpdatePayload(vaultTabEnabled = false)
+        assertEquals(false, json.decodeFromString<SovereignConfigUpdatePayload>(json.encodeToString(cfg)).vaultTabEnabled)
+    }
 }

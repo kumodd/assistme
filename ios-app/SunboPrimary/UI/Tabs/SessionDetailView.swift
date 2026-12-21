@@ -17,6 +17,8 @@ public struct SessionDetailView: View {
     @State private var ownerDraft: String = ""
     @State private var askInput: String = ""
     @State private var shareUrlItem: ShareFileItem?
+    @State private var showRenameSessionAlert = false
+    @State private var sessionRenameDraft: String = ""
 
     public init(controller: RemoteSovereignController, sessionId: String) {
         self.controller = controller
@@ -123,6 +125,13 @@ public struct SessionDetailView: View {
         .toolbar {
             ToolbarItem(placement: .sunboTrailing) {
                 HStack(spacing: 12) {
+                    Button {
+                        sessionRenameDraft = session?.title ?? displayTitle
+                        showRenameSessionAlert = true
+                    } label: {
+                        Image(systemName: "pencil")
+                    }
+                    .accessibilityLabel("Rename Session")
                     NavigationLink {
                         TranscriptChatTimelineView(controller: controller, initialSessionId: sessionId)
                     } label: {
@@ -156,6 +165,15 @@ public struct SessionDetailView: View {
         }
         .sheet(item: $shareUrlItem) { item in
             ActivityShareSheet(activityItems: [item.url])
+        }
+        .alert("Rename Session", isPresented: $showRenameSessionAlert) {
+            TextField("Session title", text: $sessionRenameDraft)
+            Button("Save") {
+                controller.renameSession(sessionId: sessionId, newTitle: sessionRenameDraft)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Syncs across your Sovereign Vault, iPhone, and Mac.")
         }
         .alert("Rename Speaker", isPresented: Binding(
             get: { renamingOldLabel != nil },
@@ -241,9 +259,22 @@ public struct SessionDetailView: View {
                         .foregroundStyle(SunboPalette.inkMuted)
                 }
             }
-            Text(displayTitle)
-                .font(.title3.weight(.bold))
-                .foregroundStyle(SunboPalette.inkPrimary)
+            HStack(spacing: 8) {
+                Text(displayTitle)
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(SunboPalette.inkPrimary)
+                Button {
+                    sessionRenameDraft = session?.title ?? displayTitle
+                    showRenameSessionAlert = true
+                } label: {
+                    Image(systemName: "pencil.circle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(SunboPalette.inkMuted)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Rename Session")
+                Spacer(minLength: 0)
+            }
             if let notes = session?.participantsCsv, !notes.isEmpty {
                 Text("Participants: \(notes)")
                     .font(.caption)

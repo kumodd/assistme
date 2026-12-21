@@ -325,6 +325,29 @@ public struct VaultSettingsTab: View {
                 }
             }
             .tint(SunboPalette.heroCoral)
+
+            Divider()
+
+            Toggle(isOn: Binding(
+                get: { st.vaultTabEnabled },
+                set: { newVal in
+                    controller.setAndroidVaultTabEnabled(newVal)
+                }
+            )) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Label("Android Vault Tab Access", systemImage: st.vaultTabEnabled ? "lock.open.fill" : "lock.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(st.vaultTabEnabled ? SunboPalette.inkPrimary : SunboPalette.heroCoral)
+                    Text(
+                        st.vaultTabEnabled
+                            ? "Enabled — transcripts & sessions can be read on the Android Vault screen."
+                            : "Disabled (Private) — Vault tab is locked on Android so nobody holding it can read anything."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(SunboPalette.inkSecondary)
+                }
+            }
+            .tint(SunboPalette.emerald)
         }
     }
 

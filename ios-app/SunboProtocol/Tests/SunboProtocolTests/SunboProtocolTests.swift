@@ -1259,4 +1259,62 @@ final class SunboProtocolTests: XCTestCase {
         let legacyDecoded = try JSONDecoder().decode(SovereignModelsStatePayload.self, from: Data(legacyJson.utf8))
         XCTAssertFalse(legacyDecoded.autoLoadAllModels)
     }
+
+    func testRenameSessionAndVaultTabEnabledPrivacyFlagAndNoiseEquivalence() throws {
+        let rename = SovereignVaultMutationPayload(
+            type: .renameSession,
+            title: "Board Sync",
+            sessionId: "sess-42"
+        )
+        XCTAssertEqual(try JSONDecoder().decode(SovereignVaultMutationPayload.self, from: JSONEncoder().encode(rename)), rename)
+
+        let status = SovereignLiveStatusPayload(captureStateName: "IDLE", vaultTabEnabled: false)
+        XCTAssertFalse(try JSONDecoder().decode(SovereignLiveStatusPayload.self, from: JSONEncoder().encode(status)).vaultTabEnabled)
+
+        let legacyStatus = try JSONDecoder().decode(SovereignLiveStatusPayload.self, from: Data(#"{"captureStateName":"IDLE"}"#.utf8))
+        XCTAssertTrue(legacyStatus.vaultTabEnabled)
+        XCTAssertFalse(status.isEquivalentIgnoringTimestamp(to: legacyStatus))
+
+        let cfg = SovereignConfigUpdatePayload(vaultTabEnabled: false)
+        XCTAssertEqual(try JSONDecoder().decode(SovereignConfigUpdatePayload.self, from: JSONEncoder().encode(cfg)).vaultTabEnabled, false)
+
+        let m1 = SovereignModelsStatePayload(
+            activeProfileLabel: "Mode B",
+            tierOverrideName: "AUTO",
+            detectedRamGb: 12,
+            totalPssMb: 1200,
+            hardPssLimitMb: 4200,
+            freeStorageBytes: 8_000_000_000,
+            preferredLlmModelId: "qwen3-1.7b",
+            activeAsrBackendId: "whisper_base",
+            activeEmbeddingBackendId: "minilm",
+            timestampMs: 100
+        )
+        let m2 = SovereignModelsStatePayload(
+            activeProfileLabel: "Mode B",
+            tierOverrideName: "AUTO",
+            detectedRamGb: 12,
+            totalPssMb: 1218,
+            hardPssLimitMb: 4200,
+            freeStorageBytes: 7_999_000_000,
+            preferredLlmModelId: "qwen3-1.7b",
+            activeAsrBackendId: "whisper_base",
+            activeEmbeddingBackendId: "minilm",
+            timestampMs: 999
+        )
+        let m3 = SovereignModelsStatePayload(
+            activeProfileLabel: "Mode B",
+            tierOverrideName: "AUTO",
+            detectedRamGb: 12,
+            totalPssMb: 1260,
+            hardPssLimitMb: 4200,
+            freeStorageBytes: 8_000_000_000,
+            preferredLlmModelId: "qwen3-1.7b",
+            activeAsrBackendId: "whisper_base",
+            activeEmbeddingBackendId: "minilm",
+            timestampMs: 999
+        )
+        XCTAssertTrue(m1.isEquivalentIgnoringTelemetryNoise(to: m2))
+        XCTAssertFalse(m1.isEquivalentIgnoringTelemetryNoise(to: m3))
+    }
 }

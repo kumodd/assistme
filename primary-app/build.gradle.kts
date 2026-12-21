@@ -65,6 +65,11 @@ android {
         debug {
             applicationIdSuffix = ".debug"
             buildConfigField("boolean", "ENABLE_VAULT_LOCK", (enableVaultLockOverride ?: false).toString())
+            if (!enableAbiSplits) {
+                ndk {
+                    abiFilters += listOf("arm64-v8a")
+                }
+            }
         }
         release {
             buildConfigField("boolean", "ENABLE_VAULT_LOCK", (enableVaultLockOverride ?: false).toString())

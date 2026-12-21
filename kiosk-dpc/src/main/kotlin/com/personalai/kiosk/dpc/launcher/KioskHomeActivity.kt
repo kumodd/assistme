@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -37,6 +38,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -74,7 +76,7 @@ class KioskHomeActivity : ComponentActivity() {
     private var unlockReceiverRegistered = false
 
     private val uiRefreshTrigger = mutableStateOf(0)
-    private val statusMessage = mutableStateOf("Starting Sunbo Android Vault…")
+    private val statusMessage = mutableStateOf("Starting Sunbo Vault…")
 
     private val unlockReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -95,61 +97,67 @@ class KioskHomeActivity : ComponentActivity() {
         }
         setContent {
             MaterialTheme {
-                Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFFF6F7F9)) {
-                    val tick = uiRefreshTrigger.value
-                    val unlocked = remember(tick) { isUserUnlocked() }
-                    val caps = remember(tick) { app.capabilities.inspect() }
-                    if (!unlocked) {
-                        LockedBootWaitingScreen()
-                    } else {
-                        val enrollment = remember(tick) { app.provisioningManager.getEnrollmentStatus() }
-                        val recovery = remember(tick) { app.recoveryManager.snapshot() }
-                        when (enrollment) {
-                            EnrollmentStatus.NOT_DEVICE_OWNER -> NotDeviceOwnerScreen(
-                                adbCommand = app.provisioningManager.buildAdbStagingCommand(),
-                                capabilities = caps,
-                                onRefresh = {
-                                    uiRefreshTrigger.value++
-                                    evaluateAndLaunchIfReady()
-                                }
-                            )
-                            EnrollmentStatus.NEEDS_ADMIN_PIN -> InitialPinSetupScreen(
-                                onSetupPin = { pin -> app.adminManager.setupInitialPin(pin) },
-                                onFinished = {
-                                    app.diagnosticsManager.recordSafeEvent("ADMIN_PIN_CREATED", "initial_setup")
-                                    uiRefreshTrigger.value++
-                                    evaluateAndLaunchIfReady()
-                                }
-                            )
-                            EnrollmentStatus.NEEDS_SUNBO_APK -> MissingSunboScreen(
-                                capabilities = caps,
-                                onOpenAdmin = ::openAdminMaintenance,
-                                onRetry = {
-                                    uiRefreshTrigger.value++
-                                    evaluateAndLaunchIfReady()
-                                }
-                            )
-                            EnrollmentStatus.CRASH_LOOP_HALTED -> CrashLoopRecoveryScreen(
-                                recovery = recovery,
-                                onOpenAdmin = ::openAdminMaintenance
-                            )
-                            EnrollmentStatus.MAINTENANCE_ACTIVE -> MaintenanceActiveScreen(
-                                onOpenAdmin = ::openAdminMaintenance,
-                                onReturnToKiosk = {
-                                    val pkg = app.appLauncher.resolveInstalledSunboPackage() ?: return@MaintenanceActiveScreen
-                                    app.policyManager.exitMaintenanceModeAndRestoreKiosk(
-                                        sunboPackage = pkg,
-                                        pinConfigured = app.adminManager.isPinConfigured()
-                                    )
-                                    app.diagnosticsManager.recordSafeEvent("MAINTENANCE_EXIT", "from_home")
-                                    uiRefreshTrigger.value++
-                                    evaluateAndLaunchIfReady()
-                                }
-                            )
-                            EnrollmentStatus.KIOSK_ACTIVE -> LaunchingVaultScreen(
-                                message = statusMessage.value,
-                                onOpenAdmin = ::openAdminMaintenance
-                            )
+                Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFFF5F6F8)) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .systemBarsPadding()
+                    ) {
+                        val tick = uiRefreshTrigger.value
+                        val unlocked = remember(tick) { isUserUnlocked() }
+                        val caps = remember(tick) { app.capabilities.inspect() }
+                        if (!unlocked) {
+                            LockedBootWaitingScreen()
+                        } else {
+                            val enrollment = remember(tick) { app.provisioningManager.getEnrollmentStatus() }
+                            val recovery = remember(tick) { app.recoveryManager.snapshot() }
+                            when (enrollment) {
+                                EnrollmentStatus.NOT_DEVICE_OWNER -> NotDeviceOwnerScreen(
+                                    adbCommand = app.provisioningManager.buildAdbStagingCommand(),
+                                    capabilities = caps,
+                                    onRefresh = {
+                                        uiRefreshTrigger.value++
+                                        evaluateAndLaunchIfReady()
+                                    }
+                                )
+                                EnrollmentStatus.NEEDS_ADMIN_PIN -> InitialPinSetupScreen(
+                                    onSetupPin = { pin -> app.adminManager.setupInitialPin(pin) },
+                                    onFinished = {
+                                        app.diagnosticsManager.recordSafeEvent("ADMIN_PIN_CREATED", "initial_setup")
+                                        uiRefreshTrigger.value++
+                                        evaluateAndLaunchIfReady()
+                                    }
+                                )
+                                EnrollmentStatus.NEEDS_SUNBO_APK -> MissingSunboScreen(
+                                    capabilities = caps,
+                                    onOpenAdmin = ::openAdminMaintenance,
+                                    onRetry = {
+                                        uiRefreshTrigger.value++
+                                        evaluateAndLaunchIfReady()
+                                    }
+                                )
+                                EnrollmentStatus.CRASH_LOOP_HALTED -> CrashLoopRecoveryScreen(
+                                    recovery = recovery,
+                                    onOpenAdmin = ::openAdminMaintenance
+                                )
+                                EnrollmentStatus.MAINTENANCE_ACTIVE -> MaintenanceActiveScreen(
+                                    onOpenAdmin = ::openAdminMaintenance,
+                                    onReturnToKiosk = {
+                                        val pkg = app.appLauncher.resolveInstalledSunboPackage() ?: return@MaintenanceActiveScreen
+                                        app.policyManager.exitMaintenanceModeAndRestoreKiosk(
+                                            sunboPackage = pkg,
+                                            pinConfigured = app.adminManager.isPinConfigured()
+                                        )
+                                        app.diagnosticsManager.recordSafeEvent("MAINTENANCE_EXIT", "from_home")
+                                        uiRefreshTrigger.value++
+                                        evaluateAndLaunchIfReady()
+                                    }
+                                )
+                                EnrollmentStatus.KIOSK_ACTIVE -> LaunchingVaultScreen(
+                                    message = statusMessage.value,
+                                    onOpenAdmin = ::openAdminMaintenance
+                                )
+                            }
                         }
                     }
                 }
@@ -191,10 +199,10 @@ class KioskHomeActivity : ComponentActivity() {
 
         launchJob = lifecycleScope.launch {
             if (decision.delayMs > 0L) {
-                statusMessage.value = "Recovering Vault in ${decision.delayMs / 1_000L}s (attempt ${decision.recentCount})…"
+                statusMessage.value = "Recovering in ${decision.delayMs / 1_000L}s (attempt ${decision.recentCount})…"
                 delay(decision.delayMs)
             } else {
-                statusMessage.value = "Launching Sunbo Android Vault…"
+                statusMessage.value = "Launching Sunbo Vault…"
             }
 
             val policyRes = app.policyManager.applyProductionKioskPolicies(
@@ -208,7 +216,7 @@ class KioskHomeActivity : ComponentActivity() {
             val launchRes = app.appLauncher.launchSunbo(lockTaskEnabled = true)
             if (!launchRes.launched) {
                 app.recoveryManager.recordLaunchError(launchRes.error)
-                statusMessage.value = launchRes.error ?: "Unable to start Sunbo Android Vault."
+                statusMessage.value = launchRes.error ?: "Unable to start Sunbo Vault."
                 uiRefreshTrigger.value++
             } else if (launchRes.error != null) {
                 app.diagnosticsManager.recordSafeEvent("LAUNCH_WARN", launchRes.error)
@@ -237,19 +245,19 @@ private fun LockedBootWaitingScreen() {
         ) {
             Box(
                 modifier = Modifier
-                    .size(64.dp)
+                    .size(56.dp)
                     .clip(CircleShape)
                     .background(Color(0xFF1F2937)),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(Icons.Default.Lock, contentDescription = null, tint = Color.White)
             }
-            Text("Sunbo Vault Waiting for Unlock", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Text("Waiting for Unlock", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
             Text(
-                "Encrypted Vault storage and keys remain sealed until the device is unlocked for the first time after reboot.",
+                "Unlock the device once after reboot to start Sunbo Vault.",
                 style = MaterialTheme.typography.bodyMedium,
                 textAlign = TextAlign.Center,
-                color = Color(0xFF4B5563)
+                color = Color(0xFF6B7280)
             )
         }
     }
@@ -268,34 +276,38 @@ private fun NotDeviceOwnerScreen(
             .padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Icon(Icons.Default.Security, contentDescription = null, tint = Color(0xFFDC2626), modifier = Modifier.size(40.dp))
-        Text("Enrollment Required (Not Device Owner)", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        Icon(Icons.Default.Security, contentDescription = null, tint = Color(0xFFDC2626), modifier = Modifier.size(36.dp))
+        Text("Enrollment Required", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
         Text(
-            "This DPC refuses to activate lockdown policies until it is provisioned as Android Enterprise Device Owner on a fresh eligible device. No device settings were modified.",
+            "Provision this app as Device Owner on a fresh device before enabling kiosk mode.",
             style = MaterialTheme.typography.bodyMedium,
-            color = Color(0xFF374151)
+            color = Color(0xFF4B5563)
         )
         Card(shape = RoundedCornerShape(14.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("ADB Staging Command (Fresh Device Only)", fontWeight = FontWeight.SemiBold)
+                Text("ADB Staging", fontWeight = FontWeight.SemiBold)
                 Text(adbCommand, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
             }
         }
         Card(shape = RoundedCornerShape(14.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Hardware Readiness", fontWeight = FontWeight.SemiBold)
-                Text("Device: ${capabilities.manufacturer} ${capabilities.model} (API ${capabilities.apiLevel})")
-                Text("RAM: ${"%.1f".format(capabilities.totalRamGb)} GB — ${capabilities.ramTier.displayName}")
-                Text("arm64-v8a: ${capabilities.hasArm64V8a} | BLE: ${capabilities.hasBle} | Peripheral Adv: ${capabilities.hasBlePeripheralAdvertising}")
+                Text("Device Check", fontWeight = FontWeight.SemiBold)
+                Text("${capabilities.manufacturer} ${capabilities.model} • API ${capabilities.apiLevel}", style = MaterialTheme.typography.bodySmall)
+                Text("${"%.1f".format(capabilities.totalRamGb)} GB RAM • ${capabilities.ramTier.displayName}", style = MaterialTheme.typography.bodySmall)
+                Text(
+                    "arm64: ${if (capabilities.hasArm64V8a) "OK" else "NO"} • BLE: ${if (capabilities.hasBlePeripheralAdvertising) "OK" else "NO"}",
+                    style = MaterialTheme.typography.bodySmall
+                )
                 if (capabilities.blockingIssues.isNotEmpty()) {
                     Spacer(Modifier.height(4.dp))
-                    Text("Blocking issues:", color = Color(0xFFDC2626), fontWeight = FontWeight.SemiBold)
-                    capabilities.blockingIssues.forEach { Text("• $it", color = Color(0xFFDC2626), style = MaterialTheme.typography.bodySmall) }
+                    capabilities.blockingIssues.forEach {
+                        Text("• $it", color = Color(0xFFDC2626), style = MaterialTheme.typography.bodySmall)
+                    }
                 }
             }
         }
         Button(onClick = onRefresh, modifier = Modifier.fillMaxWidth()) {
-            Text("Re-check Device Owner Status")
+            Text("Re-check Status")
         }
     }
 }
@@ -310,77 +322,93 @@ private fun InitialPinSetupScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var issuedRecoveryCode by remember { mutableStateOf<String?>(null) }
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
             .padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        contentAlignment = Alignment.Center
     ) {
-        Icon(Icons.Default.AdminPanelSettings, contentDescription = null, tint = Color(0xFF111827), modifier = Modifier.size(40.dp))
-        Text("Create Administrator PIN", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-        if (issuedRecoveryCode == null) {
-            Text(
-                "No default PIN exists. Choose a 6–16 character administrator passcode before Sunbo enters single-app kiosk lockdown.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = Color(0xFF4B5563)
-            )
-            OutlinedTextField(
-                value = pin,
-                onValueChange = { pin = it },
-                label = { Text("Admin PIN (6–16 chars)") },
-                visualTransformation = PasswordVisualTransformation(),
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-            OutlinedTextField(
-                value = confirmPin,
-                onValueChange = { confirmPin = it },
-                label = { Text("Confirm Admin PIN") },
-                visualTransformation = PasswordVisualTransformation(),
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-            error?.let { Text(it, color = Color(0xFFDC2626), style = MaterialTheme.typography.bodySmall) }
-            Button(
-                onClick = {
-                    if (pin != confirmPin) {
-                        error = "PIN entries do not match."
-                        return@Button
-                    }
-                    onSetupPin(pin)
-                        .onSuccess { code ->
-                            issuedRecoveryCode = code
-                            pin = ""
-                            confirmPin = ""
-                            error = null
-                        }
-                        .onFailure { err -> error = err.message }
-                },
-                modifier = Modifier.fillMaxWidth()
+        Card(
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = Color.White),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text("Save PIN & Generate Recovery Code")
-            }
-        } else {
-            Card(shape = RoundedCornerShape(14.dp), colors = CardDefaults.cardColors(containerColor = Color(0xFFFEF3C7))) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Save This One-Time Recovery Code Now", fontWeight = FontWeight.Bold, color = Color(0xFF92400E))
+                Icon(Icons.Default.AdminPanelSettings, contentDescription = null, tint = Color(0xFF111827), modifier = Modifier.size(36.dp))
+                Text("Create Admin PIN", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                if (issuedRecoveryCode == null) {
                     Text(
-                        issuedRecoveryCode!!,
-                        fontFamily = FontFamily.Monospace,
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = Color(0xFF111827)
-                    )
-                    Text(
-                        "It is stored only as a salted PBKDF2 hash and will not be shown again.",
+                        "Choose a 6–16 character PIN to protect kiosk controls.",
                         style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFF78350F)
+                        color = Color(0xFF6B7280),
+                        textAlign = TextAlign.Center
                     )
+                    OutlinedTextField(
+                        value = pin,
+                        onValueChange = { pin = it },
+                        label = { Text("Admin PIN") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = confirmPin,
+                        onValueChange = { confirmPin = it },
+                        label = { Text("Confirm PIN") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    error?.let { Text(it, color = Color(0xFFDC2626), style = MaterialTheme.typography.bodySmall) }
+                    Button(
+                        onClick = {
+                            if (pin != confirmPin) {
+                                error = "PIN entries do not match."
+                                return@Button
+                            }
+                            onSetupPin(pin)
+                                .onSuccess { code ->
+                                    issuedRecoveryCode = code
+                                    pin = ""
+                                    confirmPin = ""
+                                    error = null
+                                }
+                                .onFailure { err -> error = err.message }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Save PIN") }
+                } else {
+                    Surface(
+                        color = Color(0xFFFEF3C7),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text("Save Recovery Code", fontWeight = FontWeight.Bold, color = Color(0xFF92400E))
+                            Text(
+                                issuedRecoveryCode!!,
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF111827)
+                            )
+                            Text("Shown once. Store offline.", style = MaterialTheme.typography.labelSmall, color = Color(0xFF78350F))
+                        }
+                    }
+                    Button(onClick = onFinished, modifier = Modifier.fillMaxWidth()) {
+                        Text("Continue")
+                    }
                 }
-            }
-            Button(onClick = onFinished, modifier = Modifier.fillMaxWidth()) {
-                Text("I Saved It — Activate Kiosk")
             }
         }
     }
@@ -399,17 +427,18 @@ private fun MissingSunboScreen(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        Icon(Icons.Default.Warning, contentDescription = null, tint = Color(0xFFD97706), modifier = Modifier.size(48.dp))
+        Icon(Icons.Default.Warning, contentDescription = null, tint = Color(0xFFD97706), modifier = Modifier.size(44.dp))
         Spacer(Modifier.height(12.dp))
-        Text("Sunbo Vault APK Not Installed", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        Text("Sunbo Vault Not Installed", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(6.dp))
         Text(
-            "Install com.personalai.primary (or staging debug build) to launch kiosk mode. Device tier: ${capabilities.ramTier.displayName}.",
-            textAlign = TextAlign.Center,
-            color = Color(0xFF4B5563)
+            capabilities.ramTier.displayName,
+            style = MaterialTheme.typography.bodySmall,
+            color = Color(0xFF6B7280),
+            textAlign = TextAlign.Center
         )
-        Spacer(Modifier.height(18.dp))
-        Button(onClick = onOpenAdmin, modifier = Modifier.fillMaxWidth()) { Text("Install Sunbo Vault (Admin PIN)") }
+        Spacer(Modifier.height(20.dp))
+        Button(onClick = onOpenAdmin, modifier = Modifier.fillMaxWidth()) { Text("Install Sunbo Vault") }
         Spacer(Modifier.height(8.dp))
         OutlinedButton(onClick = onRetry, modifier = Modifier.fillMaxWidth()) { Text("Check Again") }
     }
@@ -427,23 +456,22 @@ private fun CrashLoopRecoveryScreen(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        Icon(Icons.Default.Warning, contentDescription = null, tint = Color(0xFFDC2626), modifier = Modifier.size(48.dp))
+        Icon(Icons.Default.Warning, contentDescription = null, tint = Color(0xFFDC2626), modifier = Modifier.size(44.dp))
         Spacer(Modifier.height(12.dp))
-        Text("Vault Recovery Required", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        Text("Recovery Required", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(8.dp))
         Text(
-            "Sunbo stopped repeatedly (${recovery.recentLaunchesInWindow} rapid restarts). Automatic relaunch is paused to prevent a crash loop. All encrypted Vault data is preserved.",
+            "Sunbo restarted ${recovery.recentLaunchesInWindow} times rapidly. Auto-launch is paused; Vault data is intact.",
             textAlign = TextAlign.Center,
-            color = Color(0xFF374151)
+            style = MaterialTheme.typography.bodyMedium,
+            color = Color(0xFF4B5563)
         )
         recovery.lastError?.let {
             Spacer(Modifier.height(8.dp))
-            Text("Last error: $it", style = MaterialTheme.typography.bodySmall, color = Color(0xFFDC2626), textAlign = TextAlign.Center)
+            Text(it, style = MaterialTheme.typography.bodySmall, color = Color(0xFFDC2626), textAlign = TextAlign.Center)
         }
         Spacer(Modifier.height(20.dp))
-        Button(onClick = onOpenAdmin, modifier = Modifier.fillMaxWidth()) {
-            Text("Enter Admin Maintenance (PIN Required)")
-        }
+        Button(onClick = onOpenAdmin, modifier = Modifier.fillMaxWidth()) { Text("Open Admin Console") }
     }
 }
 
@@ -459,15 +487,13 @@ private fun MaintenanceActiveScreen(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        Icon(Icons.Default.AdminPanelSettings, contentDescription = null, tint = Color(0xFF1D4ED8), modifier = Modifier.size(48.dp))
+        Icon(Icons.Default.AdminPanelSettings, contentDescription = null, tint = Color(0xFF1D4ED8), modifier = Modifier.size(44.dp))
         Spacer(Modifier.height(12.dp))
-        Text("Maintenance Mode Active", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        Text("Maintenance Active", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(20.dp))
+        Button(onClick = onReturnToKiosk, modifier = Modifier.fillMaxWidth()) { Text("Restore Kiosk") }
         Spacer(Modifier.height(8.dp))
-        Text("Kiosk lockdown is temporarily relaxed for authenticated maintenance.", textAlign = TextAlign.Center, color = Color(0xFF4B5563))
-        Spacer(Modifier.height(18.dp))
-        Button(onClick = onReturnToKiosk, modifier = Modifier.fillMaxWidth()) { Text("Restore Kiosk & Launch Sunbo") }
-        Spacer(Modifier.height(8.dp))
-        OutlinedButton(onClick = onOpenAdmin, modifier = Modifier.fillMaxWidth()) { Text("Open Admin Console (PIN Required)") }
+        OutlinedButton(onClick = onOpenAdmin, modifier = Modifier.fillMaxWidth()) { Text("Admin Console") }
     }
 }
 
@@ -485,10 +511,10 @@ private fun LaunchingVaultScreen(
     ) {
         CircularProgressIndicator()
         Spacer(Modifier.height(16.dp))
-        Text(message, style = MaterialTheme.typography.bodyMedium, color = Color(0xFF374151), textAlign = TextAlign.Center)
-        Spacer(Modifier.height(28.dp))
-        OutlinedButton(onClick = onOpenAdmin) {
-            Text("Admin")
+        Text(message, style = MaterialTheme.typography.bodyMedium, color = Color(0xFF4B5563), textAlign = TextAlign.Center)
+        Spacer(Modifier.height(24.dp))
+        TextButton(onClick = onOpenAdmin) {
+            Text("Admin", color = Color(0xFF6B7280))
         }
     }
 }

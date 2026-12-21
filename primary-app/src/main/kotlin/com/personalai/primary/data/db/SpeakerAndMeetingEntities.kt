@@ -258,6 +258,9 @@ interface SpeakerMeetingDao {
     @Query("DELETE FROM speaker_turns")
     suspend fun deleteAllSpeakerTurns()
 
+    @Query("UPDATE conversation_sessions SET recordingState = 'INTERRUPTED' WHERE recordingState = 'RECORDING'")
+    suspend fun markStaleRecordingSessionsInterrupted(): Int
+
     @Query("DELETE FROM speaker_correction_audit")
     suspend fun deleteAllCorrectionAudits()
 

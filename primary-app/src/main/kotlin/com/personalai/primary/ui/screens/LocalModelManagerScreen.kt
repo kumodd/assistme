@@ -75,6 +75,8 @@ import com.personalai.primary.ai.models.ModelSlotSpec
 import com.personalai.primary.ai.models.RecommendedPackPlan
 import com.personalai.primary.ai.models.RecommendedPackResolver
 import com.personalai.primary.ai.runtime.RuntimeResidencySnapshot
+import com.personalai.primary.kiosk.KioskPolicyRules
+import com.personalai.primary.kiosk.KioskRestrictions
 import com.personalai.primary.ui.theme.SecondMindColors
 import kotlinx.coroutines.launch
 
@@ -88,8 +90,12 @@ private val MODEL_MANAGER_TABS = listOf(
 @Composable
 fun LocalModelManagerScreen(
     onBack: () -> Unit,
+    kioskRestrictions: KioskRestrictions = KioskRestrictions.standaloneDefaults(),
     viewModel: AiBenchmarkViewModel = hiltViewModel()
 ) {
+    val canDownload = KioskPolicyRules.canDownloadModels(kioskRestrictions)
+    val canExternal = KioskPolicyRules.canLaunchExternalIntent(kioskRestrictions)
+    val canDestructive = KioskPolicyRules.canPerformDestructiveAction(kioskRestrictions)
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -288,15 +294,21 @@ fun LocalModelManagerScreen(
                         downloadProgress = uiState.downloads[status.spec.id],
                         isVerifying = uiState.verifyingModelIds.contains(status.spec.id),
                         isBusy = uiState.isImportingFile || uiState.isTestingModelLoad,
-                        onDownload = { viewModel.downloadModel(status.spec.id) },
+                        onDownload = {
+                            if (canDownload) viewModel.downloadModel(status.spec.id)
+                        },
                         onDownloadCustomUrl = {
-                            customUrlInput = status.spec.downloadFiles.firstOrNull()?.url.orEmpty()
-                            customUrlSlot = status
+                            if (canDownload) {
+                                customUrlInput = status.spec.downloadFiles.firstOrNull()?.url.orEmpty()
+                                customUrlSlot = status
+                            }
                         },
                         onCancelDownload = { viewModel.cancelDownload(status.spec.id) },
                         onImport = {
-                            pendingImportSlot = status.spec
-                            filePickerLauncher.launch(arrayOf("*/*"))
+                            if (canExternal) {
+                                pendingImportSlot = status.spec
+                                filePickerLauncher.launch(arrayOf("*/*"))
+                            }
                         },
                         onVerifySha256 = {
                             expectedHashInput = status.computedSha256.orEmpty()
@@ -304,7 +316,9 @@ fun LocalModelManagerScreen(
                         },
                         onLoad = { viewModel.testLoadModel(status) },
                         onUnload = { viewModel.unloadSpecificModel(status) },
-                        onDelete = { deleteConfirmSlot = status }
+                        onDelete = {
+                            if (canDestructive) deleteConfirmSlot = status
+                        }
                     )
                 }
             }

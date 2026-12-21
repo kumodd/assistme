@@ -14,6 +14,7 @@ import com.personalai.primary.ai.contracts.AsrBackendId
 import com.personalai.primary.ai.contracts.AsrEngineRequest
 import com.personalai.primary.ai.contracts.AsrEngineResult
 import com.personalai.primary.ai.contracts.TimedTranscriptSegment
+import com.personalai.primary.security.PrimaryEncryptedAudioStorage
 import com.personalai.primary.asr.AsrLanguageMode
 import com.personalai.primary.asr.LanguageDetector
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -172,7 +173,7 @@ class WhisperTurboBackend @Inject constructor(
                             )
                         )
                     } finally {
-                        tempWav.delete()
+                        PrimaryEncryptedAudioStorage.secureShredFile(tempWav)
                     }
                     val inferenceMs = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
                     val cleanText = res.text.trim()

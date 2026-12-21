@@ -42,8 +42,19 @@ enum class DeviceTierProfile(
     val hardPssLimitMb: Int,
     val keepLlmResident: Boolean,
     val keepEmbeddingResident: Boolean,
-    val allowsTrueSimultaneousGpuLlmAndCpuAsr: Boolean
+    val allowsTrueSimultaneousGpuLlmAndCpuAsr: Boolean,
+    val allowModelInference: Boolean = true
 ) {
+    TEMP_TEST_4GB_NO_MODELS(
+        label = "Temp Test • 4GB (No Models)",
+        isModeA = false,
+        softPssBudgetMb = 768,
+        hardPssLimitMb = 1_024,
+        keepLlmResident = false,
+        keepEmbeddingResident = false,
+        allowsTrueSimultaneousGpuLlmAndCpuAsr = false,
+        allowModelInference = false
+    ),
     MODE_B_12GB_VALIDATION(
         label = "Mode B • 12GB Validation (<3.8GB PSS)",
         isModeA = false,
@@ -73,6 +84,35 @@ enum class DeviceTierProfile(
     )
 }
 
+enum class ThermalThrottleLevel(val label: String) {
+    NORMAL("Nominal"),
+    DEFER_BACKGROUND_EXTRACTION("Deferring background extraction"),
+    PAUSE_BACKGROUND_LLM("Paused background LLM"),
+    SUSPEND_NON_INTERACTIVE_AI("Suspended non-interactive AI")
+}
+
+/**
+ * Pure JVM conservative thermal governor: reacts to Android thermal status without
+ * interfering with OS thermal protection.
+ */
+object ThermalGovernor {
+    fun evaluate(thermalStatus: Int): ThermalThrottleLevel = when {
+        thermalStatus >= PowerManager.THERMAL_STATUS_CRITICAL -> ThermalThrottleLevel.SUSPEND_NON_INTERACTIVE_AI
+        thermalStatus == PowerManager.THERMAL_STATUS_SEVERE -> ThermalThrottleLevel.PAUSE_BACKGROUND_LLM
+        thermalStatus == PowerManager.THERMAL_STATUS_MODERATE -> ThermalThrottleLevel.DEFER_BACKGROUND_EXTRACTION
+        else -> ThermalThrottleLevel.NORMAL
+    }
+
+    fun canRunBackgroundExtraction(level: ThermalThrottleLevel): Boolean =
+        level == ThermalThrottleLevel.NORMAL
+
+    fun canRunBackgroundLlm(level: ThermalThrottleLevel): Boolean =
+        level == ThermalThrottleLevel.NORMAL || level == ThermalThrottleLevel.DEFER_BACKGROUND_EXTRACTION
+
+    fun canLoadInteractiveModel(level: ThermalThrottleLevel): Boolean =
+        level != ThermalThrottleLevel.SUSPEND_NON_INTERACTIVE_AI
+}
+
 data class RuntimeResidencySnapshot(
     val detectedRamGb: Float = 12f,
     val availableRamMb: Long = 0L,
@@ -81,6 +121,7 @@ data class RuntimeResidencySnapshot(
     val totalPssMb: Int = 0,
     val thermalStatus: Int = 0,
     val thermalLabel: String = "Nominal",
+    val thermalThrottleLevel: ThermalThrottleLevel = ThermalThrottleLevel.NORMAL,
     val batteryPct: Int = -1,
     val isCharging: Boolean = false,
     val asrResident: Boolean = false,
@@ -99,6 +140,7 @@ data class RuntimeResidencySnapshot(
  * Pure JVM hardware-tier classification & trim policy helper for unit testing and residency planning.
  */
 object TierPolicyResolver {
+    const val TEMP_4GB_MAX_TOTAL_BYTES = 7_500_000_000L
     const val MODE_B_MAX_TOTAL_BYTES = 13L * 1024L * 1024L * 1024L
     const val MODE_A_16GB_MAX_TOTAL_BYTES = 20L * 1024L * 1024L * 1024L
 
@@ -108,6 +150,7 @@ object TierPolicyResolver {
             DeviceTierOverride.MODE_A_16GB -> DeviceTierProfile.MODE_A_16GB_FLAGSHIP
             DeviceTierOverride.MODE_A_24GB -> DeviceTierProfile.MODE_A_24GB_FLAGSHIP
             DeviceTierOverride.AUTO -> when {
+                totalMemBytes in 1L..TEMP_4GB_MAX_TOTAL_BYTES -> DeviceTierProfile.TEMP_TEST_4GB_NO_MODELS
                 totalMemBytes <= MODE_B_MAX_TOTAL_BYTES -> DeviceTierProfile.MODE_B_12GB_VALIDATION
                 totalMemBytes <= MODE_A_16GB_MAX_TOTAL_BYTES -> DeviceTierProfile.MODE_A_16GB_FLAGSHIP
                 else -> DeviceTierProfile.MODE_A_24GB_FLAGSHIP
@@ -206,6 +249,7 @@ class DeviceTierManager @Inject constructor(
             totalPssMb = pssMb,
             thermalStatus = thermal,
             thermalLabel = formatThermalStatus(thermal),
+            thermalThrottleLevel = ThermalGovernor.evaluate(thermal),
             batteryPct = battPct,
             isCharging = charging,
             asrResident = asrEngine.activeBackendLoaded(),
@@ -223,8 +267,27 @@ class DeviceTierManager @Inject constructor(
         return snap
     }
 
+    suspend fun canRunBackgroundExtraction(): Boolean {
+        val snap = refreshTelemetry()
+        return snap.activeProfile.allowModelInference &&
+            ThermalGovernor.canRunBackgroundExtraction(snap.thermalThrottleLevel)
+    }
+
+    suspend fun canRunBackgroundLlm(): Boolean {
+        val snap = refreshTelemetry()
+        return snap.activeProfile.allowModelInference &&
+            ThermalGovernor.canRunBackgroundLlm(snap.thermalThrottleLevel)
+    }
+
     suspend fun ensureAsrResident(): Result<Unit> = residencyMutex.withLock {
         val settings = settingsRepo.getSettings()
+        val memInfo = readActivityMemoryInfo()
+        val profile = TierPolicyResolver.resolveProfile(memInfo.totalMem, settings.deviceTierOverride)
+        if (!profile.allowModelInference) {
+            return@withLock Result.failure(
+                IllegalStateException("4 GB temporary test tier active — local AI models are disabled to preserve kiosk stability.")
+            )
+        }
         val targetBackend = if (settings.asrBackendId == AsrBackendId.ANDROID_ON_DEVICE_FALLBACK ||
             modelRegistry.resolveModelFile(settings.asrBackendId.wireId) != null
         ) {
@@ -382,6 +445,17 @@ class DeviceTierManager @Inject constructor(
     ): Result<String> {
         val memInfo = readActivityMemoryInfo()
         val profile = TierPolicyResolver.resolveProfile(memInfo.totalMem, settings.deviceTierOverride)
+        if (!profile.allowModelInference) {
+            return Result.failure(
+                IllegalStateException("4 GB temporary test tier active — LLM inference is disabled.")
+            )
+        }
+        val throttle = ThermalGovernor.evaluate(readThermalStatus())
+        if (!ThermalGovernor.canLoadInteractiveModel(throttle)) {
+            return Result.failure(
+                IllegalStateException("Device thermal status is critical — non-essential AI paused temporarily.")
+            )
+        }
         val pssMb = readTotalPssMb()
 
         // Guard 12GB PSS budget before loading heavy LLM weights

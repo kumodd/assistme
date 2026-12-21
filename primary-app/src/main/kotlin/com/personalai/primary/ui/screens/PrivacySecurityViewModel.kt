@@ -11,6 +11,7 @@ import com.personalai.primary.data.db.SpeakerMeetingDao
 import com.personalai.primary.data.db.SyncedContentDao
 import com.personalai.primary.data.db.TranscriptDao
 import com.personalai.primary.data.prefs.PrimarySettingsRepository
+import com.personalai.primary.kiosk.KioskModeManager
 import com.personalai.primary.memory.MemoryCoordinator
 import com.personalai.primary.security.BiometricAppLockManager
 import com.personalai.primary.security.DatabaseEncryptionStatus
@@ -56,7 +57,8 @@ class PrivacySecurityViewModel @Inject constructor(
     private val memoryDao: MemoryDao,
     private val transcriptDao: TranscriptDao,
     private val syncedContentDao: SyncedContentDao,
-    private val audioStorage: PrimaryEncryptedAudioStorage
+    private val audioStorage: PrimaryEncryptedAudioStorage,
+    private val kioskModeManager: KioskModeManager
 ) : ViewModel() {
 
     private val _dbStatus = MutableStateFlow(SqlCipherMigrationManager.inspectDatabaseStatus(context, "primary_db"))
@@ -124,6 +126,10 @@ class PrivacySecurityViewModel @Inject constructor(
     }
 
     fun exportBackup(uri: Uri, passphrase: String) {
+        if (!kioskModeManager.canLaunchExternalIntent()) {
+            _notice.value = "Backup export is restricted outside admin maintenance mode."
+            return
+        }
         if (_isBusy.value) return
         viewModelScope.launch(Dispatchers.IO) {
             _isBusy.value = true
@@ -145,6 +151,10 @@ class PrivacySecurityViewModel @Inject constructor(
     }
 
     fun importBackup(uri: Uri, passphrase: String) {
+        if (!kioskModeManager.canLaunchExternalIntent()) {
+            _notice.value = "Backup restore is restricted outside admin maintenance mode."
+            return
+        }
         if (_isBusy.value) return
         viewModelScope.launch(Dispatchers.IO) {
             _isBusy.value = true
@@ -166,6 +176,10 @@ class PrivacySecurityViewModel @Inject constructor(
     }
 
     fun clearAllVoiceprints() {
+        if (!kioskModeManager.canPerformDestructiveAction()) {
+            _notice.value = "Deleting voiceprints is disabled in kiosk mode."
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             speakerMeetingDao.deleteAllVoiceProfiles()
             _notice.value = "Deleted all enrolled biometric voiceprints."
@@ -173,6 +187,10 @@ class PrivacySecurityViewModel @Inject constructor(
     }
 
     fun revokePairedCompanion() {
+        if (!kioskModeManager.canPerformDestructiveAction()) {
+            _notice.value = "Revoking paired device is disabled in kiosk mode."
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             bleCredentialsStore.unpair()
             _pairedRemote.value = null
@@ -181,6 +199,10 @@ class PrivacySecurityViewModel @Inject constructor(
     }
 
     fun secureWipeAllLocalData() {
+        if (!kioskModeManager.canPerformDestructiveAction()) {
+            _notice.value = "Secure wipe is disabled in kiosk mode."
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             SovereignVaultService.stop(context)
             pipelineCoordinator.cancelActiveProcessing()

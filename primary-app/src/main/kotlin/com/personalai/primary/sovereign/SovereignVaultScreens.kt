@@ -118,6 +118,8 @@ import com.personalai.primary.data.db.SyncedSegmentEntity
 import com.personalai.primary.data.db.TaskReminderEntity
 import com.personalai.primary.data.db.TaskReminderStatus
 import com.personalai.primary.data.prefs.DeviceTierOverride
+import com.personalai.primary.kiosk.KioskPolicyRules
+import com.personalai.primary.kiosk.KioskRestrictions
 import com.personalai.primary.memory.LlmProviderType
 import com.personalai.primary.ui.MemoryVaultFilter
 import com.personalai.primary.ui.screens.AskAiTab
@@ -246,7 +248,9 @@ fun SovereignVaultShell(
     onSetBlePairingWindow: (Boolean) -> Unit = {},
     onApproveBlePairing: () -> Unit = {},
     onRejectBlePairing: () -> Unit = {},
-    onUnpairRemotePrimary: () -> Unit = {}
+    onUnpairRemotePrimary: () -> Unit = {},
+    kioskRestrictions: KioskRestrictions = KioskRestrictions.standaloneDefaults(),
+    onAdminGestureTap: () -> Unit = {}
 ) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var previousTabBeforeSettings by rememberSaveable { mutableIntStateOf(0) }
@@ -736,7 +740,9 @@ fun SovereignVaultShell(
                     onSetBlePairingWindow = onSetBlePairingWindow,
                     onApproveBlePairing = onApproveBlePairing,
                     onRejectBlePairing = onRejectBlePairing,
-                    onUnpairRemotePrimary = onUnpairRemotePrimary
+                    onUnpairRemotePrimary = onUnpairRemotePrimary,
+                    kioskRestrictions = kioskRestrictions,
+                    onAdminGestureTap = onAdminGestureTap
                 )
             }
         }
@@ -2186,7 +2192,9 @@ private fun SovereignSettingsTab(
     onSetBlePairingWindow: (Boolean) -> Unit,
     onApproveBlePairing: () -> Unit,
     onRejectBlePairing: () -> Unit,
-    onUnpairRemotePrimary: () -> Unit
+    onUnpairRemotePrimary: () -> Unit,
+    kioskRestrictions: KioskRestrictions = KioskRestrictions.standaloneDefaults(),
+    onAdminGestureTap: () -> Unit = {}
 ) {
     val sv = uiState.sovereignSettings
     val pri = uiState.primarySettings
@@ -2246,11 +2254,19 @@ private fun SovereignSettingsTab(
                 style = MaterialTheme.typography.bodySmall,
                 color = SecondMindColors.SecondaryInk
             )
-            SoftPillButton(
-                text = "Change Device Role",
-                onClick = { confirmSwitchRole = true },
-                modifier = Modifier.fillMaxWidth()
-            )
+            if (KioskPolicyRules.canSwitchRole(kioskRestrictions)) {
+                SoftPillButton(
+                    text = "Change Device Role",
+                    onClick = { confirmSwitchRole = true },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            } else {
+                Text(
+                    "Role locked to Sovereign Vault by kiosk policy.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SecondMindColors.MutedText
+                )
+            }
         }
 
         GallerySectionLabel("Meeting & Speaker Intelligence")
@@ -2385,13 +2401,18 @@ private fun SovereignSettingsTab(
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Open Pairing Window (6-Digit SAS)", style = MaterialTheme.typography.bodyMedium, color = SecondMindColors.PrimaryInk)
                             Text(
-                                "Turn on briefly when scanning from your Primary phone.",
+                                if (KioskPolicyRules.canOpenPairingWindow(kioskRestrictions)) {
+                                    "Turn on briefly when scanning from your Primary phone."
+                                } else {
+                                    "Locked — enter Admin Maintenance to pair a new Primary phone."
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = SecondMindColors.MutedText
                             )
                         }
                         Switch(
                             checked = pairing.pairingWindowOpen,
+                            enabled = KioskPolicyRules.canOpenPairingWindow(kioskRestrictions),
                             onCheckedChange = onSetBlePairingWindow
                         )
                     }
@@ -2416,8 +2437,10 @@ private fun SovereignSettingsTab(
                                 color = SecondMindColors.MutedText
                             )
                         }
-                        TextButton(onClick = { confirmUnpairRemote = true }) {
-                            Text("Unpair", color = SecondMindColors.CoralAlert)
+                        if (KioskPolicyRules.canPerformDestructiveAction(kioskRestrictions)) {
+                            TextButton(onClick = { confirmUnpairRemote = true }) {
+                                Text("Unpair", color = SecondMindColors.CoralAlert)
+                            }
                         }
                     }
                 }
@@ -2678,14 +2701,16 @@ private fun SovereignSettingsTab(
                 Switch(checked = sv.privacyKillSwitch, onCheckedChange = onSetPrivacyKillSwitch)
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SoftPillButton(
-                    text = if (uiState.permissions.isBatteryOptimizationIgnored) "Battery Unrestricted" else "Battery Exemption",
-                    icon = Icons.Default.BatteryChargingFull,
-                    compact = true,
-                    onClick = onOpenBatterySettings
-                )
-                SoftPillButton(text = "App Info", compact = true, onClick = onOpenAppSettings)
+            if (KioskPolicyRules.canLaunchExternalIntent(kioskRestrictions)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SoftPillButton(
+                        text = if (uiState.permissions.isBatteryOptimizationIgnored) "Battery Unrestricted" else "Battery Exemption",
+                        icon = Icons.Default.BatteryChargingFull,
+                        compact = true,
+                        onClick = onOpenBatterySettings
+                    )
+                    SoftPillButton(text = "App Info", compact = true, onClick = onOpenAppSettings)
+                }
             }
         }
 
@@ -2698,23 +2723,36 @@ private fun SovereignSettingsTab(
             compact = false
         )
 
-        GallerySectionLabel("Privacy & Data Management")
-        Button(
-            onClick = { confirmWipe = true },
-            shape = RoundedCornerShape(50),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = SecondMindColors.HeroCoralSoft,
-                contentColor = SecondMindColors.CoralAlert
-            ),
-            elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp),
+        if (KioskPolicyRules.canPerformDestructiveAction(kioskRestrictions)) {
+            GallerySectionLabel("Privacy & Data Management")
+            Button(
+                onClick = { confirmWipe = true },
+                shape = RoundedCornerShape(50),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = SecondMindColors.HeroCoralSoft,
+                    contentColor = SecondMindColors.CoralAlert
+                ),
+                elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 12.dp)
+            ) {
+                Icon(Icons.Default.DeleteForever, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Delete All Local Audio, Transcripts & Memories", fontWeight = FontWeight.Medium)
+            }
+        }
+
+        // Subtle version footer doubles as the hidden 7-tap entry to the DPC PIN-protected admin console.
+        Text(
+            text = "Sunbo Vault • ${if (kioskRestrictions.kioskModeEnabled) "Managed Kiosk" else "Standalone"} • On-Device Only",
+            style = MaterialTheme.typography.labelSmall,
+            color = SecondMindColors.MutedText,
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(bottom = 24.dp)
-        ) {
-            Icon(Icons.Default.DeleteForever, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text("Delete All Local Audio, Transcripts & Memories", fontWeight = FontWeight.Medium)
-        }
+                .clickable(onClick = onAdminGestureTap)
+                .padding(top = 8.dp, bottom = 24.dp)
+        )
     }
 
     if (confirmWipe) {

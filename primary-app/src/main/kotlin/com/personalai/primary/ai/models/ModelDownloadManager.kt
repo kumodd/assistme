@@ -7,6 +7,7 @@ import android.util.Log
 import com.personalai.primary.ai.contracts.AsrBackendId
 import com.personalai.primary.ai.contracts.EmbeddingBackendId
 import com.personalai.primary.data.prefs.PrimarySettingsRepository
+import com.personalai.primary.kiosk.KioskModeManager
 import com.personalai.primary.security.PrimaryCredentialsStore
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
@@ -72,6 +73,20 @@ data class ModelDownloadProgress(
 object ModelDownloadUtils {
 
     private val blockedHosts = setOf("127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0")
+    private val allowedHostSuffixes = listOf(
+        "huggingface.co",
+        "hf.co",
+        "github.com",
+        "githubusercontent.com",
+        "cloudfront.net",
+        "xethub.hf.co"
+    )
+
+    fun isTrustedDownloadHost(host: String): Boolean {
+        val h = host.trim().lowercase()
+        if (h.isBlank() || h in blockedHosts) return false
+        return allowedHostSuffixes.any { suffix -> h == suffix || h.endsWith(".$suffix") }
+    }
 
     fun validateHttpsUrl(rawUrl: String): Result<URL> = runCatching {
         val trimmed = rawUrl.trim()
@@ -83,6 +98,9 @@ object ModelDownloadUtils {
         val host = parsed.host.lowercase()
         require(host.isNotBlank() && host !in blockedHosts) {
             "Loopback/local host URLs are forbidden for model downloads ($host)."
+        }
+        require(isTrustedDownloadHost(host)) {
+            "Untrusted model download host '$host'. Only approved HTTPS model hosts are permitted."
         }
         parsed
     }
@@ -191,7 +209,8 @@ class ModelDownloadManager @Inject constructor(
     @ApplicationContext private val context: Context,
     private val localModelRegistry: LocalModelRegistry,
     private val credentialsStore: PrimaryCredentialsStore,
-    private val settingsRepo: PrimarySettingsRepository
+    private val settingsRepo: PrimarySettingsRepository,
+    private val kioskModeManager: KioskModeManager
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val queueChannel = Channel<QueuedModelDownload>(Channel.UNLIMITED)
@@ -236,6 +255,9 @@ class ModelDownloadManager @Inject constructor(
         customUrlOverride: String? = null,
         forceRedownload: Boolean = false
     ): Result<String> = runCatching {
+        if (!kioskModeManager.canDownloadModels()) {
+            throw SecurityException("Model downloads are disabled outside administrator maintenance mode.")
+        }
         val spec = LocalModelScanner.CATALOG.firstOrNull { it.id.equals(modelId, ignoreCase = true) }
             ?: throw IllegalArgumentException("Unknown model '$modelId'")
         require(!spec.isVirtualSharedLlm) { "Gemma 4 Native Audio shares Gemma 4 LLM weights; download Gemma 4 E2B or E4B instead." }

@@ -15,6 +15,7 @@ import androidx.core.app.ServiceCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.personalai.primary.MainActivity
+import com.personalai.primary.kiosk.SovereignNotificationIds
 import com.personalai.primary.sovereign.SovereignSettingsRepository
 import com.personalai.primary.sync.PrimarySyncService
 import com.personalai.protocol.BleConnectionState
@@ -170,7 +171,7 @@ class SovereignBleHostService : LifecycleService() {
     companion object {
         private const val TAG = "SovereignBleHostSvc"
         private const val CHANNEL_ID = "sovereign_ble_host_channel"
-        private const val NOTIFICATION_ID = 3002
+        private const val NOTIFICATION_ID = SovereignNotificationIds.BLE_HOST
 
         const val ACTION_START = "com.personalai.primary.sovereign.ble.ACTION_START"
         const val ACTION_STOP = "com.personalai.primary.sovereign.ble.ACTION_STOP"

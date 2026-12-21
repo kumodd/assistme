@@ -50,6 +50,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.personalai.primary.kiosk.KioskPolicyRules
+import com.personalai.primary.kiosk.KioskRestrictions
 import com.personalai.primary.ui.theme.SecondMindColors
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -57,8 +59,11 @@ import com.personalai.primary.ui.theme.SecondMindColors
 fun PrivacySecurityScreen(
     onBack: () -> Unit,
     onLockVaultNow: () -> Unit,
+    kioskRestrictions: KioskRestrictions = KioskRestrictions.standaloneDefaults(),
     viewModel: PrivacySecurityViewModel = hiltViewModel()
 ) {
+    val canExternal = KioskPolicyRules.canLaunchExternalIntent(kioskRestrictions)
+    val canDestructive = KioskPolicyRules.canPerformDestructiveAction(kioskRestrictions)
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -219,26 +224,30 @@ fun PrivacySecurityScreen(
                     )
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         SoftPillButton(
-                            text = "Export Backup",
+                            text = if (canExternal) "Export Backup" else "Export (Admin)",
                             icon = Icons.Default.Upload,
                             compact = true,
                             containerColor = SecondMindColors.PrimaryInk,
                             contentColor = Color.White,
-                            enabled = !uiState.isBusy,
+                            enabled = !uiState.isBusy && canExternal,
                             onClick = {
+                                if (!canExternal) return@SoftPillButton
                                 val ts = System.currentTimeMillis() / 1000L
                                 createBackupLauncher.launch("sunbo_vault_$ts.sunbo.enc")
                             },
                             modifier = Modifier.weight(1f)
                         )
                         SoftPillButton(
-                            text = "Restore Backup",
+                            text = if (canExternal) "Restore Backup" else "Restore (Admin)",
                             icon = Icons.Default.Download,
                             compact = true,
                             containerColor = SecondMindColors.BlueSoftContainer,
                             contentColor = SecondMindColors.PrimaryInk,
-                            enabled = !uiState.isBusy,
-                            onClick = { openBackupLauncher.launch(arrayOf("*/*")) },
+                            enabled = !uiState.isBusy && canExternal,
+                            onClick = {
+                                if (!canExternal) return@SoftPillButton
+                                openBackupLauncher.launch(arrayOf("*/*"))
+                            },
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -254,31 +263,39 @@ fun PrivacySecurityScreen(
                         style = MaterialTheme.typography.labelSmall,
                         color = SecondMindColors.MutedText
                     )
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (canDestructive) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SoftPillButton(
+                                text = "Delete Voiceprints",
+                                compact = true,
+                                enabled = uiState.voiceProfileCount > 0,
+                                onClick = { confirmVoiceWipe = true },
+                                modifier = Modifier.weight(1f)
+                            )
+                            SoftPillButton(
+                                text = "Revoke Companion",
+                                compact = true,
+                                enabled = uiState.pairedRemoteLabel != null,
+                                onClick = viewModel::revokePairedCompanion,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                         SoftPillButton(
-                            text = "Delete Voiceprints",
+                            text = "Secure Wipe All Local Vault Data",
+                            icon = Icons.Default.DeleteForever,
                             compact = true,
-                            enabled = uiState.voiceProfileCount > 0,
-                            onClick = { confirmVoiceWipe = true },
-                            modifier = Modifier.weight(1f)
+                            containerColor = SecondMindColors.HeroCoralSoft,
+                            contentColor = SecondMindColors.CoralAlert,
+                            onClick = { confirmWipe = true },
+                            modifier = Modifier.fillMaxWidth()
                         )
-                        SoftPillButton(
-                            text = "Revoke Companion",
-                            compact = true,
-                            enabled = uiState.pairedRemoteLabel != null,
-                            onClick = viewModel::revokePairedCompanion,
-                            modifier = Modifier.weight(1f)
+                    } else {
+                        Text(
+                            "Destructive controls (voiceprint delete, unpair, secure wipe) are locked in kiosk mode.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SecondMindColors.MutedText
                         )
                     }
-                    SoftPillButton(
-                        text = "Secure Wipe All Local Vault Data",
-                        icon = Icons.Default.DeleteForever,
-                        compact = true,
-                        containerColor = SecondMindColors.HeroCoralSoft,
-                        contentColor = SecondMindColors.CoralAlert,
-                        onClick = { confirmWipe = true },
-                        modifier = Modifier.fillMaxWidth()
-                    )
                 }
             }
         }

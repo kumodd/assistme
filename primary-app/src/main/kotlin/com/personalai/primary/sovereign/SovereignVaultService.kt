@@ -24,6 +24,7 @@ import androidx.lifecycle.lifecycleScope
 import com.personalai.primary.MainActivity
 import com.personalai.primary.audio.AudioPlaybackHelper
 import com.personalai.primary.data.db.CaptureMode
+import com.personalai.primary.kiosk.SovereignNotificationIds
 import com.personalai.protocol.CaptureDeviceType
 import com.personalai.protocol.CaptureModePolicy
 import com.personalai.protocol.RecorderConfigPayload
@@ -109,7 +110,8 @@ class SovereignVaultService : LifecycleService() {
                     switchModeInPlace(newSessionId, mode, title, category, participantsCsv, consent)
                 }
             }
-            ACTION_START, null -> {
+            ACTION_START, ACTION_START_STANDBY, null -> {
+                val startInStandby = intent?.action == ACTION_START_STANDBY
                 val explicitSessionId = intent?.getStringExtra(EXTRA_SESSION_ID)?.takeIf { it.isNotBlank() }
                     ?: "sv_${UUID.randomUUID()}"
                 val modeName = intent?.getStringExtra(EXTRA_CAPTURE_MODE)
@@ -118,7 +120,7 @@ class SovereignVaultService : LifecycleService() {
                 val category = intent?.getStringExtra(EXTRA_MEETING_CATEGORY).orEmpty().trim()
                 val participantsCsv = intent?.getStringExtra(EXTRA_MEETING_PARTICIPANTS_CSV).orEmpty().trim()
                 val consent = intent?.getBooleanExtra(EXTRA_CONSENT_CONFIRMED, true) ?: true
-                startSovereignCapture(explicitSessionId, mode, title, category, participantsCsv, consent)
+                startSovereignCapture(explicitSessionId, mode, title, category, participantsCsv, consent, startInStandby)
             }
         }
         return START_NOT_STICKY
@@ -130,7 +132,8 @@ class SovereignVaultService : LifecycleService() {
         captureTitle: String = "",
         meetingCategory: String = "",
         participantsCsv: String = "",
-        consentConfirmed: Boolean = true
+        consentConfirmed: Boolean = true,
+        startInStandby: Boolean = false
     ) {
         if (!CaptureModePolicy.canAndroidCapture(captureMode.name)) {
             Log.w(TAG, "Rejected unsupported Android capture mode ${captureMode.name}; stopping service")
@@ -266,6 +269,13 @@ class SovereignVaultService : LifecycleService() {
             startSegmentConsumer()
             startPlaybackEchoGuard()
             startNotificationObserver()
+
+            if (startInStandby) {
+                stateMachine.dispatch(SovereignCaptureEvent.PausedStandby)
+                startSettingsObserver()
+                pipelineCoordinator.recoverInterruptedAndDrain()
+                return@launch
+            }
 
             val startRes = capturer.startCapture(currentConfig)
             if (startRes.isFailure) {
@@ -738,9 +748,10 @@ class SovereignVaultService : LifecycleService() {
     companion object {
         private const val TAG = "SovereignVaultService"
         const val CHANNEL_ID = "sovereign_vault_channel"
-        const val NOTIFICATION_ID = 3001
+        const val NOTIFICATION_ID = SovereignNotificationIds.VAULT_CAPTURE
 
         const val ACTION_START = "com.personalai.primary.sovereign.ACTION_START"
+        const val ACTION_START_STANDBY = "com.personalai.primary.sovereign.ACTION_START_STANDBY"
         const val ACTION_SWITCH_MODE = "com.personalai.primary.sovereign.ACTION_SWITCH_MODE"
         const val ACTION_PAUSE_STANDBY = "com.personalai.primary.sovereign.ACTION_PAUSE_STANDBY"
         const val ACTION_RESUME = "com.personalai.primary.sovereign.ACTION_RESUME"
@@ -846,6 +857,24 @@ class SovereignVaultService : LifecycleService() {
             if (!isServiceRunning) return
             val intent = Intent(context, SovereignVaultService::class.java).apply { action = ACTION_RESUME }
             context.startService(intent)
+        }
+
+        fun startStandby(
+            context: Context,
+            captureMode: CaptureMode = CaptureMode.AMBIENT
+        ): Result<Unit> {
+            if (!CaptureModePolicy.canAndroidCapture(captureMode.name)) {
+                return Result.failure(IllegalArgumentException("${captureMode.displayName} is captured on iPhone only."))
+            }
+            val intent = Intent(context, SovereignVaultService::class.java).apply {
+                action = ACTION_START_STANDBY
+                putExtra(EXTRA_SESSION_ID, "sv_${UUID.randomUUID()}")
+                putExtra(EXTRA_CAPTURE_MODE, captureMode.name)
+            }
+            return runCatching {
+                context.startForegroundService(intent)
+                Unit
+            }
         }
 
         fun stop(context: Context) {

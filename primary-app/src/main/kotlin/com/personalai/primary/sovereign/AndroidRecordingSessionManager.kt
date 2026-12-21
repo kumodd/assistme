@@ -12,6 +12,8 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.personalai.primary.MainActivity
+import com.personalai.primary.kiosk.InternalArmMicToken
+import com.personalai.primary.kiosk.SovereignNotificationIds
 import com.personalai.primary.data.db.CaptureMode
 import com.personalai.primary.speaker.MeetingIntelligenceCoordinator
 import com.personalai.protocol.CaptureDeviceType
@@ -387,6 +389,7 @@ class AndroidRecordingSessionManager @Inject constructor(
             Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 putExtra(MainActivity.EXTRA_ARM_SOVEREIGN_MIC, true)
+                putExtra(MainActivity.EXTRA_ARM_SOVEREIGN_MIC_TOKEN, InternalArmMicToken.currentToken())
             },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
@@ -426,6 +429,6 @@ class AndroidRecordingSessionManager @Inject constructor(
     companion object {
         private const val TAG = "AndroidRecSessionMgr"
         private const val ARM_CHANNEL_ID = "sunbo_arm_mic_channel"
-        private const val ARM_NOTIFICATION_ID = 3002
+        private const val ARM_NOTIFICATION_ID = SovereignNotificationIds.TAP_TO_ARM_MIC
     }
 }

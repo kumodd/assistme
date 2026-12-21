@@ -3,6 +3,7 @@ package com.personalai.primary
 import android.content.Intent
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.fragment.app.FragmentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -47,6 +48,12 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.personalai.primary.data.prefs.AppDeviceRole
+import com.personalai.primary.kiosk.InternalArmMicToken
+import com.personalai.primary.kiosk.KioskAdminBridge
+import com.personalai.primary.kiosk.KioskLifecycleCoordinator
+import com.personalai.primary.kiosk.KioskModeManager
+import com.personalai.primary.kiosk.KioskPolicyRules
+import com.personalai.primary.kiosk.KioskRestrictions
 import com.personalai.primary.remote.RemoteSovereignShell
 import com.personalai.primary.remote.RemoteSovereignViewModel
 import com.personalai.primary.security.BiometricAppLockManager
@@ -73,9 +80,19 @@ import com.personalai.recorder.ui.RecorderViewModel
 import com.personalai.recorder.ui.screens.OnboardingFlowScreen
 import com.personalai.recorder.ui.screens.RecorderOperationalShell
 import dagger.hilt.android.AndroidEntryPoint
+import javax.inject.Inject
 
 @AndroidEntryPoint
 class MainActivity : FragmentActivity() {
+
+    @Inject
+    lateinit var kioskModeManager: KioskModeManager
+
+    @Inject
+    lateinit var kioskAdminBridge: KioskAdminBridge
+
+    @Inject
+    lateinit var kioskLifecycleCoordinator: KioskLifecycleCoordinator
 
     private val roleViewModel: AppRoleViewModel by viewModels()
     private var pendingArmSovereignMic by mutableStateOf(false)
@@ -83,7 +100,13 @@ class MainActivity : FragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent.getBooleanExtra(EXTRA_ARM_SOVEREIGN_MIC, false)) {
+        handleArmMicIntent(intent)
+    }
+
+    private fun handleArmMicIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_ARM_SOVEREIGN_MIC, false) != true) return
+        val token = intent.getStringExtra(EXTRA_ARM_SOVEREIGN_MIC_TOKEN)
+        if (InternalArmMicToken.verify(token)) {
             pendingArmSovereignMic = true
         }
     }
@@ -94,16 +117,29 @@ class MainActivity : FragmentActivity() {
             navigationBarStyle = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
         )
         super.onCreate(savedInstanceState)
-        if (intent?.getBooleanExtra(EXTRA_ARM_SOVEREIGN_MIC, false) == true) {
-            pendingArmSovereignMic = true
-        }
+        handleArmMicIntent(intent)
         setContent {
             val role by roleViewModel.selectedRole.collectAsStateWithLifecycle()
             val lockConfig by roleViewModel.appLockConfig.collectAsStateWithLifecycle()
+            val kioskRestrictions by roleViewModel.kioskRestrictions.collectAsStateWithLifecycle()
             var isVaultLocked by rememberSaveable { mutableStateOf(false) }
             var lockBootstrapped by rememberSaveable { mutableStateOf(false) }
             var backgroundedAtMs by rememberSaveable { mutableLongStateOf(0L) }
             var lockError by rememberSaveable { mutableStateOf<String?>(null) }
+
+            LaunchedEffect(kioskRestrictions) {
+                if (KioskPolicyRules.shouldSecureScreen(kioskRestrictions)) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+
+            val safeStartActivity: (Intent) -> Unit = { targetIntent ->
+                if (kioskModeManager.canLaunchExternalIntent()) {
+                    runCatching { startActivity(targetIntent) }
+                }
+            }
 
             val triggerUnlock = {
                 lockError = null
@@ -227,14 +263,19 @@ class MainActivity : FragmentActivity() {
                             AppDeviceRole.SOVEREIGN_VAULT -> SovereignVaultHost(
                                 autoArmMicRequested = pendingArmSovereignMic,
                                 onConsumeAutoArmMic = { pendingArmSovereignMic = false },
-                                onStartActivity = { intent -> runCatching { startActivity(intent) } },
+                                onStartActivity = safeStartActivity,
                                 onOpenRolePicker = {
-                                    roleViewModel.selectRole(AppDeviceRole.UNSELECTED)
+                                    if (kioskModeManager.canSwitchRole()) {
+                                        roleViewModel.selectRole(AppDeviceRole.UNSELECTED)
+                                    }
                                 },
                                 onLockVaultNow = {
                                     isVaultLocked = true
                                     lockError = null
-                                }
+                                },
+                                kioskRestrictions = kioskRestrictions,
+                                onAdminGestureTap = { kioskAdminBridge.onVersionLabelTap() },
+                                onForegroundResumeKiosk = { kioskLifecycleCoordinator.onSovereignForegroundResume() }
                             )
                         }
                     }
@@ -245,6 +286,7 @@ class MainActivity : FragmentActivity() {
 
     companion object {
         const val EXTRA_ARM_SOVEREIGN_MIC = "com.personalai.primary.EXTRA_ARM_SOVEREIGN_MIC"
+        const val EXTRA_ARM_SOVEREIGN_MIC_TOKEN = "com.personalai.primary.EXTRA_ARM_SOVEREIGN_MIC_TOKEN"
     }
 }
 
@@ -575,6 +617,9 @@ private fun SovereignVaultHost(
     onStartActivity: (Intent) -> Unit,
     onOpenRolePicker: () -> Unit,
     onLockVaultNow: () -> Unit = {},
+    kioskRestrictions: KioskRestrictions = KioskRestrictions.standaloneDefaults(),
+    onAdminGestureTap: () -> Unit = {},
+    onForegroundResumeKiosk: suspend () -> Unit = {},
     viewModel: SovereignVaultViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -599,6 +644,10 @@ private fun SovereignVaultHost(
         }
     }
 
+    LaunchedEffect(Unit) {
+        onForegroundResumeKiosk()
+    }
+
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -614,7 +663,10 @@ private fun SovereignVaultHost(
     }
 
     if (activeToolOverlay == "MODEL_MANAGER") {
-        LocalModelManagerScreen(onBack = { activeToolOverlay = null })
+        LocalModelManagerScreen(
+            onBack = { activeToolOverlay = null },
+            kioskRestrictions = kioskRestrictions
+        )
         return
     }
     if (activeToolOverlay == "BENCHMARK_LAB") {
@@ -700,7 +752,8 @@ private fun SovereignVaultHost(
     if (activeToolOverlay == "PRIVACY_SECURITY") {
         PrivacySecurityScreen(
             onBack = { activeToolOverlay = null },
-            onLockVaultNow = onLockVaultNow
+            onLockVaultNow = onLockVaultNow,
+            kioskRestrictions = kioskRestrictions
         )
         return
     }
@@ -819,7 +872,9 @@ private fun SovereignVaultHost(
         onSetBlePairingWindow = viewModel::setBlePairingWindowOpen,
         onApproveBlePairing = viewModel::approvePendingBlePairing,
         onRejectBlePairing = viewModel::rejectPendingBlePairing,
-        onUnpairRemotePrimary = viewModel::unpairRemotePrimary
+        onUnpairRemotePrimary = viewModel::unpairRemotePrimary,
+        kioskRestrictions = kioskRestrictions,
+        onAdminGestureTap = onAdminGestureTap
     )
 }
 

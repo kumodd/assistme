@@ -303,9 +303,15 @@ class SovereignL2capServer @Inject constructor(
         return gzipBytes
     }
 
+    fun clearPayloadCache() = synchronized(lock) {
+        cachedPayloadKey = null
+        cachedPayloadBytes = null
+    }
+
     fun closeChannel() {
         acceptJob?.cancel()
         acceptJob = null
+        clearPayloadCache()
         closeSocketOnly()
     }
 

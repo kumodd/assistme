@@ -514,7 +514,7 @@ class AndroidOnDeviceAsrProvider @Inject constructor(
             )
             Log.d(
                 TAG,
-                "Finished seg=${request.segmentId} pack=$languageTag lang=$lang conf=$avgConf segments=${segmentTexts.size} text='${joined.take(120)}'"
+                "Finished seg=${request.segmentId} pack=$languageTag lang=$lang conf=$avgConf segments=${segmentTexts.size} textLen=${joined.length}"
             )
             return Result.success(
                 AsrResult(
@@ -532,7 +532,7 @@ class AndroidOnDeviceAsrProvider @Inject constructor(
             val best = matches?.firstOrNull()?.trim().orEmpty()
             // Google SODA emits -1.0f when confidence is unavailable; ignore non-positive sentinel values.
             val conf = scores?.firstOrNull()?.takeIf { it > 0f }?.coerceIn(0.05f, 1f)
-            Log.d(TAG, "$sourceLabel seg=${request.segmentId} pack=$languageTag matches=${matches?.size ?: 0} conf=$conf best='${best.take(100)}'")
+            Log.d(TAG, "$sourceLabel seg=${request.segmentId} pack=$languageTag matches=${matches?.size ?: 0} conf=$conf textLen=${best.length}")
             if (best.isNotBlank()) {
                 segmentTexts.add(best)
                 if (conf != null) segmentConfidences.add(conf)
@@ -561,7 +561,7 @@ class AndroidOnDeviceAsrProvider @Inject constructor(
                                 .orEmpty()
                             if (partial.isNotBlank()) {
                                 latestPartialText = partial
-                                Log.d(TAG, "onPartial seg=${request.segmentId}: '${partial.take(80)}'")
+                                Log.d(TAG, "onPartial seg=${request.segmentId}: len=${partial.length}")
                             }
                         }
 
@@ -582,7 +582,7 @@ class AndroidOnDeviceAsrProvider @Inject constructor(
                         }
 
                         override fun onError(error: Int) {
-                            Log.w(TAG, "onError seg=${request.segmentId} pack=$languageTag code=$error collected=${segmentTexts.size} partial='${latestPartialText.take(60)}'")
+                            Log.w(TAG, "onError seg=${request.segmentId} pack=$languageTag code=$error collected=${segmentTexts.size} partialLen=${latestPartialText.length}")
                             if (completion.isCompleted) return
                             if (segmentTexts.isNotEmpty() || latestPartialText.isNotBlank()) {
                                 completion.complete(buildFinalSuccess())

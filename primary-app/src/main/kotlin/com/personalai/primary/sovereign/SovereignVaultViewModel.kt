@@ -47,6 +47,8 @@ import com.personalai.primary.data.db.TranscriptDao
 import com.personalai.primary.data.db.VoiceProfileEntity
 import com.personalai.primary.data.prefs.PrimaryAppSettings
 import com.personalai.primary.data.prefs.PrimarySettingsRepository
+import com.personalai.primary.kiosk.KioskModeManager
+import com.personalai.primary.kiosk.KioskRestrictions
 import com.personalai.primary.memory.AskAiAnswer
 import com.personalai.primary.memory.LlmProviderType
 import com.personalai.primary.memory.MemoryCoordinator
@@ -161,8 +163,11 @@ class SovereignVaultViewModel @Inject constructor(
     private val localModelRegistry: LocalModelRegistry,
     private val bleHostManager: SovereignBleHostManager,
     private val syncExporter: SovereignVaultSyncExporter,
-    private val sessionManager: AndroidRecordingSessionManager
+    private val sessionManager: AndroidRecordingSessionManager,
+    private val kioskModeManager: KioskModeManager
 ) : ViewModel() {
+
+    val kioskRestrictions: StateFlow<KioskRestrictions> = kioskModeManager.restrictions
 
     val liveMeterFlow: StateFlow<SovereignLiveMeter> = stateMachine.liveMeter
     val playbackProgressFlow: StateFlow<Float> = audioPlaybackHelper.playbackProgress
@@ -616,6 +621,10 @@ class SovereignVaultViewModel @Inject constructor(
     }
 
     fun setBlePairingWindowOpen(open: Boolean) {
+        if (open && !kioskModeManager.canOpenPairingWindow()) {
+            _storageNotice.value = "BLE pairing requires administrator maintenance mode."
+            return
+        }
         if (open && !SovereignBleHostService.isHostRunning && bleHostManager.hasBleHostPermissions()) {
             SovereignBleHostService.start(context)
         }
@@ -623,6 +632,10 @@ class SovereignVaultViewModel @Inject constructor(
     }
 
     fun approvePendingBlePairing() {
+        if (!kioskModeManager.canOpenPairingWindow()) {
+            _storageNotice.value = "Approving pairing requires administrator maintenance mode."
+            return
+        }
         bleHostManager.approvePendingPairing()
         _storageNotice.value = "Paired Primary phone for encrypted Sovereign Vault remote control."
     }
@@ -632,6 +645,10 @@ class SovereignVaultViewModel @Inject constructor(
     }
 
     fun unpairRemotePrimary() {
+        if (!kioskModeManager.canPerformDestructiveAction()) {
+            _storageNotice.value = "Unpairing is disabled in kiosk mode."
+            return
+        }
         bleHostManager.unpairClient()
         _storageNotice.value = "Unpaired Primary phone."
     }
@@ -868,6 +885,10 @@ class SovereignVaultViewModel @Inject constructor(
         audioExportManager.buildShareAudioIntent(exported)
 
     fun deleteSpecificChunkAudio(segment: SyncedSegmentEntity) {
+        if (!kioskModeManager.canPerformDestructiveAction()) {
+            _storageNotice.value = "Deleting audio is disabled in kiosk mode."
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             if (audioPlaybackHelper.playingSegmentId.value == segment.segmentId) {
                 audioPlaybackHelper.stop()
@@ -972,6 +993,10 @@ class SovereignVaultViewModel @Inject constructor(
     }
 
     fun deleteMemoryPermanently(memoryId: String) {
+        if (!kioskModeManager.canPerformDestructiveAction()) {
+            _storageNotice.value = "Deleting memories is disabled in kiosk mode."
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             memoryCoordinator.deleteMemoryPermanently(memoryId)
             syncExporter.recordDeletionTombstone("MEMORY", memoryId)
@@ -1113,6 +1138,10 @@ class SovereignVaultViewModel @Inject constructor(
     }
 
     fun wipeAllLocalData() {
+        if (!kioskModeManager.canPerformDestructiveAction()) {
+            _storageNotice.value = "Wiping Vault data is disabled in kiosk mode."
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             SovereignVaultService.stop(context)
             pipelineCoordinator.cancelActiveProcessing()
@@ -1141,6 +1170,7 @@ class SovereignVaultViewModel @Inject constructor(
     }
 
     fun prepareForRoleSwitch() {
+        if (!kioskModeManager.canSwitchRole()) return
         activeAskJob?.cancel()
         audioPlaybackHelper.stop()
         pipelineCoordinator.cancelActiveProcessing()

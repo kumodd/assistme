@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Sunbo Kiosk DPC</string>
+    <string name="device_admin_label">Sunbo Vault Device Owner</string>
+    <string name="device_admin_description">Manages dedicated single-app kiosk lockdown, recovery, and maintenance for Sunbo Android Vault.</string>
+</resources>

@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<restrictions xmlns:android="http://schemas.android.com/apk/res/android">
+    <restriction
+        android:key="kiosk_mode_enabled"
+        android:title="Kiosk Mode Enabled"
+        android:restrictionType="bool"
+        android:defaultValue="false" />
+    <restriction
+        android:key="locked_device_role"
+        android:title="Locked Device Role"
+        android:restrictionType="string"
+        android:defaultValue="SOVEREIGN_VAULT" />
+    <restriction
+        android:key="auto_start_ble_host"
+        android:title="Auto-Start BLE Host"
+        android:restrictionType="bool"
+        android:defaultValue="true" />
+    <restriction
+        android:key="auto_arm_standby_mic"
+        android:title="Auto-Arm Standby Mic"
+        android:restrictionType="bool"
+        android:defaultValue="false" />
+    <restriction
+        android:key="allow_role_switch"
+        android:title="Allow Role Switching"
+        android:restrictionType="bool"
+        android:defaultValue="false" />
+    <restriction
+        android:key="allow_external_intents"
+        android:title="Allow External Intents"
+        android:restrictionType="bool"
+        android:defaultValue="false" />
+    <restriction
+        android:key="allow_model_downloads"
+        android:title="Allow Model Downloads"
+        android:restrictionType="bool"
+        android:defaultValue="false" />
+    <restriction
+        android:key="allow_destructive_actions"
+        android:title="Allow Destructive Actions"
+        android:restrictionType="bool"
+        android:defaultValue="false" />
+    <restriction
+        android:key="secure_screen"
+        android:title="Block Screenshots and Screen Recording"
+        android:restrictionType="bool"
+        android:defaultValue="true" />
+    <restriction
+        android:key="admin_maintenance_enabled"
+        android:title="Admin Maintenance Mode Active"
+        android:restrictionType="bool"
+        android:defaultValue="false" />
+</restrictions>

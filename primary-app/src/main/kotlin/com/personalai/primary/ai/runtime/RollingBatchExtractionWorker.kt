@@ -37,6 +37,9 @@ class RollingBatchExtractionWorker(
         return runCatching {
             val role = ep.settingsRepository().getDeviceRole()
             if (role == AppDeviceRole.PRIMARY || role == AppDeviceRole.SOVEREIGN_VAULT) {
+                if (!ep.deviceTierManager().canRunBackgroundExtraction()) {
+                    return@runCatching Result.success()
+                }
                 val settings = ep.settingsRepository().getSettings()
                 if (settings.autoExtractMemory) {
                     ep.memoryCoordinator().extractPendingTranscripts()

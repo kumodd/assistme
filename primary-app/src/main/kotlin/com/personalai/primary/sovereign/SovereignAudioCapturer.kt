@@ -22,7 +22,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.MutableSharedFlow
+import java.util.concurrent.Executors
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.isActive
@@ -59,7 +61,11 @@ class SovereignAudioCapturer @Inject constructor(
     @ApplicationContext private val context: Context
 ) {
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val captureExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "sunbo-audio-capture").apply { isDaemon = true }
+    }
+    private val captureDispatcher = captureExecutor.asCoroutineDispatcher()
+    private val scope = CoroutineScope(SupervisorJob() + captureDispatcher)
 
     private val _events = MutableSharedFlow<SovereignAudioEvent>(extraBufferCapacity = 256)
     val events: SharedFlow<SovereignAudioEvent> = _events.asSharedFlow()

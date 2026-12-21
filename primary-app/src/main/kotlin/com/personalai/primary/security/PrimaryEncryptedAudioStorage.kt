@@ -30,6 +30,29 @@ class PrimaryEncryptedAudioStorage @Inject constructor(
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val AUDIO_KEY_ALIAS = "personal_ai_primary_audio_kek_v1"
         private const val ALGORITHM = "AES/GCM/NoPadding"
+
+        fun secureShredFile(file: File): Boolean {
+            if (!file.exists()) return true
+            runCatching {
+                val len = file.length()
+                if (len > 0L) {
+                    RandomAccessFile(file, "rws").use { raf ->
+                        val zeros = ByteArray(16_384)
+                        var remaining = len
+                        raf.seek(0L)
+                        while (remaining > 0L) {
+                            val toWrite = minOf(remaining, zeros.size.toLong()).toInt()
+                            raf.write(zeros, 0, toWrite)
+                            remaining -= toWrite
+                        }
+                        runCatching { raf.fd.sync() }
+                        raf.setLength(0L)
+                        runCatching { raf.fd.sync() }
+                    }
+                }
+            }
+            return file.delete()
+        }
     }
 
     private val secureRandom = SecureRandom()
@@ -153,28 +176,7 @@ class PrimaryEncryptedAudioStorage @Inject constructor(
      * Overwrites the wrapped DEK header and AES-GCM ciphertext bytes in-place with zeros,
      * flushes to storage (`rws` + `fd.sync()`), truncates to 0 bytes, and unlinks the file.
      */
-    fun secureShredFile(file: File): Boolean {
-        if (!file.exists()) return true
-        runCatching {
-            val len = file.length()
-            if (len > 0L) {
-                RandomAccessFile(file, "rws").use { raf ->
-                    val zeros = ByteArray(16_384)
-                    var remaining = len
-                    raf.seek(0L)
-                    while (remaining > 0L) {
-                        val toWrite = minOf(remaining, zeros.size.toLong()).toInt()
-                        raf.write(zeros, 0, toWrite)
-                        remaining -= toWrite
-                    }
-                    runCatching { raf.fd.sync() }
-                    raf.setLength(0L)
-                    runCatching { raf.fd.sync() }
-                }
-            }
-        }
-        return file.delete()
-    }
+    fun secureShredFile(file: File): Boolean = Companion.secureShredFile(file)
 
     fun hasEncryptedAudio(relativePath: String): Boolean {
         if (relativePath.isBlank()) return false

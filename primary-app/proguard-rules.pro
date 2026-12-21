@@ -44,3 +44,9 @@
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
+
+# Strip verbose and debug logs in release builds to avoid leaking runtime telemetry or PII.
+-assumenosideeffects class android.util.Log {
+    public static int v(...);
+    public static int d(...);
+}

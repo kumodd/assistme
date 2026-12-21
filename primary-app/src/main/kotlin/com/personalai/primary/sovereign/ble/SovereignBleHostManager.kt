@@ -182,6 +182,26 @@ data class SovereignBleHostRuntimeState(
  * keeping 100% of audio processing & AI inference strictly on this Sovereign Vault device.
  */
 @OptIn(FlowPreview::class)
+/**
+ * Pure JVM BLE advertising policy: balanced/medium power in idle, low-latency/high power
+ * only during an active administrator-authorized pairing window.
+ */
+object BleAdvertisingPolicy {
+    data class Params(val advertiseMode: Int, val txPowerLevel: Int)
+
+    fun resolve(pairingWindowOpen: Boolean): Params = if (pairingWindowOpen) {
+        Params(
+            advertiseMode = AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY,
+            txPowerLevel = AdvertiseSettings.ADVERTISE_TX_POWER_HIGH
+        )
+    } else {
+        Params(
+            advertiseMode = AdvertiseSettings.ADVERTISE_MODE_BALANCED,
+            txPowerLevel = AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM
+        )
+    }
+}
+
 @Singleton
 class SovereignBleHostManager @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -374,6 +394,10 @@ class SovereignBleHostManager @Inject constructor(
 
     fun setPairingWindowOpen(open: Boolean) {
         credentialsStore.setPairingWindowOpen(open)
+        val adapter = bluetoothAdapter
+        if (_hostState.value.isHosting && adapter != null && adapter.isEnabled && hasBleHostPermissions()) {
+            startAdvertising(adapter)
+        }
     }
 
     fun approvePendingPairing() {
@@ -477,11 +501,12 @@ class SovereignBleHostManager @Inject constructor(
         val tag8 = ProtocolCrypto.deviceTag8Bytes(identity.serverDeviceId)
         val beaconBytes = BleProtocolConstants.encodeManufacturerBeacon(PeerRoleType.SOVEREIGN_VAULT, tag8)
 
+        val advPolicy = BleAdvertisingPolicy.resolve(credentialsStore.uiState.value.pairingWindowOpen)
         val settings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+            .setAdvertiseMode(advPolicy.advertiseMode)
             .setConnectable(true)
             .setTimeout(0)
-            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+            .setTxPowerLevel(advPolicy.txPowerLevel)
             .build()
 
         val advData = AdvertiseData.Builder()
@@ -826,8 +851,12 @@ class SovereignBleHostManager @Inject constructor(
         ) {
             scope.launch {
                 val payload = when (characteristic.uuid) {
-                    BleProtocolConstants.CHAR_DEVICE_INFO_UUID ->
-                        json.encodeToString(buildDeviceInfo()).toByteArray(Charsets.UTF_8)
+                    BleProtocolConstants.CHAR_DEVICE_INFO_UUID -> {
+                        val isAuth = _hostState.value.bleState == BleConnectionState.READY
+                        val pairingOpen = credentialsStore.uiState.value.pairingWindowOpen
+                        json.encodeToString(buildDeviceInfo(includeSensitiveFields = isAuth || pairingOpen))
+                            .toByteArray(Charsets.UTF_8)
+                    }
                     else -> ByteArray(0)
                 }
                 val slice = if (offset >= payload.size) ByteArray(0) else payload.copyOfRange(offset, payload.size)
@@ -1918,7 +1947,7 @@ class SovereignBleHostManager @Inject constructor(
         dataJson = dataJson
     )
 
-    private fun buildDeviceInfo(): DeviceInfoPayload {
+    private fun buildDeviceInfo(includeSensitiveFields: Boolean = true): DeviceInfoPayload {
         val identity = credentialsStore.getOrCreateIdentity()
         val versionName = runCatching {
             context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.1.0"
@@ -1928,12 +1957,12 @@ class SovereignBleHostManager @Inject constructor(
             deviceName = identity.serverDeviceName,
             firmwareVersion = versionName,
             protocolVersion = BleProtocolConstants.PROTOCOL_VERSION,
-            pairedDeviceId = identity.pairedClientDeviceId,
+            pairedDeviceId = if (includeSensitiveFields) identity.pairedClientDeviceId else null,
             l2capSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q,
             maxMtuHint = BleChunkFraming.MAX_GATT_VALUE_BYTES,
-            manufacturer = Build.MANUFACTURER,
-            model = Build.MODEL,
-            androidSdk = Build.VERSION.SDK_INT,
+            manufacturer = if (includeSensitiveFields) Build.MANUFACTURER else "",
+            model = if (includeSensitiveFields) Build.MODEL else "",
+            androidSdk = if (includeSensitiveFields) Build.VERSION.SDK_INT else 0,
             peerRole = PeerRoleType.SOVEREIGN_VAULT
         )
     }

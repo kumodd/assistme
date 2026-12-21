@@ -38,6 +38,9 @@ class NightBriefWorker(
         val memoryCoordinator = ep.memoryCoordinator()
 
         return runCatching {
+            if (!tierManager.canRunBackgroundLlm()) {
+                return@runCatching Result.retry()
+            }
             val res = tierManager.runNightDeepBriefMode {
                 memoryCoordinator.generateEndOfDayDeepBrief()
             }

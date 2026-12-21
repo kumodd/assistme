@@ -18,6 +18,7 @@ import com.personalai.primary.ai.models.ModelDownloadManager
 import com.personalai.primary.ai.models.ModelDownloadProgress
 import com.personalai.primary.ai.models.ModelSlotSpec
 import com.personalai.primary.ai.runtime.DeviceTierManager
+import com.personalai.primary.kiosk.KioskModeManager
 import com.personalai.primary.ai.runtime.RuntimeResidencySnapshot
 import com.personalai.primary.data.prefs.PrimarySettingsRepository
 import com.personalai.primary.security.PrimaryCredentialsStore
@@ -76,7 +77,8 @@ class AiBenchmarkViewModel @Inject constructor(
     private val asrEngine: AsrEngine,
     private val llmEngine: LlmEngine,
     private val embeddingEngine: EmbeddingEngine,
-    private val speakerEmbeddingService: SpeakerEmbeddingService
+    private val speakerEmbeddingService: SpeakerEmbeddingService,
+    private val kioskModeManager: KioskModeManager
 ) : ViewModel() {
 
     private val _hasHfToken = MutableStateFlow(credentialsStore.hasHuggingFaceToken())
@@ -246,6 +248,10 @@ class AiBenchmarkViewModel @Inject constructor(
     }
 
     fun importModelFile(slot: ModelSlotSpec, uri: Uri) {
+        if (!kioskModeManager.canLaunchExternalIntent()) {
+            _notice.value = "Model import is disabled outside admin maintenance mode."
+            return
+        }
         if (_isImporting.value) return
         viewModelScope.launch(Dispatchers.IO) {
             _isImporting.value = true
@@ -375,6 +381,10 @@ class AiBenchmarkViewModel @Inject constructor(
     }
 
     fun deleteModel(status: LocalModelStatus) {
+        if (!kioskModeManager.canPerformDestructiveAction()) {
+            _notice.value = "Model deletion is disabled in kiosk mode. Enter admin maintenance to manage models."
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             when (status.spec.category) {
                 ModelCategory.LLM -> if (llmEngine.activeModelId().equals(status.spec.id, ignoreCase = true)) llmEngine.unload()
@@ -394,6 +404,10 @@ class AiBenchmarkViewModel @Inject constructor(
     }
 
     fun downloadModel(modelId: String, customUrl: String? = null, forceRedownload: Boolean = false) {
+        if (!kioskModeManager.canDownloadModels()) {
+            _notice.value = "Model downloads are disabled outside admin maintenance mode."
+            return
+        }
         downloadManager.enqueueDownload(modelId, customUrlOverride = customUrl, forceRedownload = forceRedownload)
             .onSuccess { msg -> _notice.value = msg }
             .onFailure { err -> _notice.value = "Download error: ${err.message}" }

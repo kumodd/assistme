@@ -16,6 +16,7 @@ import com.personalai.primary.ai.contracts.EmbeddingBackendId
 import com.personalai.primary.asr.AsrLanguageMode
 import com.personalai.primary.audio.AudioRetentionPolicy
 import com.personalai.primary.memory.LlmProviderType
+import com.personalai.primary.security.EncryptedBriefStore
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -74,7 +75,8 @@ data class PrimaryAppSettings(
 
 @Singleton
 class PrimarySettingsRepository @Inject constructor(
-    @ApplicationContext private val context: Context
+    @ApplicationContext private val context: Context,
+    private val encryptedBriefStore: EncryptedBriefStore
 ) {
     private object Keys {
         val APP_DEVICE_ROLE = stringPreferencesKey("app_device_role")
@@ -140,7 +142,8 @@ class PrimarySettingsRepository @Inject constructor(
             autoTranscribeSynced = prefs[Keys.AUTO_TRANSCRIBE] ?: true,
             autoExtractMemory = prefs[Keys.AUTO_EXTRACT_MEMORY] ?: true,
             lastSyncedSequence = prefs[Keys.LAST_SYNCED_SEQ] ?: 0L,
-            cachedProductivityBrief = prefs[Keys.CACHED_BRIEF_TEXT]?.takeIf { it.isNotBlank() },
+            cachedProductivityBrief = encryptedBriefStore.read()
+                ?: prefs[Keys.CACHED_BRIEF_TEXT]?.takeIf { it.isNotBlank() },
             cachedProductivityBriefAtMs = prefs[Keys.CACHED_BRIEF_AT_MS] ?: 0L,
             speakerIdentifiedThreshold = (prefs[Keys.SPEAKER_IDENTIFIED_THRESHOLD] ?: 0.72f).coerceIn(0.55f, 0.95f),
             speakerSuggestedThreshold = (prefs[Keys.SPEAKER_SUGGESTED_THRESHOLD] ?: 0.58f).coerceIn(0.40f, 0.85f),
@@ -232,12 +235,13 @@ class PrimarySettingsRepository @Inject constructor(
     }
 
     suspend fun setCachedProductivityBrief(brief: String?) {
+        encryptedBriefStore.write(brief)
         context.primaryDataStore.edit { prefs ->
+            // Always scrub legacy plaintext brief text from Preferences DataStore.
+            prefs.remove(Keys.CACHED_BRIEF_TEXT)
             if (brief.isNullOrBlank()) {
-                prefs.remove(Keys.CACHED_BRIEF_TEXT)
                 prefs.remove(Keys.CACHED_BRIEF_AT_MS)
             } else {
-                prefs[Keys.CACHED_BRIEF_TEXT] = brief.trim()
                 prefs[Keys.CACHED_BRIEF_AT_MS] = System.currentTimeMillis()
             }
         }

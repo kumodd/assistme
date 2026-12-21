@@ -59,8 +59,14 @@ class MemorySearchEngine @Inject constructor(
 
     private val timeFormatter = SimpleDateFormat("MMM dd HH:mm", Locale.getDefault())
 
-    // In-memory vector cache keyed by (ownerType, ownerId) for the active embedding modelId.
-    private val vectorCache = ConcurrentHashMap<Pair<EmbeddingOwnerType, String>, FloatArray>()
+    // Bounded LRU vector cache keyed by (ownerType, ownerId) for the active embedding modelId.
+    private val vectorCache = java.util.Collections.synchronizedMap(
+        object : java.util.LinkedHashMap<Pair<EmbeddingOwnerType, String>, FloatArray>(256, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<Pair<EmbeddingOwnerType, String>, FloatArray>?
+            ): Boolean = size > MAX_VECTOR_CACHE_ENTRIES
+        }
+    )
     @Volatile
     private var cachedModelId: String? = null
 
@@ -643,5 +649,9 @@ class MemorySearchEngine @Inject constructor(
         val asciiTokens = tokens.filter { it.all { ch -> ch in 'a'..'z' || ch in '0'..'9' } }.take(5)
         if (asciiTokens.isEmpty()) return ""
         return asciiTokens.joinToString(" OR ") { "$it*" }
+    }
+
+    companion object {
+        const val MAX_VECTOR_CACHE_ENTRIES = 2_500
     }
 }

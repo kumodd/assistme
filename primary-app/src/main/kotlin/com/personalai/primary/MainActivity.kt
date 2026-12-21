@@ -326,6 +326,7 @@ class MainActivity : FragmentActivity() {
 
     companion object {
         const val EXTRA_ARM_SOVEREIGN_MIC = "com.personalai.primary.EXTRA_ARM_SOVEREIGN_MIC"
+        const val EXTRA_ARM_SOVEREIGN_MIC_TOKEN = "com.personalai.primary.EXTRA_ARM_SOVEREIGN_MIC_TOKEN"
         const val EXTRA_VAULT_LOCK_ENABLED = "com.personalai.primary.EXTRA_VAULT_LOCK_ENABLED"
     }
 }

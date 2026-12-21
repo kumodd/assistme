@@ -405,6 +405,10 @@ class SovereignL2capServer @Inject constructor(
         return gzipBytes
     }
 
+    fun clearPayloadCache() = synchronized(lock) {
+        fallbackCache.clear()
+    }
+
     fun closeChannel(companionKey: String? = null) {
         val toClose: List<CompanionChannelSlot> = synchronized(lock) {
             if (companionKey != null) {

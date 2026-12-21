@@ -269,7 +269,9 @@ fun SovereignVaultShell(
     onBookmarkActiveMoment: () -> Unit = {},
     onInstallAiRuntime: () -> Unit = {},
     onCancelAiRuntimeInstall: () -> Unit = {},
-    onConfirmAiRuntimeInstall: (android.app.Activity?, androidx.activity.result.ActivityResultLauncher<androidx.activity.result.IntentSenderRequest>) -> Unit = { _, _ -> }
+    onConfirmAiRuntimeInstall: (android.app.Activity?, androidx.activity.result.ActivityResultLauncher<androidx.activity.result.IntentSenderRequest>) -> Unit = { _, _ -> },
+    kioskRestrictions: KioskRestrictions = KioskRestrictions.standaloneDefaults(),
+    onAdminGestureTap: () -> Unit = {}
 ) {
     PrimaryTheme {
         var selectedTab by rememberSaveable { mutableIntStateOf(TAB_HOME) }
@@ -672,7 +674,9 @@ fun SovereignVaultShell(
                         onStartRemoteBleHost = onStartRemoteBleHost,
                         onStopRemoteBleHost = onStopRemoteBleHost,
                         onSetBlePairingWindow = onSetBlePairingWindow,
-                        onUnpairRemotePrimary = onUnpairRemotePrimary
+                        onUnpairRemotePrimary = onUnpairRemotePrimary,
+                        kioskRestrictions = kioskRestrictions,
+                        onAdminGestureTap = onAdminGestureTap
                     )
                 }
             }
@@ -3236,7 +3240,9 @@ private fun SovereignSettingsTab(
     onStartRemoteBleHost: () -> Unit,
     onStopRemoteBleHost: () -> Unit,
     onSetBlePairingWindow: (Boolean) -> Unit,
-    onUnpairRemotePrimary: () -> Unit
+    onUnpairRemotePrimary: () -> Unit,
+    kioskRestrictions: KioskRestrictions = KioskRestrictions.standaloneDefaults(),
+    onAdminGestureTap: () -> Unit = {}
 ) {
     val sv = uiState.sovereignSettings
     val pri = uiState.primarySettings

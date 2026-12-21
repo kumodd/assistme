@@ -22,6 +22,7 @@ import com.personalai.primary.ai.runtime.DeviceTierManager
 import com.personalai.primary.ai.runtime.DynamicAiRuntimeManager
 import com.personalai.primary.ai.runtime.RuntimeResidencySnapshot
 import com.personalai.primary.data.prefs.PrimarySettingsRepository
+import com.personalai.primary.kiosk.KioskModeManager
 import com.personalai.primary.security.PrimaryCredentialsStore
 import com.personalai.primary.speaker.SpeakerEmbeddingService
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -80,7 +81,8 @@ class AiBenchmarkViewModel @Inject constructor(
     private val llmEngine: LlmEngine,
     private val embeddingEngine: EmbeddingEngine,
     private val speakerEmbeddingService: SpeakerEmbeddingService,
-    private val aiRuntimeManager: DynamicAiRuntimeManager
+    private val aiRuntimeManager: DynamicAiRuntimeManager,
+    private val kioskModeManager: KioskModeManager
 ) : ViewModel() {
 
     private val _hasHfToken = MutableStateFlow(credentialsStore.hasHuggingFaceToken())

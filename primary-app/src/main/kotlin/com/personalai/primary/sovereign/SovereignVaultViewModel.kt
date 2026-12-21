@@ -193,7 +193,8 @@ class SovereignVaultViewModel @Inject constructor(
     private val bleHostManager: SovereignBleHostManager,
     private val syncExporter: SovereignVaultSyncExporter,
     private val sessionManager: AndroidRecordingSessionManager,
-    private val sessionBookmarkDao: SessionBookmarkDao
+    private val sessionBookmarkDao: SessionBookmarkDao,
+    private val kioskModeManager: KioskModeManager
 ) : ViewModel() {
 
     val kioskRestrictions: StateFlow<KioskRestrictions> = kioskModeManager.restrictions

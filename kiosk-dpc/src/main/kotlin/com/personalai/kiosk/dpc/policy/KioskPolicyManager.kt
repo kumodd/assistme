@@ -229,7 +229,7 @@ class KioskPolicyManager(
     }
 
     fun enterMaintenanceMode(
-        sunboPackage: String,
+        sunboPackage: String?,
         allowModelDownloads: Boolean = false,
         allowDestructiveActions: Boolean = false,
         allowExternalIntents: Boolean = false,
@@ -241,19 +241,24 @@ class KioskPolicyManager(
         }
         return runCatching {
             prefs.edit().putBoolean(KEY_MAINTENANCE_MODE, true).apply()
-            // Relax screen capture only? Keep secure unless admin explicitly disables in Sunbo base config.
-            // Relax ADB/USB restrictions during authenticated maintenance so bench staging/model push works.
+            // Relax ADB/USB/safe-boot/factory-reset restrictions during authenticated maintenance.
             KioskPolicyPlanner.allManagedUserRestrictionKeys().forEach { key ->
                 runCatching { manager.clearUserRestriction(admin, key) }
             }
-            val overlay = KioskManagedConfig.maintenanceOverlay(
-                base = managedConfigManager.getDesiredBaseConfig(),
-                allowModelDownloads = allowModelDownloads,
-                allowDestructiveActions = allowDestructiveActions,
-                allowExternalIntents = allowExternalIntents,
-                allowRoleSwitch = allowRoleSwitch
-            )
-            managedConfigManager.pushToSunbo(sunboPackage, overlay).getOrThrow()
+            // Truly release kiosk lockdown so admin can open Android Settings, Wi-Fi, Developer Options, and launcher.
+            runCatching { manager.clearPackagePersistentPreferredActivities(admin, context.packageName) }
+            runCatching { manager.setLockTaskPackages(admin, emptyArray()) }
+
+            if (!sunboPackage.isNullOrBlank()) {
+                val overlay = KioskManagedConfig.maintenanceOverlay(
+                    base = managedConfigManager.getDesiredBaseConfig(),
+                    allowModelDownloads = allowModelDownloads,
+                    allowDestructiveActions = allowDestructiveActions,
+                    allowExternalIntents = allowExternalIntents,
+                    allowRoleSwitch = allowRoleSwitch
+                )
+                managedConfigManager.pushToSunbo(sunboPackage, overlay).getOrThrow()
+            }
         }
     }
 

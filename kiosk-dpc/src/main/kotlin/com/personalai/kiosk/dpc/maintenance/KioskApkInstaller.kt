@@ -27,8 +27,13 @@ import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
 
+enum class ApkInstallTarget(val displayName: String) {
+    SUNBO_VAULT("Sunbo Vault"),
+    KIOSK_DPC("Kiosk DPC")
+}
+
 /**
- * Pure JVM URL & checksum validator for administrator-configured Sunbo Vault APK links.
+ * Pure JVM URL & checksum validator for administrator-configured direct APK links.
  */
 object ApkUrlValidator {
     private val blockedHosts = setOf("127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0")
@@ -62,43 +67,51 @@ object ApkUrlValidator {
 }
 
 /**
- * Pure JVM allowlist ensuring the DPC installer only installs or updates Sunbo Android Vault.
+ * Pure JVM allowlist ensuring the DPC installer only installs or updates allowed packages.
  */
 object ApkPackageAllowlist {
     val SUNBO_PACKAGES: Set<String> = setOf(
         KioskDeviceCapabilities.SUNBO_RELEASE_PACKAGE,
         KioskDeviceCapabilities.SUNBO_DEBUG_PACKAGE
     )
+    val DPC_PACKAGES: Set<String> = setOf("com.personalai.kiosk.dpc")
 
-    fun isAllowed(packageName: String?): Boolean =
-        packageName != null && packageName in SUNBO_PACKAGES
+    fun allowedFor(target: ApkInstallTarget): Set<String> = when (target) {
+        ApkInstallTarget.SUNBO_VAULT -> SUNBO_PACKAGES
+        ApkInstallTarget.KIOSK_DPC -> DPC_PACKAGES
+    }
+
+    fun isAllowed(
+        packageName: String?,
+        target: ApkInstallTarget = ApkInstallTarget.SUNBO_VAULT
+    ): Boolean = packageName != null && packageName in allowedFor(target)
 }
 
 sealed interface ApkInstallState {
     data object Idle : ApkInstallState
-    data class Downloading(val bytesRead: Long, val totalBytes: Long) : ApkInstallState
-    data object Verifying : ApkInstallState
-    data object Installing : ApkInstallState
-    data class Succeeded(val packageName: String, val sha256: String) : ApkInstallState
-    data class Failed(val message: String) : ApkInstallState
+    data class Downloading(val target: ApkInstallTarget, val bytesRead: Long, val totalBytes: Long) : ApkInstallState
+    data class Verifying(val target: ApkInstallTarget) : ApkInstallState
+    data class Installing(val target: ApkInstallTarget) : ApkInstallState
+    data class Succeeded(val target: ApkInstallTarget, val packageName: String, val sha256: String) : ApkInstallState
+    data class Failed(val target: ApkInstallTarget, val message: String) : ApkInstallState
 }
 
 /**
  * Downloads, verifies (HTTPS-only, non-HTML, optional SHA-256, package allowlist), and silently
- * installs or updates Sunbo Android Vault using Android's Device Owner [PackageInstaller] API.
- * In-place updates preserve Sunbo's SQLCipher DB, Keystore keys, audio, and BLE pairing credentials.
+ * installs or updates either Sunbo Android Vault or Kiosk DPC using Device Owner [PackageInstaller].
  */
 class KioskApkInstaller(private val context: Context) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var activeJob: Job? = null
     @Volatile
+    private var pendingTarget: ApkInstallTarget = ApkInstallTarget.SUNBO_VAULT
+    @Volatile
     private var pendingSha256: String = ""
     @Volatile
     private var pendingPackageName: String = ""
 
     private val prefs by lazy {
-        // Stores only non-secret HTTPS URL and optional expected SHA-256 checksum.
         context.createDeviceProtectedStorageContext()
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
@@ -106,26 +119,32 @@ class KioskApkInstaller(private val context: Context) {
     private val _state = MutableStateFlow<ApkInstallState>(ApkInstallState.Idle)
     val state: StateFlow<ApkInstallState> = _state.asStateFlow()
 
-    fun getConfiguredUrl(): String =
-        prefs.getString(KEY_APK_URL, DEFAULT_SUNBO_APK_URL) ?: DEFAULT_SUNBO_APK_URL
+    fun getConfiguredUrl(target: ApkInstallTarget = ApkInstallTarget.SUNBO_VAULT): String = when (target) {
+        ApkInstallTarget.SUNBO_VAULT -> prefs.getString(KEY_APK_URL, DEFAULT_SUNBO_APK_URL) ?: DEFAULT_SUNBO_APK_URL
+        ApkInstallTarget.KIOSK_DPC -> prefs.getString(KEY_DPC_APK_URL, DEFAULT_DPC_APK_URL) ?: DEFAULT_DPC_APK_URL
+    }
 
-    fun getConfiguredSha256(): String =
-        prefs.getString(KEY_APK_SHA256, "").orEmpty()
+    fun getConfiguredSha256(target: ApkInstallTarget = ApkInstallTarget.SUNBO_VAULT): String = when (target) {
+        ApkInstallTarget.SUNBO_VAULT -> prefs.getString(KEY_APK_SHA256, "").orEmpty()
+        ApkInstallTarget.KIOSK_DPC -> prefs.getString(KEY_DPC_APK_SHA256, "").orEmpty()
+    }
 
-    fun saveConfig(url: String, optionalSha256: String): Result<Unit> {
+    fun saveConfig(
+        url: String,
+        optionalSha256: String,
+        target: ApkInstallTarget = ApkInstallTarget.SUNBO_VAULT
+    ): Result<Unit> {
         ApkUrlValidator.validateHttpsUrl(url).onFailure { return Result.failure(it) }
         val normalizedSha = ApkUrlValidator.normalizeOptionalSha256(optionalSha256)
             .getOrElse { return Result.failure(it) }
+        val (urlKey, shaKey) = keysFor(target)
         prefs.edit()
-            .putString(KEY_APK_URL, url.trim())
-            .putString(KEY_APK_SHA256, normalizedSha.orEmpty())
+            .putString(urlKey, url.trim())
+            .putString(shaKey, normalizedSha.orEmpty())
             .apply()
         return Result.success(Unit)
     }
 
-    /**
-     * Reads optional initial install link metadata passed inside QR `PROVISIONING_ADMIN_EXTRAS_BUNDLE`.
-     */
     fun applyProvisioningExtras(extras: PersistableBundle?) {
         if (extras == null) return
         val url = extras.getString(EXTRA_KEY_SUNBO_APK_URL)?.trim().orEmpty()
@@ -137,35 +156,45 @@ class KioskApkInstaller(private val context: Context) {
                 .putString(KEY_APK_SHA256, normalizedSha)
                 .apply()
         }
+        val dpcUrl = extras.getString(EXTRA_KEY_DPC_APK_URL)?.trim().orEmpty()
+        val dpcSha = extras.getString(EXTRA_KEY_DPC_APK_SHA256)?.trim().orEmpty()
+        if (dpcUrl.isNotEmpty() && ApkUrlValidator.validateHttpsUrl(dpcUrl).isSuccess) {
+            val normalizedSha = ApkUrlValidator.normalizeOptionalSha256(dpcSha).getOrNull().orEmpty()
+            prefs.edit()
+                .putString(KEY_DPC_APK_URL, dpcUrl)
+                .putString(KEY_DPC_APK_SHA256, normalizedSha)
+                .apply()
+        }
     }
 
     fun startDownloadAndInstall(
         urlOverride: String? = null,
-        expectedSha256Override: String? = null
+        expectedSha256Override: String? = null,
+        target: ApkInstallTarget = ApkInstallTarget.SUNBO_VAULT
     ) {
         if (activeJob?.isActive == true) return
         val app = context.applicationContext as? KioskDpcApp
         if (app != null && !app.policyManager.isDeviceOwner()) {
-            _state.value = ApkInstallState.Failed("Device Owner is required for silent APK installation.")
+            _state.value = ApkInstallState.Failed(target, "Device Owner is required for silent APK installation.")
             return
         }
 
-        val targetUrl = (urlOverride ?: getConfiguredUrl()).trim()
-        val targetShaRaw = expectedSha256Override ?: getConfiguredSha256()
+        val targetUrl = (urlOverride ?: getConfiguredUrl(target)).trim()
+        val targetShaRaw = expectedSha256Override ?: getConfiguredSha256(target)
 
         activeJob = scope.launch {
-            val tempApk = File(context.cacheDir, TEMP_APK_NAME)
+            val tempApk = File(context.cacheDir, if (target == ApkInstallTarget.KIOSK_DPC) TEMP_DPC_APK_NAME else TEMP_APK_NAME)
             try {
                 val validatedUrl = ApkUrlValidator.validateHttpsUrl(targetUrl).getOrThrow()
                 val expectedSha = ApkUrlValidator.normalizeOptionalSha256(targetShaRaw).getOrThrow()
 
-                saveConfig(targetUrl, expectedSha.orEmpty())
-                app?.diagnosticsManager?.recordSafeEvent("APK_INSTALL_START", "host=${validatedUrl.host}")
+                saveConfig(targetUrl, expectedSha.orEmpty(), target)
+                app?.diagnosticsManager?.recordSafeEvent("APK_INSTALL_START", "target=${target.name} host=${validatedUrl.host}")
 
-                _state.value = ApkInstallState.Downloading(0L, -1L)
-                val computedSha = downloadHttpsFollowingRedirects(validatedUrl, tempApk)
+                _state.value = ApkInstallState.Downloading(target, 0L, -1L)
+                val computedSha = downloadHttpsFollowingRedirects(target, validatedUrl, tempApk)
 
-                _state.value = ApkInstallState.Verifying
+                _state.value = ApkInstallState.Verifying(target)
                 if (expectedSha != null && !computedSha.equals(expectedSha, ignoreCase = true)) {
                     throw SecurityException("SHA-256 mismatch: expected ${expectedSha.take(12)}…, got ${computedSha.take(12)}…")
                 }
@@ -181,20 +210,21 @@ class KioskApkInstaller(private val context: Context) {
                 } ?: throw IllegalArgumentException("Downloaded file is not a valid Android APK.")
 
                 val archivePkg = archiveInfo.packageName
-                if (!ApkPackageAllowlist.isAllowed(archivePkg)) {
+                if (!ApkPackageAllowlist.isAllowed(archivePkg, target)) {
                     throw SecurityException(
-                        "Rejected APK package '$archivePkg'. Allowed: ${ApkPackageAllowlist.SUNBO_PACKAGES.joinToString()}."
+                        "Rejected APK package '$archivePkg' for ${target.displayName}. Allowed: ${ApkPackageAllowlist.allowedFor(target).joinToString()}."
                     )
                 }
 
+                pendingTarget = target
                 pendingSha256 = computedSha
                 pendingPackageName = archivePkg
-                _state.value = ApkInstallState.Installing
-                commitSilentInstall(tempApk, archivePkg)
+                _state.value = ApkInstallState.Installing(target)
+                commitSilentInstall(tempApk, archivePkg, target)
             } catch (t: Throwable) {
-                Log.w(TAG, "Sunbo APK install/update failed: ${t.message}")
-                app?.diagnosticsManager?.recordSafeEvent("APK_INSTALL_FAIL", t.message.orEmpty().take(120))
-                _state.value = ApkInstallState.Failed(t.message ?: "APK installation failed.")
+                Log.w(TAG, "${target.displayName} APK install/update failed: ${t.message}")
+                app?.diagnosticsManager?.recordSafeEvent("APK_INSTALL_FAIL", "target=${target.name} ${t.message.orEmpty().take(100)}")
+                _state.value = ApkInstallState.Failed(target, t.message ?: "APK installation failed.")
             } finally {
                 if (tempApk.exists()) tempApk.delete()
             }
@@ -203,31 +233,47 @@ class KioskApkInstaller(private val context: Context) {
 
     internal fun onInstallCallbackResult(status: Int, message: String?, packageName: String?) {
         val app = context.applicationContext as? KioskDpcApp
+        val target = pendingTarget
         val resolvedPkg = packageName?.takeIf { it.isNotBlank() } ?: pendingPackageName
         if (status == PackageInstaller.STATUS_SUCCESS) {
-            app?.recoveryManager?.resetAfterAdminIntervention()
-            if (resolvedPkg.isNotBlank()) {
-                app?.policyManager?.provisionRuntimePermissions(resolvedPkg)
-                if (app?.policyManager?.isMaintenanceMode() == false) {
-                    app.policyManager.applyProductionKioskPolicies(
-                        sunboPackage = resolvedPkg,
-                        pinConfigured = app.adminManager.isPinConfigured()
-                    )
+            if (target == ApkInstallTarget.SUNBO_VAULT) {
+                app?.recoveryManager?.resetAfterAdminIntervention()
+                if (resolvedPkg.isNotBlank()) {
+                    app?.policyManager?.provisionRuntimePermissions(resolvedPkg)
+                    if (app?.policyManager?.isMaintenanceMode() == false) {
+                        app.policyManager.applyProductionKioskPolicies(
+                            sunboPackage = resolvedPkg,
+                            pinConfigured = app.adminManager.isPinConfigured()
+                        )
+                    }
                 }
             }
-            app?.diagnosticsManager?.recordSafeEvent("APK_INSTALL_OK", "pkg=$resolvedPkg")
+            app?.diagnosticsManager?.recordSafeEvent("APK_INSTALL_OK", "target=${target.name} pkg=$resolvedPkg")
             _state.value = ApkInstallState.Succeeded(
-                packageName = resolvedPkg.ifBlank { KioskDeviceCapabilities.SUNBO_RELEASE_PACKAGE },
+                target = target,
+                packageName = resolvedPkg.ifBlank {
+                    if (target == ApkInstallTarget.KIOSK_DPC) "com.personalai.kiosk.dpc"
+                    else KioskDeviceCapabilities.SUNBO_RELEASE_PACKAGE
+                },
                 sha256 = pendingSha256
             )
         } else {
             val errMsg = message?.takeIf { it.isNotBlank() } ?: "PackageInstaller status=$status"
-            app?.diagnosticsManager?.recordSafeEvent("APK_INSTALL_FAIL", errMsg)
-            _state.value = ApkInstallState.Failed(errMsg)
+            app?.diagnosticsManager?.recordSafeEvent("APK_INSTALL_FAIL", "target=${target.name} $errMsg")
+            _state.value = ApkInstallState.Failed(target, errMsg)
         }
     }
 
-    private fun downloadHttpsFollowingRedirects(startUrl: URL, destFile: File): String {
+    private fun keysFor(target: ApkInstallTarget): Pair<String, String> = when (target) {
+        ApkInstallTarget.SUNBO_VAULT -> KEY_APK_URL to KEY_APK_SHA256
+        ApkInstallTarget.KIOSK_DPC -> KEY_DPC_APK_URL to KEY_DPC_APK_SHA256
+    }
+
+    private fun downloadHttpsFollowingRedirects(
+        target: ApkInstallTarget,
+        startUrl: URL,
+        destFile: File
+    ): String {
         var currentUrl = startUrl
         repeat(MAX_REDIRECTS) {
             val conn = (currentUrl.openConnection() as HttpURLConnection).apply {
@@ -270,7 +316,7 @@ class KioskApkInstaller(private val context: Context) {
                             bytesRead += n
                             if (bytesRead - lastEmitBytes >= 256 * 1024L || (totalBytes > 0 && bytesRead == totalBytes)) {
                                 lastEmitBytes = bytesRead
-                                _state.value = ApkInstallState.Downloading(bytesRead, totalBytes)
+                                _state.value = ApkInstallState.Downloading(target, bytesRead, totalBytes)
                             }
                         }
                     }
@@ -283,7 +329,7 @@ class KioskApkInstaller(private val context: Context) {
         throw IllegalStateException("Too many redirects while downloading APK.")
     }
 
-    private fun commitSilentInstall(apkFile: File, expectedPackage: String) {
+    private fun commitSilentInstall(apkFile: File, expectedPackage: String, target: ApkInstallTarget) {
         val installer = context.packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
             setAppPackageName(expectedPackage)
@@ -292,8 +338,9 @@ class KioskApkInstaller(private val context: Context) {
         val sessionId = installer.createSession(params)
         val session = installer.openSession(sessionId)
         try {
+            val splitName = if (target == ApkInstallTarget.KIOSK_DPC) "kiosk_dpc_base.apk" else "sunbo_vault_base.apk"
             FileInputStream(apkFile).use { input ->
-                session.openWrite("sunbo_vault_base.apk", 0L, apkFile.length()).use { output ->
+                session.openWrite(splitName, 0L, apkFile.length()).use { output ->
                     input.copyTo(output, bufferSize = 32 * 1024)
                     session.fsync(output)
                 }
@@ -321,15 +368,22 @@ class KioskApkInstaller(private val context: Context) {
         private const val PREFS_NAME = "kiosk_apk_installer_prefs"
         private const val KEY_APK_URL = "sunbo_apk_url"
         private const val KEY_APK_SHA256 = "sunbo_apk_sha256"
+        private const val KEY_DPC_APK_URL = "kiosk_dpc_apk_url"
+        private const val KEY_DPC_APK_SHA256 = "kiosk_dpc_apk_sha256"
         private const val TEMP_APK_NAME = "sunbo_vault_pending.apk"
+        private const val TEMP_DPC_APK_NAME = "kiosk_dpc_pending.apk"
         private const val MAX_REDIRECTS = 6
 
         const val ACTION_INSTALL_RESULT = "com.personalai.kiosk.dpc.ACTION_SUNBO_INSTALL_RESULT"
         const val EXTRA_KEY_SUNBO_APK_URL = "sunbo_apk_url"
         const val EXTRA_KEY_SUNBO_APK_SHA256 = "sunbo_apk_sha256"
+        const val EXTRA_KEY_DPC_APK_URL = "kiosk_dpc_apk_url"
+        const val EXTRA_KEY_DPC_APK_SHA256 = "kiosk_dpc_apk_sha256"
 
         const val DEFAULT_SUNBO_APK_URL =
             "https://github.com/kumodd/assistme/releases/download/sunbo-vault-latest/primary-app-debug.apk"
+        const val DEFAULT_DPC_APK_URL =
+            "https://github.com/kumodd/assistme/releases/download/kiosk-dpc-v1.0.0-debug/kiosk-dpc-debug.apk"
     }
 }
 

@@ -73,6 +73,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.personalai.kiosk.dpc.BuildConfig
 import com.personalai.kiosk.dpc.KioskDpcApp
 import com.personalai.kiosk.dpc.policy.KioskPolicyProfile
 import com.personalai.kiosk.dpc.policy.RebootSecurityMode
@@ -131,7 +132,19 @@ class KioskAdminActivity : ComponentActivity() {
                                 cm?.setPrimaryClip(ClipData.newPlainText(label, text))
                             },
                             onOpenSystemNetworkSettings = {
+                                val pkg = app.appLauncher.resolveInstalledSunboPackage()
+                                app.policyManager.enterMaintenanceMode(sunboPackage = pkg)
+                                runCatching { stopLockTask() }
                                 runCatching { startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }
+                            },
+                            onOpenSystemSettings = {
+                                val pkg = app.appLauncher.resolveInstalledSunboPackage()
+                                app.policyManager.enterMaintenanceMode(sunboPackage = pkg)
+                                runCatching { stopLockTask() }
+                                runCatching { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+                            },
+                            onStopLockTask = {
+                                runCatching { stopLockTask() }
                             },
                             onExitToKiosk = {
                                 val pkg = app.appLauncher.resolveInstalledSunboPackage()
@@ -367,6 +380,8 @@ private fun AdminMaintenanceConsole(
     app: KioskDpcApp,
     onCopyText: (String, String) -> Unit,
     onOpenSystemNetworkSettings: () -> Unit,
+    onOpenSystemSettings: () -> Unit,
+    onStopLockTask: () -> Unit,
     onExitToKiosk: () -> Unit,
     onLockConsole: () -> Unit
 ) {
@@ -570,6 +585,16 @@ private fun AdminMaintenanceConsole(
                         }
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(
+                                onClick = onOpenSystemSettings,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Settings")
+                            }
+                        }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
                                 onClick = onOpenSystemNetworkSettings,
                                 modifier = Modifier.weight(1f)
                             ) {
@@ -596,28 +621,29 @@ private fun AdminMaintenanceConsole(
                             label = "Maintenance Mode",
                             checked = maintenance,
                             onCheckedChange = { enable ->
-                                val pkg = sunboPkg
-                                if (pkg == null) {
-                                    notice = "Install Sunbo Vault first."
-                                    return@ToggleRow
-                                }
                                 if (enable) {
                                     app.policyManager.enterMaintenanceMode(
-                                        sunboPackage = pkg,
+                                        sunboPackage = sunboPkg,
                                         allowModelDownloads = false,
                                         allowDestructiveActions = false,
                                         allowExternalIntents = false
                                     ).onSuccess {
+                                        onStopLockTask()
                                         app.diagnosticsManager.recordSafeEvent("MAINTENANCE_ENTER", "admin_toggle")
-                                        notice = "Maintenance enabled."
+                                        notice = "Maintenance enabled. Lock Task released."
                                     }.onFailure { notice = it.message }
                                 } else {
-                                    app.policyManager.exitMaintenanceModeAndRestoreKiosk(
-                                        sunboPackage = pkg,
-                                        pinConfigured = app.adminManager.isPinConfigured()
-                                    )
-                                    app.diagnosticsManager.recordSafeEvent("MAINTENANCE_EXIT", "admin_toggle")
-                                    notice = "Kiosk policies restored."
+                                    val pkg = sunboPkg
+                                    if (pkg != null) {
+                                        app.policyManager.exitMaintenanceModeAndRestoreKiosk(
+                                            sunboPackage = pkg,
+                                            pinConfigured = app.adminManager.isPinConfigured()
+                                        )
+                                        app.diagnosticsManager.recordSafeEvent("MAINTENANCE_EXIT", "admin_toggle")
+                                        notice = "Kiosk policies restored."
+                                    } else {
+                                        notice = "Install Sunbo Vault before restoring kiosk."
+                                    }
                                 }
                                 refreshTick++
                             }
@@ -664,9 +690,21 @@ private fun AdminMaintenanceConsole(
                 }
 
                 AdminTab.UPDATES -> {
-                    SunboDirectInstallCard(
+                    ApkUpdateCard(
                         app = app,
+                        target = ApkInstallTarget.SUNBO_VAULT,
+                        title = "Sunbo Vault APK",
                         installedVersion = sunboVer,
+                        actionLabel = if (sunboVer != null) "Update Vault" else "Install Vault",
+                        onRefresh = { refreshTick++ },
+                        onNotice = { notice = it }
+                    )
+                    ApkUpdateCard(
+                        app = app,
+                        target = ApkInstallTarget.KIOSK_DPC,
+                        title = "Sunbo Kiosk DPC",
+                        installedVersion = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                        actionLabel = "Update Kiosk DPC",
                         onRefresh = { refreshTick++ },
                         onNotice = { notice = it }
                     )
@@ -870,19 +908,30 @@ private fun AdminMaintenanceConsole(
 }
 
 @Composable
-private fun SunboDirectInstallCard(
+private fun ApkUpdateCard(
     app: KioskDpcApp,
+    target: ApkInstallTarget,
+    title: String,
     installedVersion: String?,
+    actionLabel: String,
     onRefresh: () -> Unit,
     onNotice: (String) -> Unit
 ) {
     val installState by app.apkInstaller.state.collectAsState()
-    var urlInput by remember { mutableStateOf(app.apkInstaller.getConfiguredUrl()) }
-    var shaInput by remember { mutableStateOf(app.apkInstaller.getConfiguredSha256()) }
-    var showShaField by remember { mutableStateOf(shaInput.isNotBlank()) }
+    var urlInput by remember(target) { mutableStateOf(app.apkInstaller.getConfiguredUrl(target)) }
+    var shaInput by remember(target) { mutableStateOf(app.apkInstaller.getConfiguredSha256(target)) }
+    var showShaField by remember(target) { mutableStateOf(shaInput.isNotBlank()) }
     val isBusy = installState is ApkInstallState.Downloading ||
         installState is ApkInstallState.Verifying ||
         installState is ApkInstallState.Installing
+    val matchesTarget = when (val st = installState) {
+        is ApkInstallState.Downloading -> st.target == target
+        is ApkInstallState.Verifying -> st.target == target
+        is ApkInstallState.Installing -> st.target == target
+        is ApkInstallState.Succeeded -> st.target == target
+        is ApkInstallState.Failed -> st.target == target
+        ApkInstallState.Idle -> false
+    }
 
     SectionCard {
         Row(
@@ -890,7 +939,7 @@ private fun SunboDirectInstallCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Sunbo Vault APK", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = InkPrimary)
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = InkPrimary)
             StatusBadge(
                 text = if (installedVersion != null) "Installed" else "Missing",
                 fg = if (installedVersion != null) OkGreen else WarnAmber,
@@ -922,48 +971,50 @@ private fun SunboDirectInstallCard(
             )
         }
 
-        when (val st = installState) {
-            is ApkInstallState.Downloading -> {
-                val mbRead = st.bytesRead / (1024.0 * 1024.0)
-                if (st.totalBytes > 0L) {
-                    val frac = (st.bytesRead.toFloat() / st.totalBytes.toFloat()).coerceIn(0f, 1f)
-                    val mbTotal = st.totalBytes / (1024.0 * 1024.0)
-                    LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
-                    Text("${"%.1f".format(mbRead)} / ${"%.1f".format(mbTotal)} MB", style = MaterialTheme.typography.bodySmall, color = InkSecondary)
-                } else {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    Text("${"%.1f".format(mbRead)} MB", style = MaterialTheme.typography.bodySmall, color = InkSecondary)
+        if (matchesTarget) {
+            when (val st = installState) {
+                is ApkInstallState.Downloading -> {
+                    val mbRead = st.bytesRead / (1024.0 * 1024.0)
+                    if (st.totalBytes > 0L) {
+                        val frac = (st.bytesRead.toFloat() / st.totalBytes.toFloat()).coerceIn(0f, 1f)
+                        val mbTotal = st.totalBytes / (1024.0 * 1024.0)
+                        LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
+                        Text("${"%.1f".format(mbRead)} / ${"%.1f".format(mbTotal)} MB", style = MaterialTheme.typography.bodySmall, color = InkSecondary)
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        Text("${"%.1f".format(mbRead)} MB", style = MaterialTheme.typography.bodySmall, color = InkSecondary)
+                    }
                 }
+                is ApkInstallState.Verifying -> {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    Text("Verifying APK…", style = MaterialTheme.typography.bodySmall, color = InkSecondary)
+                }
+                is ApkInstallState.Installing -> {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    Text("Installing silently…", style = MaterialTheme.typography.bodySmall, color = InkSecondary)
+                }
+                is ApkInstallState.Succeeded -> {
+                    Text(
+                        "Installed ${st.packageName}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = OkGreen,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                is ApkInstallState.Failed -> {
+                    Text(st.message, style = MaterialTheme.typography.bodySmall, color = AlertRed)
+                }
+                ApkInstallState.Idle -> Unit
             }
-            ApkInstallState.Verifying -> {
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                Text("Verifying APK…", style = MaterialTheme.typography.bodySmall, color = InkSecondary)
-            }
-            ApkInstallState.Installing -> {
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                Text("Installing silently…", style = MaterialTheme.typography.bodySmall, color = InkSecondary)
-            }
-            is ApkInstallState.Succeeded -> {
-                Text(
-                    "Installed ${st.packageName}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = OkGreen,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-            is ApkInstallState.Failed -> {
-                Text(st.message, style = MaterialTheme.typography.bodySmall, color = AlertRed)
-            }
-            ApkInstallState.Idle -> Unit
         }
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 enabled = !isBusy,
                 onClick = {
-                    app.apkInstaller.saveConfig(urlInput, shaInput)
+                    app.apkInstaller.saveConfig(urlInput, shaInput, target)
                         .onSuccess {
-                            app.diagnosticsManager.recordSafeEvent("APK_URL_SAVED", "updated")
+                            app.diagnosticsManager.recordSafeEvent("APK_URL_SAVED", "target=${target.name}")
                             onNotice("Link saved.")
                         }
                         .onFailure { onNotice(it.message ?: "Invalid URL or SHA-256.") }
@@ -973,15 +1024,15 @@ private fun SunboDirectInstallCard(
             Button(
                 enabled = !isBusy,
                 onClick = {
-                    app.apkInstaller.startDownloadAndInstall(urlInput, shaInput)
+                    app.apkInstaller.startDownloadAndInstall(urlInput, shaInput, target)
                     onRefresh()
                 },
                 modifier = Modifier.weight(1.6f)
             ) {
-                Text(if (installedVersion != null) "Update Vault" else "Install Vault")
+                Text(actionLabel)
             }
         }
-        if (installState is ApkInstallState.Succeeded) {
+        if (matchesTarget && installState is ApkInstallState.Succeeded) {
             OutlinedButton(
                 onClick = onRefresh,
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = OkGreen),

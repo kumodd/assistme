@@ -1,5 +1,6 @@
 package com.personalai.kiosk.dpc
 
+import com.personalai.kiosk.dpc.maintenance.ApkInstallTarget
 import com.personalai.kiosk.dpc.maintenance.ApkPackageAllowlist
 import com.personalai.kiosk.dpc.maintenance.ApkUrlValidator
 import org.junit.Assert.assertEquals
@@ -38,10 +39,15 @@ class KioskApkInstallerTest {
     }
 
     @Test
-    fun packageAllowlistPermitsOnlySunboPackages() {
-        assertTrue(ApkPackageAllowlist.isAllowed("com.personalai.primary"))
-        assertTrue(ApkPackageAllowlist.isAllowed("com.personalai.primary.debug"))
-        assertFalse(ApkPackageAllowlist.isAllowed("com.example.malicious"))
-        assertFalse(ApkPackageAllowlist.isAllowed(null))
+    fun packageAllowlistEnforcesStrictTargetIsolation() {
+        assertTrue(ApkPackageAllowlist.isAllowed("com.personalai.primary", ApkInstallTarget.SUNBO_VAULT))
+        assertTrue(ApkPackageAllowlist.isAllowed("com.personalai.primary.debug", ApkInstallTarget.SUNBO_VAULT))
+        assertFalse(ApkPackageAllowlist.isAllowed("com.personalai.kiosk.dpc", ApkInstallTarget.SUNBO_VAULT))
+        assertFalse(ApkPackageAllowlist.isAllowed("com.example.malicious", ApkInstallTarget.SUNBO_VAULT))
+        assertFalse(ApkPackageAllowlist.isAllowed(null, ApkInstallTarget.SUNBO_VAULT))
+
+        assertTrue(ApkPackageAllowlist.isAllowed("com.personalai.kiosk.dpc", ApkInstallTarget.KIOSK_DPC))
+        assertFalse(ApkPackageAllowlist.isAllowed("com.personalai.primary", ApkInstallTarget.KIOSK_DPC))
+        assertFalse(ApkPackageAllowlist.isAllowed("com.example.malicious", ApkInstallTarget.KIOSK_DPC))
     }
 }

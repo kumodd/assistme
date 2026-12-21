@@ -159,9 +159,41 @@ fun PrivacySecurityScreen(
                 }
             }
 
-            // 2. Biometric & PIN App Lock
+            // 2. Biometric & PIN App Lock (Feature-Flagged)
             item {
+                val lockCtx = androidx.compose.ui.platform.LocalContext.current
+                var lockFlagEnforced by remember {
+                    mutableStateOf(com.personalai.primary.security.BiometricAppLockManager.isLockEnforced(lockCtx))
+                }
                 MindSurfaceCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("App Lock Feature Flag", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = SecondMindColors.PrimaryInk)
+                            Text(
+                                if (lockFlagEnforced) {
+                                    "Enforced: biometric/PIN prompts are active for Vault access."
+                                } else {
+                                    "Disabled by default for fast access & testing. Toggle on anytime without code changes."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (lockFlagEnforced) SecondMindColors.EmeraldPrivacy else SecondMindColors.AmberHighlight
+                            )
+                        }
+                        Switch(
+                            checked = lockFlagEnforced,
+                            onCheckedChange = { enabled ->
+                                com.personalai.primary.security.BiometricAppLockManager.setLockFeatureFlag(lockCtx, enabled)
+                                lockFlagEnforced = enabled
+                            }
+                        )
+                    }
+
+                    androidx.compose.material3.HorizontalDivider(color = SecondMindColors.HairlineBorder)
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -181,11 +213,12 @@ fun PrivacySecurityScreen(
                         }
                         Switch(
                             checked = uiState.appLockEnabled,
+                            enabled = lockFlagEnforced,
                             onCheckedChange = viewModel::setAppLockEnabled
                         )
                     }
 
-                    if (uiState.appLockEnabled) {
+                    if (lockFlagEnforced && uiState.appLockEnabled) {
                         Text("Relock after background", style = MaterialTheme.typography.labelMedium, color = SecondMindColors.MutedText)
                         val timeouts = listOf(0 to "Immediate", 60 to "1 min", 300 to "5 min")
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

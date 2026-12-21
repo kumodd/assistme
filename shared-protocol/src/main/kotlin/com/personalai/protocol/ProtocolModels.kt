@@ -108,7 +108,8 @@ enum class ProtocolErrorCode {
     BUSY,
     INVALID_ARGUMENT,
     UNSUPPORTED_VERSION,
-    INTERNAL_ERROR
+    INTERNAL_ERROR,
+    AUDIO_ALREADY_SHREDDED
 }
 
 @Serializable

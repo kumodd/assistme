@@ -73,5 +73,33 @@ class DueTimeParserTest {
         assertNotNull(monday)
         val monCal = Calendar.getInstance().apply { timeInMillis = monday!!.first }
         assertTrue(monCal.get(Calendar.DAY_OF_WEEK) == Calendar.MONDAY)
+
+        // Explicit ISO & month-day query parsing
+        val isoWin = DueTimeParser.parseTemporalQueryWindow("What happened on 2026-12-08?", base)
+        assertNotNull(isoWin)
+        val isoCal = Calendar.getInstance().apply { timeInMillis = isoWin!!.first }
+        assertTrue(isoCal.get(Calendar.YEAR) == 2026 && isoCal.get(Calendar.DAY_OF_MONTH) == 8)
+
+        // Calendar Mon-Sun "this week", "last week", "next week"
+        val thisWk = DueTimeParser.parseTemporalQueryWindow("List meetings this week", base)
+        assertNotNull(thisWk)
+        val wkStart = Calendar.getInstance().apply { timeInMillis = thisWk!!.first }
+        val wkEnd = Calendar.getInstance().apply { timeInMillis = thisWk!!.second }
+        assertTrue(wkStart.get(Calendar.DAY_OF_WEEK) == Calendar.MONDAY)
+        assertTrue(wkStart.get(Calendar.DAY_OF_MONTH) == 7)
+        assertTrue(wkEnd.get(Calendar.DAY_OF_WEEK) == Calendar.SUNDAY)
+        assertTrue(wkEnd.get(Calendar.DAY_OF_MONTH) == 13)
+
+        val nextWk = DueTimeParser.parseTemporalQueryWindow("What is due next week?", base)
+        assertNotNull(nextWk)
+        val nStart = Calendar.getInstance().apply { timeInMillis = nextWk!!.first }
+        assertTrue(nStart.get(Calendar.DAY_OF_MONTH) == 14)
+
+        // Future weekday vs past weekday disambiguation + 3-letter abbreviation
+        val dueFri = DueTimeParser.parseTemporalQueryWindow("What tasks are due Fri?", base)
+        assertNotNull(dueFri)
+        assertTrue("Expected due Fri to point forward from Thu Dec 10 to Fri Dec 11", dueFri!!.first > base)
+        val friCal = Calendar.getInstance().apply { timeInMillis = dueFri.first }
+        assertTrue(friCal.get(Calendar.DAY_OF_MONTH) == 11)
     }
 }

@@ -11,6 +11,7 @@ import com.personalai.primary.sovereign.SovereignVaultSyncExporter
 import com.personalai.primary.sovereign.UnifiedAudioIngestionCoordinator
 import com.personalai.protocol.CaptureModePolicy
 import com.personalai.protocol.SovereignL2capFraming
+import com.personalai.protocol.SovereignSyncTier
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -41,12 +42,32 @@ class SovereignL2capServer @Inject constructor(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Any()
 
-    private var serverSocket: BluetoothServerSocket? = null
-    private var acceptJob: Job? = null
+    private data class CompanionChannelSlot(
+        val companionKey: String,
+        val encryptionKey: ByteArray,
+        val hmacKey: ByteArray?,
+        val sessionContext: ByteArray,
+        val requireAuth: Boolean,
+        val serverSocket: BluetoothServerSocket,
+        var acceptJob: Job? = null
+    )
 
-    private var cachedPayloadKey: String? = null
-    private var cachedPayloadBytes: ByteArray? = null
+    private val companionChannels = LinkedHashMap<String, CompanionChannelSlot>()
 
+    private val fallbackCache = object : LinkedHashMap<String, ByteArray>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean = size > 8
+    }
+
+    private fun storeCachedPayload(key: String, bytes: ByteArray) {
+        fallbackCache[key] = bytes
+    }
+
+    private fun getCachedPayload(key: String): ByteArray? = fallbackCache[key]
+
+    /**
+     * Opens (or reuses) a persistent session L2CAP CoC server socket so concurrent delta sync,
+     * audio clip playback, and iPhone->Android Journal upload requests never clobber one another.
+     */
     @SuppressLint("MissingPermission")
     fun openChannelForSession(
         adapter: BluetoothAdapter,
@@ -55,110 +76,179 @@ class SovereignL2capServer @Inject constructor(
         sessionContext: ByteArray = ByteArray(0),
         requireAuth: Boolean = sessionHmacKey != null,
         precomputedDeltaKey: String? = null,
-        precomputedDeltaGzip: ByteArray? = null
+        precomputedDeltaGzip: ByteArray? = null,
+        companionKey: String = "default"
     ): Int? {
-        closeChannel()
-        if (precomputedDeltaKey != null && precomputedDeltaGzip != null) {
-            synchronized(lock) {
-                cachedPayloadKey = precomputedDeltaKey
-                cachedPayloadBytes = precomputedDeltaGzip
+        val encKeyCopy = sessionEncryptionKey.copyOf()
+        val hmacKeyCopy = sessionHmacKey?.copyOf()
+        val ctxCopy = sessionContext.copyOf()
+        var staleSlotToClose: CompanionChannelSlot? = null
+
+        synchronized(lock) {
+            if (precomputedDeltaKey != null && precomputedDeltaGzip != null) {
+                storeCachedPayload(precomputedDeltaKey, precomputedDeltaGzip)
+            }
+            val existing = companionChannels[companionKey]
+            if (existing != null) {
+                val keysChanged = !existing.encryptionKey.contentEquals(encKeyCopy) ||
+                    !(existing.hmacKey ?: ByteArray(0)).contentEquals(hmacKeyCopy ?: ByteArray(0)) ||
+                    !existing.sessionContext.contentEquals(ctxCopy) ||
+                    existing.requireAuth != requireAuth
+                if (!keysChanged && existing.acceptJob?.isActive == true) {
+                    return existing.serverSocket.psm
+                }
+                companionChannels.remove(companionKey)
+                staleSlotToClose = existing
             }
         }
+
+        staleSlotToClose?.let { stale ->
+            stale.acceptJob?.cancel()
+            runCatching { stale.serverSocket.close() }
+        }
+
         val socket = runCatching { adapter.listenUsingInsecureL2capChannel() }
             .onFailure { Log.w(TAG, "listenUsingInsecureL2capChannel failed: ${it.message}") }
             .getOrNull() ?: return null
         val psm = socket.psm
-        Log.d(TAG, "Opened Sovereign L2CAP CoC server on PSM=$psm (requireAuth=$requireAuth)")
-        synchronized(lock) {
+        val slot = CompanionChannelSlot(
+            companionKey = companionKey,
+            encryptionKey = encKeyCopy,
+            hmacKey = hmacKeyCopy,
+            sessionContext = ctxCopy,
+            requireAuth = requireAuth,
             serverSocket = socket
+        )
+        Log.d(TAG, "Opened Sovereign L2CAP CoC server on PSM=$psm for companion=$companionKey (requireAuth=$requireAuth)")
+
+        synchronized(lock) {
+            companionChannels[companionKey]?.let { raced ->
+                raced.acceptJob?.cancel()
+                runCatching { raced.serverSocket.close() }
+            }
+            companionChannels[companionKey] = slot
         }
 
-        acceptJob = scope.launch {
+        val job = scope.launch {
             try {
-                val clientSocket = socket.accept(45_000)
-                clientSocket.use { sock ->
-                    val input = sock.inputStream
-                    val output = sock.outputStream
-                    while (isActive) {
-                        val req = try {
-                            SovereignL2capFraming.readRequest(
-                                input = input,
-                                sessionHmacKey = sessionHmacKey,
-                                sessionContext = sessionContext,
-                                requireAuth = requireAuth
-                            )
-                        } catch (sec: GeneralSecurityException) {
-                            Log.w(TAG, "Rejected unauthorized L2CAP request: ${sec.message}")
-                            runCatching {
-                                SovereignL2capFraming.writeErrorStatus(
-                                    output,
-                                    SovereignL2capFraming.STATUS_UNAUTHORIZED
-                                )
-                            }
-                            break
-                        } catch (_: Throwable) {
-                            break
-                        } ?: break
-
-                        when (req) {
-                            is SovereignL2capFraming.Request.VaultDelta -> {
-                                val gzipRes = runCatching {
-                                    loadOrBuildDeltaGzip(req.sinceRevision, req.sinceTimestampMs)
-                                }
-                                if (gzipRes.isFailure) {
-                                    SovereignL2capFraming.writeErrorStatus(output, SovereignL2capFraming.STATUS_ERROR)
-                                    continue
-                                }
-                                SovereignL2capFraming.streamEncryptedPayload(
-                                    out = output,
-                                    aadContext = "sv_delta|${req.sinceRevision}",
-                                    payloadBytes = gzipRes.getOrThrow(),
-                                    resumeOffsetBytes = req.resumeOffsetBytes,
-                                    sessionEncryptionKey = sessionEncryptionKey
-                                )
-                            }
-                            is SovereignL2capFraming.Request.AudioClip -> {
-                                val wavRes = loadAudioClipWav(req.segmentId)
-                                if (wavRes.isFailure) {
-                                    val status = if (wavRes.exceptionOrNull() is NoSuchElementException) {
-                                        SovereignL2capFraming.STATUS_NOT_FOUND
-                                    } else {
-                                        SovereignL2capFraming.STATUS_ERROR
-                                    }
-                                    SovereignL2capFraming.writeErrorStatus(output, status)
-                                    continue
-                                }
-                                SovereignL2capFraming.streamEncryptedPayload(
-                                    out = output,
-                                    aadContext = "sv_audio|${req.segmentId}",
-                                    payloadBytes = wavRes.getOrThrow(),
-                                    resumeOffsetBytes = req.resumeOffsetBytes,
-                                    sessionEncryptionKey = sessionEncryptionKey
-                                )
-                            }
-                            is SovereignL2capFraming.Request.PushAudioSegment -> {
-                                handleInboundPushAudioSegment(
-                                    req = req,
-                                    input = input,
-                                    output = output,
-                                    sessionEncryptionKey = sessionEncryptionKey
-                                )
-                            }
+                while (isActive) {
+                    val clientSocket = try {
+                        socket.accept(60_000)
+                    } catch (e: Throwable) {
+                        if (!isActive || synchronized(lock) { companionChannels[companionKey] !== slot }) break
+                        val msg = e.message.orEmpty()
+                        // BluetoothServerSocket.accept(timeout) throws IOException on idle accept timeout; keep listening while socket stays open.
+                        if (msg.contains("timeout", ignoreCase = true) || msg.contains("Try again", ignoreCase = true)) {
+                            continue
                         }
+                        Log.w(TAG, "Sovereign L2CAP accept loop stopped for $companionKey: $msg")
+                        break
+                    }
+                    scope.launch {
+                        serveClientSocket(clientSocket, slot)
                     }
                 }
-            } catch (t: Throwable) {
-                Log.w(TAG, "Sovereign L2CAP session closed: ${t.message}")
             } finally {
-                closeSocketOnly()
+                synchronized(lock) {
+                    if (companionChannels[companionKey] === slot) {
+                        companionChannels.remove(companionKey)
+                    }
+                }
+                runCatching { socket.close() }
             }
         }
+        slot.acceptJob = job
         return psm
     }
 
+    private suspend fun serveClientSocket(
+        clientSocket: android.bluetooth.BluetoothSocket,
+        slot: CompanionChannelSlot
+    ) {
+        val sessionEncryptionKey = slot.encryptionKey
+        val sessionHmacKey = slot.hmacKey
+        val sessionContext = slot.sessionContext
+        val requireAuth = slot.requireAuth
+
+        try {
+            clientSocket.use { sock ->
+                val input = sock.inputStream
+                val output = sock.outputStream
+                while (kotlinx.coroutines.currentCoroutineContext().isActive) {
+                    val req = try {
+                        SovereignL2capFraming.readRequest(
+                            input = input,
+                            sessionHmacKey = sessionHmacKey,
+                            sessionContext = sessionContext,
+                            requireAuth = requireAuth
+                        )
+                    } catch (sec: GeneralSecurityException) {
+                        Log.w(TAG, "Rejected unauthorized L2CAP request: ${sec.message}")
+                        runCatching {
+                            SovereignL2capFraming.writeErrorStatus(
+                                output,
+                                SovereignL2capFraming.STATUS_UNAUTHORIZED
+                            )
+                        }
+                        break
+                    } catch (_: Throwable) {
+                        break
+                    } ?: break
+
+                    when (req) {
+                        is SovereignL2capFraming.Request.VaultDelta -> {
+                            val gzipRes = runCatching {
+                                loadOrBuildDeltaGzip(req.sinceRevision, req.sinceTimestampMs)
+                            }
+                            if (gzipRes.isFailure) {
+                                SovereignL2capFraming.writeErrorStatus(output, SovereignL2capFraming.STATUS_ERROR)
+                                continue
+                            }
+                            SovereignL2capFraming.streamEncryptedPayload(
+                                out = output,
+                                aadContext = "sv_delta|${req.sinceRevision}",
+                                payloadBytes = gzipRes.getOrThrow(),
+                                resumeOffsetBytes = req.resumeOffsetBytes,
+                                sessionEncryptionKey = sessionEncryptionKey
+                            )
+                        }
+                        is SovereignL2capFraming.Request.AudioClip -> {
+                            val wavRes = loadAudioClipWav(req.segmentId)
+                            if (wavRes.isFailure) {
+                                val status = if (wavRes.exceptionOrNull() is NoSuchElementException) {
+                                    SovereignL2capFraming.STATUS_NOT_FOUND
+                                } else {
+                                    SovereignL2capFraming.STATUS_ERROR
+                                }
+                                SovereignL2capFraming.writeErrorStatus(output, status)
+                                continue
+                            }
+                            SovereignL2capFraming.streamEncryptedPayload(
+                                out = output,
+                                aadContext = "sv_audio|${req.segmentId}",
+                                payloadBytes = wavRes.getOrThrow(),
+                                resumeOffsetBytes = req.resumeOffsetBytes,
+                                sessionEncryptionKey = sessionEncryptionKey
+                            )
+                        }
+                        is SovereignL2capFraming.Request.PushAudioSegment -> {
+                            handleInboundPushAudioSegment(
+                                req = req,
+                                input = input,
+                                output = output,
+                                sessionEncryptionKey = sessionEncryptionKey
+                            )
+                        }
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Sovereign L2CAP client stream closed: ${t.message}")
+        }
+    }
+
     fun cachePayloadForGattFallback(key: String, bytes: ByteArray) = synchronized(lock) {
-        cachedPayloadKey = key
-        cachedPayloadBytes = bytes
+        storeCachedPayload(key, bytes)
     }
 
     suspend fun readChunkForGattFallback(
@@ -167,7 +257,7 @@ class SovereignL2capServer @Inject constructor(
         maxBytes: Int
     ): Result<Triple<ByteArray, Long, Boolean>> {
         val bytes = synchronized(lock) {
-            if (cachedPayloadKey == key && cachedPayloadBytes != null) cachedPayloadBytes else null
+            getCachedPayload(key)
         } ?: if (key.startsWith("audio:")) {
             val segId = key.removePrefix("audio:")
             val res = loadAudioClipWav(segId)
@@ -188,9 +278,7 @@ class SovereignL2capServer @Inject constructor(
     suspend fun loadAudioClipWav(segmentId: String): Result<ByteArray> = runCatching {
         val key = "audio:$segmentId"
         synchronized(lock) {
-            if (cachedPayloadKey == key && cachedPayloadBytes != null) {
-                return@runCatching cachedPayloadBytes!!
-            }
+            getCachedPayload(key)?.let { return@runCatching it }
         }
         val segment = syncedContentDao.getSegment(segmentId)
             ?: throw NoSuchElementException("Segment not found on Sovereign Vault")
@@ -203,8 +291,7 @@ class SovereignL2capServer @Inject constructor(
             segmentId = segment.segmentId
         )
         synchronized(lock) {
-            cachedPayloadKey = key
-            cachedPayloadBytes = wav
+            storeCachedPayload(key, wav)
         }
         wav
     }
@@ -218,8 +305,10 @@ class SovereignL2capServer @Inject constructor(
         val meta = ingestionCoordinator.getPendingSegmentMeta(req.segmentId)
         val conv = executiveDao.getConversationSession(req.sessionId)
         val resolvedModeName = meta?.captureModeName ?: conv?.captureMode?.name
-        if (resolvedModeName != null && !CaptureModePolicy.canIphoneCapture(resolvedModeName)) {
-            Log.w(TAG, "Rejected L2CAP push for non-iPhone mode=$resolvedModeName session=${req.sessionId}")
+        val resolvedCaptureDevice = meta?.captureDeviceName ?: conv?.captureDevice
+        val resolvedSourceDevice = meta?.sourceDeviceId ?: conv?.sourceDeviceId
+        if (resolvedModeName != null && !CaptureModePolicy.canCompanionPushAudio(resolvedModeName, resolvedCaptureDevice, resolvedSourceDevice)) {
+            Log.w(TAG, "Rejected L2CAP push for disallowed mode=$resolvedModeName device=$resolvedCaptureDevice session=${req.sessionId}")
             SovereignL2capFraming.writeStatusLong(output, SovereignL2capFraming.STATUS_UNAUTHORIZED, 0L)
             return
         }
@@ -239,6 +328,11 @@ class SovereignL2capServer @Inject constructor(
         partFile.parentFile?.mkdirs()
         if (effectiveOffset == 0L && partFile.exists()) {
             audioStorage.deletePartFile(req.segmentId)
+        } else if (effectiveOffset > 0L && partFile.exists() && partFile.length() != effectiveOffset) {
+            runCatching { java.io.RandomAccessFile(partFile, "rw").use { it.setLength(effectiveOffset) } }
+                .onFailure {
+                    audioStorage.deletePartFile(req.segmentId)
+                }
         }
 
         SovereignL2capFraming.writeStatusLong(output, SovereignL2capFraming.STATUS_OK, effectiveOffset)
@@ -258,7 +352,8 @@ class SovereignL2capServer @Inject constructor(
             }
         }
         if (receiveRes.isFailure) {
-            Log.w(TAG, "L2CAP push stream failed for ${req.segmentId}: ${receiveRes.exceptionOrNull()?.message}")
+            val err = receiveRes.exceptionOrNull()
+            Log.w(TAG, "L2CAP push stream failed for ${req.segmentId}: ${err?.javaClass?.simpleName}: ${err?.message}")
             runCatching {
                 SovereignL2capFraming.writeStatusLong(output, SovereignL2capFraming.STATUS_ERROR, if (partFile.exists()) partFile.length() else 0L)
             }
@@ -286,38 +381,44 @@ class SovereignL2capServer @Inject constructor(
         )
     }
 
-    private suspend fun loadOrBuildDeltaGzip(sinceRevision: Long, sinceTimestampMs: Long): ByteArray {
-        val key = "delta:$sinceRevision"
+    private suspend fun loadOrBuildDeltaGzip(
+        sinceRevision: Long,
+        sinceTimestampMs: Long,
+        syncTier: SovereignSyncTier = SovereignSyncTier.FULL,
+        targetSessionId: String? = null
+    ): ByteArray {
+        val exactKey = "delta:$sinceRevision:${syncTier.name}:${targetSessionId.orEmpty()}"
         synchronized(lock) {
-            if (cachedPayloadKey == key && cachedPayloadBytes != null) {
-                return cachedPayloadBytes!!
+            getCachedPayload(exactKey)?.let { return it }
+            // If SovereignBleHostManager.handleSyncDelta just precomputed this revision with a specific tier, serve it cleanly.
+            if (syncTier == SovereignSyncTier.FULL && targetSessionId == null) {
+                val prefix = "delta:$sinceRevision:"
+                fallbackCache.entries.firstOrNull { it.key.startsWith(prefix) }?.value?.let { return it }
             }
         }
-        val bundle = syncExporter.exportDelta(sinceRevision, sinceTimestampMs)
+        val bundle = syncExporter.exportDelta(sinceRevision, sinceTimestampMs, syncTier, targetSessionId)
         val plainBytes = json.encodeToString(bundle).toByteArray(Charsets.UTF_8)
         val gzipBytes = SovereignL2capFraming.gzipCompress(plainBytes)
         synchronized(lock) {
-            cachedPayloadKey = key
-            cachedPayloadBytes = gzipBytes
+            storeCachedPayload(exactKey, gzipBytes)
         }
         return gzipBytes
     }
 
-    fun clearPayloadCache() = synchronized(lock) {
-        cachedPayloadKey = null
-        cachedPayloadBytes = null
-    }
-
-    fun closeChannel() {
-        acceptJob?.cancel()
-        acceptJob = null
-        clearPayloadCache()
-        closeSocketOnly()
-    }
-
-    private fun closeSocketOnly() = synchronized(lock) {
-        runCatching { serverSocket?.close() }
-        serverSocket = null
+    fun closeChannel(companionKey: String? = null) {
+        val toClose: List<CompanionChannelSlot> = synchronized(lock) {
+            if (companionKey != null) {
+                listOfNotNull(companionChannels.remove(companionKey))
+            } else {
+                val all = companionChannels.values.toList()
+                companionChannels.clear()
+                all
+            }
+        }
+        for (slot in toClose) {
+            slot.acceptJob?.cancel()
+            runCatching { slot.serverSocket.close() }
+        }
     }
 
     companion object {

@@ -106,10 +106,13 @@ public struct JournalSpaceTab: View {
             .background(SunboPalette.canvas.ignoresSafeArea())
             .refreshable {
                 controller.iosRecorder.refreshSnapshot()
+                if controller.isReady {
+                    controller.iosTransferManager.triggerUploadDrain()
+                }
                 await controller.syncDeltaNow(forceFull: false)
                 await controller.refreshLiveStatus()
             }
-            .navigationBarTitleDisplayMode(.inline)
+            .sunboInlineNavigationBar()
         }
     }
 
@@ -189,7 +192,14 @@ public struct JournalSpaceTab: View {
                             .font(.headline.weight(.bold))
                             .foregroundStyle(SunboPalette.inkPrimary)
                         let durStr = SunboFormatters.formatDurationMs(Int64(iosRecorder.recordingDurationSeconds * 1000))
-                        Text("iPhone Mic • Local Encrypted WAV • \(durStr)")
+                        let micSourceLabel: String = {
+                            #if os(macOS)
+                            return "Mac Mic"
+                            #else
+                            return "iPhone Mic"
+                            #endif
+                        }()
+                        Text("\(micSourceLabel) • 16 kHz VAD ADPCM • \(durStr)")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(SunboPalette.inkSecondary)
                     }
@@ -328,19 +338,34 @@ public struct JournalSpaceTab: View {
             if let err = iosRecorder.lastError ?? iosTransfer.lastTransferError,
                !err.isEmpty,
                dismissedError != err {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(SunboPalette.heroCoral)
-                    Text(err)
-                        .font(.caption)
-                        .foregroundStyle(SunboPalette.heroCoral)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer()
-                    Button { dismissedError = err; iosRecorder.clearError() } label: {
-                        Image(systemName: "xmark").font(.caption2.weight(.bold))
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(SunboPalette.heroCoral)
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(SunboPalette.heroCoral)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button { dismissedError = err; iosRecorder.clearError() } label: {
+                            Image(systemName: "xmark").font(.caption2.weight(.bold))
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
+                    if !iosRecorder.micPermissionAuthorized && err.localizedCaseInsensitiveContains("permission") {
+                        Button {
+                            SunboSystemSettings.openMicrophoneSettings()
+                        } label: {
+                            Label("Open iOS Settings", systemImage: "gear")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(SunboPalette.heroCoral, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(8)
                 .background(SunboPalette.heroCoralSoft)
@@ -405,7 +430,7 @@ public struct JournalSpaceTab: View {
                         let sel = filterKey == key
                         SoftPillButton(
                             label,
-                            fg: sel ? .white : SunboPalette.inkSecondary,
+                            fg: sel ? SunboPalette.onInkPrimary : SunboPalette.inkSecondary,
                             bg: sel ? SunboPalette.inkPrimary : SunboPalette.surface,
                             border: sel ? nil : SunboPalette.border
                         ) {
@@ -435,7 +460,11 @@ private struct JournalSessionEntryCard: View {
         MindSurfaceCard(background: SunboPalette.surface, borderColor: SunboPalette.border, padding: 15) {
             HStack(spacing: 6) {
                 StatusPill(entry.mode.displayName, fg: modeFg, bg: modeBg, systemImage: entry.mode == .voiceJournal ? "book.closed.fill" : "bolt.fill")
-                StatusPill(entry.captureDeviceName == "IPHONE" ? "iPhone" : "Historical", fg: SunboPalette.inkSecondary, bg: SunboPalette.tonalPill)
+                let originLabel = SessionOrganizer.deviceDisplayName(
+                    captureDeviceName: entry.captureDeviceName,
+                    sessionId: entry.sessionId
+                )
+                StatusPill(originLabel, fg: SunboPalette.inkSecondary, bg: SunboPalette.tonalPill)
                 Spacer()
                 StatusPill(entry.transferStateLabel, fg: txFg, bg: txBg)
             }
@@ -490,17 +519,21 @@ private struct JournalSessionEntryCard: View {
             }
 
             HStack(spacing: 8) {
-                if let firstSeg = entry.segments.first?.segment, !firstSeg.audioDeleted {
-                    let isPlaying = controller.audioPlayer.playingSegmentId == firstSeg.segmentId
-                    SoftPillButton(
-                        isPlaying ? "Stop Audio" : "Play Audio",
-                        systemImage: isPlaying ? "stop.fill" : "play.fill",
-                        fg: isPlaying ? .white : SunboPalette.inkPrimary,
-                        bg: isPlaying ? SunboPalette.heroCoral : SunboPalette.surfaceMuted,
-                        border: isPlaying ? nil : SunboPalette.border,
-                        disabled: !controller.isReady && controller.fetchingAudioSegmentId == nil
-                    ) {
-                        controller.togglePlayClip(firstSeg)
+                if let firstSeg = entry.segments.first?.segment {
+                    if firstSeg.audioDeleted {
+                        AudioShreddedBadge(compact: true)
+                    } else {
+                        let isPlaying = controller.audioPlayer.playingSegmentId == firstSeg.segmentId
+                        SoftPillButton(
+                            isPlaying ? "Stop Audio" : "Play Audio",
+                            systemImage: isPlaying ? "stop.fill" : "play.fill",
+                            fg: isPlaying ? .white : SunboPalette.inkPrimary,
+                            bg: isPlaying ? SunboPalette.heroCoral : SunboPalette.surfaceMuted,
+                            border: isPlaying ? nil : SunboPalette.border,
+                            disabled: !controller.isReady && controller.fetchingAudioSegmentId == nil
+                        ) {
+                            controller.togglePlayClip(firstSeg)
+                        }
                     }
                 }
                 if !entry.stitchedTranscript.isEmpty {
@@ -508,22 +541,23 @@ private struct JournalSessionEntryCard: View {
                         "Ask Sunbo",
                         systemImage: "sparkles",
                         fg: SunboPalette.linkBlue,
-                        bg: SunboPalette.linkBlueSoft
+                        bg: SunboPalette.linkBlueSoft,
+                        disabled: !controller.isReady
                     ) {
                         onAskAboutContext("Regarding my note \"\(entry.title)\": summarize key action items and commitments.")
                     }
                 }
                 Spacer()
+                NavigationLink {
+                    SessionDetailView(controller: controller, sessionId: entry.sessionId)
+                } label: {
+                    Text("Open")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(SunboPalette.linkBlue)
+                }
                 if entry.stitchedTranscript.count > 160 || entry.segments.count > 1 {
                     Button(isExpanded ? "Collapse" : "Details") {
                         onToggleExpand()
-                    }
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(SunboPalette.linkBlue)
-                }
-                if let trId = entry.segments.first?.transcript?.transcriptId {
-                    Button("Audio") {
-                        onOpenAudioTranscript(trId)
                     }
                     .font(.caption.weight(.bold))
                     .foregroundStyle(SunboPalette.inkSecondary)

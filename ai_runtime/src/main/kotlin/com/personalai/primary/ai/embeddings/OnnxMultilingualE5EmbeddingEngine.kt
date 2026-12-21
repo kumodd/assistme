@@ -11,8 +11,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.LongBuffer
-import javax.inject.Inject
-import javax.inject.Singleton
 import kotlin.math.sqrt
 
 /**
@@ -20,8 +18,7 @@ import kotlin.math.sqrt
  * `onnxruntime-android` pinned to 4 CPU threads, applying `"passage: "` / `"query: "` prefixes,
  * masked mean pooling, and L2 normalization (384-dim).
  */
-@Singleton
-class OnnxMultilingualE5EmbeddingEngine @Inject constructor() {
+class OnnxMultilingualE5EmbeddingEngine {
 
     private val mutex = Mutex()
     private val env: OrtEnvironment by lazy { OrtEnvironment.getEnvironment() }

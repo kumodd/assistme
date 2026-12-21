@@ -1,7 +1,9 @@
 import Charts
 import SunboProtocol
 import SwiftUI
+#if canImport(UIKit)
 import UIKit
+#endif
 
 public enum SecondMindSegment: String, CaseIterable, Sendable {
     case vault = "Vault"
@@ -66,93 +68,69 @@ public struct SecondMindHubTab: View {
     }
 
     public var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            StarEyebrowBadge("Mirrored 2nd Mind")
-                            Text("2nd Mind")
-                                .font(.largeTitle.weight(.bold))
-                                .foregroundStyle(SunboPalette.inkPrimary)
-                        }
-                        Spacer()
-                        HStack(spacing: 8) {
-                            SoftPillButton(
-                                selectedSegment == .tasks ? "New Task" : "Capture",
-                                systemImage: "plus",
-                                fg: .white,
-                                bg: SunboPalette.heroCoral,
-                                border: nil
-                            ) {
-                                if selectedSegment == .tasks {
-                                    showCreateTaskSheet = true
-                                } else {
-                                    onOpenCaptureSheet()
-                                }
-                            }
-                            Button(action: onOpenSettings) {
-                                Image(systemName: "gearshape.fill")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(SunboPalette.inkPrimary)
-                                    .frame(width: 34, height: 34)
-                                    .background(SunboPalette.surface)
-                                    .clipShape(Circle())
-                                    .overlay(Circle().stroke(SunboPalette.border, lineWidth: 1))
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Settings")
-                        }
-                    }
+        VStack(spacing: 0) {
+            Picker("Section", selection: $selectedSegment) {
+                ForEach(SecondMindSegment.allCases, id: \.self) { seg in
+                    Text(seg.rawValue).tag(seg)
+                }
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 10)
 
-                    Picker("Section", selection: $selectedSegment) {
-                        ForEach(SecondMindSegment.allCases, id: \.self) { seg in
-                            Text(seg.rawValue).tag(seg)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            SoftPillButton("Briefing", systemImage: "doc.plaintext", fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft, border: nil) {
-                                executiveSheetSegment = .briefing
-                            }
-                            SoftPillButton("Commitments (\(controller.snapshot.commitments.filter { $0.statusName != "COMPLETED" }.count))", systemImage: "checklist") {
-                                executiveSheetSegment = .commitments
-                            }
-                            SoftPillButton("Deals (\(controller.snapshot.opportunities.count))", systemImage: "chart.line.uptrend.xyaxis") {
-                                executiveSheetSegment = .deals
-                            }
-                            SoftPillButton("People (\(controller.snapshot.people.filter { !$0.isPrincipal }.count))", systemImage: "person.2") {
-                                executiveSheetSegment = .people
-                            }
-                        }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    switch selectedSegment {
+                    case .vault: vaultSegmentView
+                    case .insights: insightsSegmentView
+                    case .digests: digestsSegmentView
+                    case .tasks: tasksSegmentView
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, 10)
-                .padding(.bottom, 10)
-
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        switch selectedSegment {
-                        case .vault: vaultSegmentView
-                        case .insights: insightsSegmentView
-                        case .digests: digestsSegmentView
-                        case .tasks: tasksSegmentView
+                .padding(.bottom, 28)
+            }
+            .refreshable {
+                await controller.flushOutboxQueue()
+                await controller.syncDeltaNow(forceFull: false)
+            }
+        }
+        .background(SunboPalette.canvas.ignoresSafeArea())
+        .navigationTitle("2nd Mind")
+        .sunboInlineNavigationBar()
+        .toolbar {
+            ToolbarItem(placement: .sunboTrailing) {
+                HStack(spacing: 12) {
+                    Menu {
+                        Button { executiveSheetSegment = .briefing } label: {
+                            Label("Daily Briefing", systemImage: "doc.plaintext")
                         }
+                        Button { executiveSheetSegment = .commitments } label: {
+                            Label("Commitments", systemImage: "checklist")
+                        }
+                        Button { executiveSheetSegment = .deals } label: {
+                            Label("Deals & Pipeline", systemImage: "chart.line.uptrend.xyaxis")
+                        }
+                        Button { executiveSheetSegment = .people } label: {
+                            Label("People & Relationships", systemImage: "person.2")
+                        }
+                    } label: {
+                        Image(systemName: "briefcase")
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 28)
-                }
-                .refreshable {
-                    await controller.flushOutboxQueue()
-                    await controller.syncDeltaNow(forceFull: false)
+                    Button {
+                        if selectedSegment == .tasks {
+                            showCreateTaskSheet = true
+                        } else {
+                            onOpenCaptureSheet()
+                        }
+                    } label: {
+                        Image(systemName: "plus")
+                    }
                 }
             }
-            .background(SunboPalette.canvas.ignoresSafeArea())
-            .navigationBarTitleDisplayMode(.inline)
-            .sheet(item: $editingMemory) { mem in
+        }
+        .sheet(item: $editingMemory) { mem in
                 EditMemorySheet(memory: mem) { title, content, cat in
                     controller.editMemory(memoryId: mem.memoryId, title: title, content: content, category: cat)
                 }
@@ -219,7 +197,6 @@ public struct SecondMindHubTab: View {
                     controller.editTask(task, title: title, notes: notes, dueLabel: due, priority: priority)
                 }
             }
-        }
     }
 
     // MARK: - 1. Vault Segment
@@ -272,50 +249,59 @@ public struct SecondMindHubTab: View {
                     }
                     .buttonStyle(.plain)
                 }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(SunboPalette.surface)
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(SunboPalette.border, lineWidth: 1))
-
-            // Active / Pinned / Archived pills + Pipeline extraction controls
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(MemoryVaultFilter.allCases, id: \.self) { f in
-                        let selected = controller.memoryVaultFilter == f
-                        SoftPillButton(
-                            f.rawValue,
-                            fg: selected ? .white : SunboPalette.inkSecondary,
-                            bg: selected ? SunboPalette.inkPrimary : SunboPalette.surface,
-                            border: selected ? nil : SunboPalette.border
-                        ) {
-                            controller.memoryVaultFilter = f
+                let hasMemFilter = controller.memoryVaultFilter != .active || controller.selectedMemoryCategory != nil || controller.highlightedMemoryId != nil
+                Menu {
+                    Section("View") {
+                        ForEach(MemoryVaultFilter.allCases, id: \.self) { f in
+                            Button { controller.memoryVaultFilter = f } label: {
+                                HStack {
+                                    Text(f.rawValue)
+                                    if controller.memoryVaultFilter == f { Image(systemName: "checkmark") }
+                                }
+                            }
                         }
                     }
-
-                    if controller.highlightedMemoryId != nil {
-                        SoftPillButton("Clear Highlight", systemImage: "xmark.circle") {
+                    Section("Category") {
+                        Button { controller.selectedMemoryCategory = nil } label: {
+                            HStack {
+                                Text("All Categories")
+                                if controller.selectedMemoryCategory == nil { Image(systemName: "checkmark") }
+                            }
+                        }
+                        ForEach(SunboFormatters.canonicalMemoryCategories, id: \.self) { catName in
+                            Button { controller.selectedMemoryCategory = catName } label: {
+                                HStack {
+                                    Text(SunboFormatters.formatHumanEnum(catName))
+                                    if controller.selectedMemoryCategory == catName { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                    }
+                    if hasMemFilter {
+                        Button("Reset Filters", role: .destructive) {
+                            controller.memoryVaultFilter = .active
+                            controller.selectedMemoryCategory = nil
                             controller.highlightedMemoryId = nil
                         }
                     }
-
-                    SecondMindExtractActionsView(
-                        controller: controller,
-                        pendingExtractionCount: pendingExtractionCount,
-                        failedExtractionCount: failedExtractionCount
-                    )
+                } label: {
+                    Image(systemName: hasMemFilter ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                        .font(.title3)
+                        .foregroundStyle(hasMemFilter ? SunboPalette.linkBlue : SunboPalette.inkMuted)
                 }
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(SunboPalette.surface)
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(SunboPalette.border, lineWidth: 1))
 
-            // Category chips
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    categoryChip(title: "All Categories", value: nil)
-                    ForEach(SunboFormatters.canonicalMemoryCategories, id: \.self) { catName in
-                        categoryChip(title: SunboFormatters.formatHumanEnum(catName), value: catName)
-                    }
-                }
+            if pendingExtractionCount > 0 || failedExtractionCount > 0 {
+                SecondMindExtractActionsView(
+                    controller: controller,
+                    pendingExtractionCount: pendingExtractionCount,
+                    failedExtractionCount: failedExtractionCount
+                )
             }
 
             // Executive Counterparty / Project Dossier Card
@@ -378,7 +364,7 @@ public struct SecondMindHubTab: View {
             SoftPillButton(
                 "Brief me on \(entityName)",
                 systemImage: "sparkles",
-                fg: .white,
+                fg: SunboPalette.onInkPrimary,
                 bg: SunboPalette.inkPrimary,
                 border: nil
             ) {
@@ -598,8 +584,8 @@ public struct SecondMindHubTab: View {
                     MarkdownBlockText(brief, font: .subheadline)
                     HStack(spacing: 8) {
                         SoftPillButton("Copy", systemImage: "doc.on.doc") {
-                            UIPasteboard.general.string = brief
-                            controller.showNotice("Copied brief to clipboard.")
+                            SunboClipboard.copySensitive(brief)
+                            controller.showNotice("Copied brief (expires from clipboard in 60s).")
                         }
                         ShareLink(item: brief) {
                             Label("Share", systemImage: "square.and.arrow.up")
@@ -613,9 +599,12 @@ public struct SecondMindHubTab: View {
                         .buttonStyle(.plain)
                     }
                 } else {
-                    Text("Run an on-device Gemma 4 analysis on your Sovereign Vault to synthesize focus themes, priority actions, and commitments.")
+                    Text("Run an on-device AI analysis on your Sovereign Vault to synthesize focus themes, priority actions, and commitments.")
                         .font(.footnote)
                         .foregroundStyle(SunboPalette.inkMuted)
+                    if !controller.isReady {
+                        InlineOfflineGateBanner(featureName: "Executive Brief Generation")
+                    }
                 }
             }
 
@@ -818,6 +807,12 @@ public struct SecondMindHubTab: View {
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
 
+                        if decisions.isEmpty && actions.isEmpty {
+                            Text("0 decisions or action items extracted for this digest.")
+                                .font(.caption2)
+                                .foregroundStyle(SunboPalette.inkMuted)
+                        }
+
                         if !actions.isEmpty {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text("Action Items & Follow-Ups (\(actions.count))")
@@ -858,8 +853,8 @@ public struct SecondMindHubTab: View {
                                 readingSummary = summary
                             }
                             SoftPillButton("Copy", systemImage: "doc.on.doc") {
-                                UIPasteboard.general.string = "\(summary.title)\n\n\(summary.markdownBody)"
-                                controller.showNotice("Copied digest.")
+                                SunboClipboard.copySensitive("\(summary.title)\n\n\(summary.markdownBody)")
+                                controller.showNotice("Copied digest (expires in 60s).")
                             }
                             ShareLink(item: "\(summary.title)\n\n\(summary.markdownBody)") {
                                 Label("Share", systemImage: "square.and.arrow.up")
@@ -966,7 +961,7 @@ public struct SecondMindHubTab: View {
                         let active = taskFilter == code
                         SoftPillButton(
                             label,
-                            fg: active ? .white : SunboPalette.inkSecondary,
+                            fg: active ? SunboPalette.onInkPrimary : SunboPalette.inkSecondary,
                             bg: active ? SunboPalette.inkPrimary : SunboPalette.surface,
                             border: active ? nil : SunboPalette.border
                         ) {
@@ -1170,7 +1165,7 @@ private struct EditMemorySheet: View {
                 }
             }
             .navigationTitle("Edit Memory")
-            .navigationBarTitleDisplayMode(.inline)
+            .sunboInlineNavigationBar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
@@ -1244,8 +1239,8 @@ private struct TaskEditorSheet: View {
                                     dueLabel = preset
                                 } label: {
                                     Text(preset)
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(selected ? .white : SunboPalette.inkSecondary)
+                                        .font(SunboTypography.labelMedium.weight(.semibold))
+                                        .foregroundStyle(selected ? SunboPalette.onInkPrimary : SunboPalette.inkSecondary)
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 6)
                                         .background(selected ? SunboPalette.inkPrimary : SunboPalette.tonalPill)
@@ -1268,7 +1263,7 @@ private struct TaskEditorSheet: View {
                 }
             }
             .navigationTitle(existing == nil ? "New Task" : "Edit Task")
-            .navigationBarTitleDisplayMode(.inline)
+            .sunboInlineNavigationBar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
@@ -1362,9 +1357,9 @@ private struct SummaryReaderSheet: View {
             }
             .background(SunboPalette.canvas.ignoresSafeArea())
             .navigationTitle("Digest")
-            .navigationBarTitleDisplayMode(.inline)
+            .sunboInlineNavigationBar()
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .sunboLeading) {
                     ShareLink(item: "\(summary.title)\n\n\(summary.markdownBody)") {
                         Image(systemName: "square.and.arrow.up")
                     }

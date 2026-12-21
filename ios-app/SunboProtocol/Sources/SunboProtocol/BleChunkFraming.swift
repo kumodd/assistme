@@ -47,7 +47,7 @@ public final class PacketReassembler: @unchecked Sendable {
     private var inFlight: [UInt16: AssemblyBuffer] = [:]
     private let lock = NSLock()
 
-    public init(maxInFlightMessages: Int = 16, messageTimeoutMs: Int64 = 15_000) {
+    public init(maxInFlightMessages: Int = 16, messageTimeoutMs: Int64 = 45_000) {
         self.maxInFlightMessages = maxInFlightMessages
         self.messageTimeoutMs = messageTimeoutMs
     }

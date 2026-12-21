@@ -81,31 +81,20 @@ class AudioCaptureEngine @Inject constructor(
     private var activeAudioRecord: AudioRecord? = null
 
     private fun createVadEngine(sampleRateHz: Int): VadEngine {
-        return try {
-            val modelBytes = context.assets.open("models/silero_vad.onnx").use { it.readBytes() }
-            val engine = SileroOnnxVadEngine(
-                modelBytes = modelBytes,
-                sampleRateHz = sampleRateHz,
-                frameSizeSamples = if (sampleRateHz == 16_000) 512 else 256
-            )
-            _telemetry.value = _telemetry.value.copy(
-                vadBackendLabel = "Silero ONNX",
-                vadFallbackReason = null
-            )
-            engine
-        } catch (t: Throwable) {
-            val reason = "${t.javaClass.simpleName}: ${t.message ?: "unknown ONNX error"}"
-            android.util.Log.e("AudioCaptureEngine", "Silero ONNX VAD load failed; falling back to Energy VAD: $reason", t)
-            _telemetry.value = _telemetry.value.copy(
-                vadBackendLabel = "Energy Fallback",
-                vadFallbackReason = reason
-            )
+        val resolution = SileroVadLoader.createOrFallback(
+            context = context,
+            sampleRateHz = sampleRateHz,
+            frameSizeSamples = if (sampleRateHz == 16_000) 512 else 256
+        )
+        _telemetry.value = _telemetry.value.copy(
+            vadBackendLabel = resolution.label,
+            vadFallbackReason = resolution.fallbackReason
+        )
+        resolution.fallbackReason?.let { reason ->
+            android.util.Log.i("AudioCaptureEngine", "Using ${resolution.label} VAD: $reason")
             _events.tryEmit(CaptureEvent.VadFallback(reason))
-            EnergyFallbackVadEngine(
-                sampleRateHz = sampleRateHz,
-                frameSizeSamples = if (sampleRateHz == 16_000) 512 else 256
-            )
         }
+        return resolution.engine
     }
 
     @SuppressLint("MissingPermission")

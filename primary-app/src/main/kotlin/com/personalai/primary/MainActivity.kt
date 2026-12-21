@@ -1,9 +1,11 @@
 package com.personalai.primary
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import android.view.WindowManager
+import com.google.android.play.core.splitcompat.SplitCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -97,6 +99,11 @@ class MainActivity : FragmentActivity() {
     private val roleViewModel: AppRoleViewModel by viewModels()
     private var pendingArmSovereignMic by mutableStateOf(false)
 
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(newBase)
+        SplitCompat.installActivity(this)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -109,6 +116,12 @@ class MainActivity : FragmentActivity() {
         if (InternalArmMicToken.verify(token)) {
             pendingArmSovereignMic = true
         }
+        if (intent.hasExtra(EXTRA_VAULT_LOCK_ENABLED)) {
+            BiometricAppLockManager.setLockFeatureFlag(
+                this,
+                intent.getBooleanExtra(EXTRA_VAULT_LOCK_ENABLED, false)
+            )
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -117,7 +130,16 @@ class MainActivity : FragmentActivity() {
             navigationBarStyle = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
         )
         super.onCreate(savedInstanceState)
-        handleArmMicIntent(intent)
+        BiometricAppLockManager.init(this)
+        if (intent?.hasExtra(EXTRA_VAULT_LOCK_ENABLED) == true) {
+            BiometricAppLockManager.setLockFeatureFlag(
+                this,
+                intent.getBooleanExtra(EXTRA_VAULT_LOCK_ENABLED, false)
+            )
+        }
+        if (intent?.getBooleanExtra(EXTRA_ARM_SOVEREIGN_MIC, false) == true) {
+            pendingArmSovereignMic = true
+        }
         setContent {
             val role by roleViewModel.selectedRole.collectAsStateWithLifecycle()
             val lockConfig by roleViewModel.appLockConfig.collectAsStateWithLifecycle()
@@ -155,7 +177,10 @@ class MainActivity : FragmentActivity() {
 
             LaunchedEffect(lockConfig) {
                 val cfg = lockConfig ?: return@LaunchedEffect
-                if (!lockBootstrapped) {
+                if (!BiometricAppLockManager.isLockEnforced) {
+                    lockBootstrapped = true
+                    isVaultLocked = false
+                } else if (!lockBootstrapped) {
                     lockBootstrapped = true
                     if (cfg.first) {
                         isVaultLocked = true
@@ -174,7 +199,7 @@ class MainActivity : FragmentActivity() {
                         }
                         Lifecycle.Event.ON_START -> {
                             val cfg = lockConfig
-                            if (cfg?.first == true && backgroundedAtMs > 0L) {
+                            if (BiometricAppLockManager.isLockEnforced && cfg?.first == true && backgroundedAtMs > 0L) {
                                 val elapsedSec = (System.currentTimeMillis() - backgroundedAtMs) / 1_000L
                                 if (elapsedSec >= cfg.second.toLong()) {
                                     isVaultLocked = true
@@ -188,12 +213,28 @@ class MainActivity : FragmentActivity() {
                 onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
             }
 
+            LaunchedEffect(role) {
+                if (role == AppDeviceRole.SOVEREIGN_VAULT) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    enableEdgeToEdge(
+                        statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+                        navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                    )
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    enableEdgeToEdge(
+                        statusBarStyle = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT),
+                        navigationBarStyle = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                    )
+                }
+            }
+
             PrimaryTheme {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = SecondMindColors.Canvas
                 ) {
-                    if (isVaultLocked && lockConfig?.first == true) {
+                    if (BiometricAppLockManager.isLockEnforced && isVaultLocked && lockConfig?.first == true) {
                         VaultLockShieldScreen(
                             errorMessage = lockError,
                             onUnlockClick = triggerUnlock
@@ -270,12 +311,11 @@ class MainActivity : FragmentActivity() {
                                     }
                                 },
                                 onLockVaultNow = {
-                                    isVaultLocked = true
-                                    lockError = null
-                                },
-                                kioskRestrictions = kioskRestrictions,
-                                onAdminGestureTap = { kioskAdminBridge.onVersionLabelTap() },
-                                onForegroundResumeKiosk = { kioskLifecycleCoordinator.onSovereignForegroundResume() }
+                                    if (BiometricAppLockManager.isLockEnforced) {
+                                        isVaultLocked = true
+                                        lockError = null
+                                    }
+                                }
                             )
                         }
                     }
@@ -286,7 +326,7 @@ class MainActivity : FragmentActivity() {
 
     companion object {
         const val EXTRA_ARM_SOVEREIGN_MIC = "com.personalai.primary.EXTRA_ARM_SOVEREIGN_MIC"
-        const val EXTRA_ARM_SOVEREIGN_MIC_TOKEN = "com.personalai.primary.EXTRA_ARM_SOVEREIGN_MIC_TOKEN"
+        const val EXTRA_VAULT_LOCK_ENABLED = "com.personalai.primary.EXTRA_VAULT_LOCK_ENABLED"
     }
 }
 
@@ -366,10 +406,19 @@ private fun PrimaryModeHost(
         )
         return
     }
+    var hasRequestedPermsOnce by rememberSaveable { mutableStateOf(false) }
+    val activityRef = androidx.compose.ui.platform.LocalContext.current as? android.app.Activity
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) {
+    ) { results ->
+        hasRequestedPermsOnce = true
         viewModel.refreshPermissions()
+        val anyBlocked = activityRef != null && results.any { (perm, granted) ->
+            !granted && !androidx.core.app.ActivityCompat.shouldShowRequestPermissionRationale(activityRef, perm)
+        }
+        if (anyBlocked) {
+            onStartActivity(viewModel.appDetailsIntent())
+        }
     }
     var activeToolOverlay by rememberSaveable { mutableStateOf<String?>(null) }
 
@@ -408,7 +457,16 @@ private fun PrimaryModeHost(
         uiState = uiState,
         playbackProgressFlow = viewModel.playbackProgressFlow,
         onRequestPermissions = {
-            permissionLauncher.launch(viewModel.requiredPermissions())
+            val perms = viewModel.requiredPermissions()
+            val blocked = hasRequestedPermsOnce && activityRef != null && perms.all { perm ->
+                androidx.core.content.ContextCompat.checkSelfPermission(activityRef, perm) != android.content.pm.PackageManager.PERMISSION_GRANTED &&
+                    !androidx.core.app.ActivityCompat.shouldShowRequestPermissionRationale(activityRef, perm)
+            }
+            if (blocked) {
+                onStartActivity(viewModel.appDetailsIntent())
+            } else {
+                permissionLauncher.launch(perms)
+            }
         },
         onOpenAppSettings = {
             onStartActivity(viewModel.appDetailsIntent())
@@ -623,12 +681,35 @@ private fun SovereignVaultHost(
     viewModel: SovereignVaultViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    var hasRequestedSvPermsOnce by rememberSaveable { mutableStateOf(false) }
+    val svActivityRef = androidx.compose.ui.platform.LocalContext.current as? android.app.Activity
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) {
+    ) { results ->
+        hasRequestedSvPermsOnce = true
         viewModel.refreshPermissions()
+        val anyBlocked = svActivityRef != null && results.any { (perm, granted) ->
+            !granted && !androidx.core.app.ActivityCompat.shouldShowRequestPermissionRationale(svActivityRef, perm)
+        }
+        if (anyBlocked) {
+            onStartActivity(viewModel.createAppDetailsIntent())
+        }
     }
     var activeToolOverlay by rememberSaveable { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(uiState.sovereignSettings.vaultTabEnabled) {
+        if (!uiState.sovereignSettings.vaultTabEnabled) {
+            val current = activeToolOverlay
+            if (current != null &&
+                current != "MODEL_MANAGER" &&
+                current != "BENCHMARK_LAB" &&
+                current != "VOICE_PROFILES" &&
+                current != "PRIVACY_SECURITY"
+            ) {
+                activeToolOverlay = null
+            }
+        }
+    }
 
     LaunchedEffect(activeToolOverlay) {
         if (activeToolOverlay == null) {
@@ -763,7 +844,16 @@ private fun SovereignVaultHost(
         liveMeterFlow = viewModel.liveMeterFlow,
         playbackProgressFlow = viewModel.playbackProgressFlow,
         onRequestPermissions = {
-            permissionLauncher.launch(viewModel.requiredPermissions())
+            val perms = viewModel.requiredPermissions()
+            val blocked = hasRequestedSvPermsOnce && svActivityRef != null && perms.all { perm ->
+                androidx.core.content.ContextCompat.checkSelfPermission(svActivityRef, perm) != android.content.pm.PackageManager.PERMISSION_GRANTED &&
+                    !androidx.core.app.ActivityCompat.shouldShowRequestPermissionRationale(svActivityRef, perm)
+            }
+            if (blocked) {
+                onStartActivity(viewModel.createAppDetailsIntent())
+            } else {
+                permissionLauncher.launch(perms)
+            }
         },
         onOpenBatterySettings = {
             runCatching { onStartActivity(viewModel.createBatteryOptimizationIntent()) }
@@ -782,14 +872,16 @@ private fun SovereignVaultHost(
         },
         onArmPendingCapture = viewModel::armPendingOrStart,
         onDismissCompletedMeeting = viewModel::dismissCompletedMeetingBanner,
-        onOpenMeetingDetail = { sid -> activeToolOverlay = "MEETING_DETAIL:$sid" },
-        onOpenJournalHub = { activeToolOverlay = "JOURNAL_HUB" },
-        onOpenJournalDetail = { sid -> activeToolOverlay = "JOURNAL_DETAIL:$sid" },
+        onOpenMeetingDetail = { sid -> if (uiState.sovereignSettings.vaultTabEnabled) activeToolOverlay = "MEETING_DETAIL:$sid" },
+        onOpenJournalHub = { if (uiState.sovereignSettings.vaultTabEnabled) activeToolOverlay = "JOURNAL_HUB" },
+        onOpenJournalDetail = { sid -> if (uiState.sovereignSettings.vaultTabEnabled) activeToolOverlay = "JOURNAL_DETAIL:$sid" },
         onOpenVoiceProfiles = { activeToolOverlay = "VOICE_PROFILES" },
-        onOpenExecutiveDirectory = { activeToolOverlay = "EXECUTIVE_DIRECTORY" },
-        onOpenExecutiveHub = { tabIdx -> activeToolOverlay = "EXECUTIVE_HUB:$tabIdx" },
-        onOpenDailyBriefing = { activeToolOverlay = "DAILY_BRIEFING" },
+        onOpenExecutiveDirectory = { if (uiState.sovereignSettings.vaultTabEnabled) activeToolOverlay = "EXECUTIVE_DIRECTORY" },
+        onOpenExecutiveHub = { tabIdx -> if (uiState.sovereignSettings.vaultTabEnabled) activeToolOverlay = "EXECUTIVE_HUB:$tabIdx" },
+        onOpenDailyBriefing = { if (uiState.sovereignSettings.vaultTabEnabled) activeToolOverlay = "DAILY_BRIEFING" },
         onOpenPrivacySecurity = { activeToolOverlay = "PRIVACY_SECURITY" },
+        onRenameSession = viewModel::renameSession,
+        onSetVaultTabEnabledLocal = viewModel::setVaultTabEnabledLocallyIfUnpaired,
         externalAskPrefill = pendingExecutiveAsk,
         onConsumeExternalAskPrefill = { pendingExecutiveAsk = null },
         onPauseStandby = viewModel::pauseStandby,
@@ -799,6 +891,10 @@ private fun SovereignVaultHost(
         onRefreshLocalAiRuntime = viewModel::refreshLocalAiAndResumeQueue,
         onReleaseTransientAiModels = viewModel::releaseTransientAiModels,
         onRunNightDeepBriefNow = viewModel::runNightDeepBriefNow,
+        onLoadModel = viewModel::loadModelFromHome,
+        onUnloadModel = viewModel::unloadModelFromHome,
+        onLoadAllModels = viewModel::loadAllModelsFromHome,
+        onSetAutoLoadAllModels = viewModel::setAutoLoadAllModels,
         onOpenModelManager = { activeToolOverlay = "MODEL_MANAGER" },
         onOpenBenchmarkLab = { activeToolOverlay = "BENCHMARK_LAB" },
         onRunPendingAsrNow = viewModel::runPendingAsrNow,
@@ -873,8 +969,10 @@ private fun SovereignVaultHost(
         onApproveBlePairing = viewModel::approvePendingBlePairing,
         onRejectBlePairing = viewModel::rejectPendingBlePairing,
         onUnpairRemotePrimary = viewModel::unpairRemotePrimary,
-        kioskRestrictions = kioskRestrictions,
-        onAdminGestureTap = onAdminGestureTap
+        onBookmarkActiveMoment = viewModel::addActiveBookmark,
+        onInstallAiRuntime = viewModel::installAiRuntime,
+        onCancelAiRuntimeInstall = viewModel::cancelAiRuntimeInstall,
+        onConfirmAiRuntimeInstall = viewModel::launchAiRuntimeConfirmation
     )
 }
 

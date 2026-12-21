@@ -24,4 +24,4 @@ rootProject.name = "PersonalAiMemory"
 include(":shared-protocol")
 include(":recorder-app")
 include(":primary-app")
-include(":kiosk-dpc")
+include(":ai_runtime")

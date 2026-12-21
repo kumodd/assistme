@@ -183,6 +183,9 @@ class TranscriptChunkVectorSearchTest {
         override suspend fun getLatestForSession(sessionId: String): TranscriptChunkEntity? =
             chunks.filter { it.sessionId == sessionId }.maxByOrNull { it.endTimeMs }
 
+        override suspend fun getBySession(sessionId: String): List<TranscriptChunkEntity> =
+            chunks.filter { it.sessionId == sessionId }.sortedBy { it.startTimeMs }
+
         override suspend fun getByDateRange(startMs: Long, endMs: Long): List<TranscriptChunkEntity> =
             chunks.filter { it.startTimeMs in startMs..endMs }.sortedBy { it.startTimeMs }
 
@@ -218,6 +221,8 @@ class TranscriptChunkVectorSearchTest {
         override suspend fun getBySession(sessionId: String) = items.filter { it.sessionId == sessionId }
         override fun observeBySession(sessionId: String): Flow<List<TranscriptEntity>> = flowOf(items.filter { it.sessionId == sessionId })
         override suspend fun updateSpeakerLabel(transcriptId: String, speakerLabel: String?) {}
+        override suspend fun updateText(transcriptId: String, text: String) {}
+        override suspend fun renameSpeakerInSession(sessionId: String, oldLabel: String, newLabel: String) {}
         override suspend fun getPendingMemoryExtraction() = items.filter { it.memoryExtractionStatus == MemoryExtractionStatus.PENDING }
         override suspend fun updateMemoryExtractionStatus(transcriptId: String, status: MemoryExtractionStatus) {}
         override suspend fun resetFailedExtractionToPending() {}
@@ -237,6 +242,7 @@ class TranscriptChunkVectorSearchTest {
         override suspend fun getById(memoryId: String): MemoryItemEntity? = null
         override suspend fun getByIds(ids: List<String>) = emptyList<MemoryItemEntity>()
         override suspend fun getByDateRange(startMs: Long, endMs: Long) = emptyList<MemoryItemEntity>()
+        override suspend fun getBySession(sessionId: String) = emptyList<MemoryItemEntity>()
         override suspend fun deleteBySourceTranscript(transcriptId: String) {}
         override suspend fun archiveMemory(memoryId: String, updatedAtMs: Long) {}
         override suspend fun restoreMemory(memoryId: String, updatedAtMs: Long) {}
@@ -264,6 +270,8 @@ class TranscriptChunkVectorSearchTest {
         override fun observeSummaries(limit: Int): Flow<List<SummaryEntity>> = flowOf(emptyList())
         override suspend fun getSummaryById(summaryId: String): SummaryEntity? = null
         override fun observeSummaryBySession(sessionId: String): Flow<SummaryEntity?> = flowOf(null)
+        override suspend fun getSummariesForSession(sessionId: String): List<SummaryEntity> = emptyList()
+        override fun observeSummariesForSession(sessionId: String): Flow<List<SummaryEntity>> = flowOf(emptyList())
         override suspend fun findRecentSummaryByType(type: SummaryType, sinceStartMs: Long): SummaryEntity? = null
         override suspend fun deleteSummaryById(summaryId: String) {}
         override suspend fun deleteAllSummaries() {}

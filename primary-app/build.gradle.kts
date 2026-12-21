@@ -16,6 +16,7 @@ val keystoreProps = Properties().apply {
 }
 
 val enableAbiSplits = project.findProperty("enableAbiSplits")?.toString()?.toBoolean() == true
+val enableVaultLockOverride = project.findProperty("enableVaultLock")?.toString()?.toBooleanStrictOrNull()
 
 android {
     namespace = "com.personalai.primary"
@@ -25,10 +26,17 @@ android {
         applicationId = "com.personalai.primary"
         minSdk = 29
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 5
+        versionName = "1.2.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    dynamicFeatures += setOf(":ai_runtime")
+
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
     }
 
     signingConfigs {
@@ -46,8 +54,10 @@ android {
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
+            buildConfigField("boolean", "ENABLE_VAULT_LOCK", (enableVaultLockOverride ?: false).toString())
         }
         release {
+            buildConfigField("boolean", "ENABLE_VAULT_LOCK", (enableVaultLockOverride ?: false).toString())
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
@@ -58,6 +68,11 @@ android {
             if (!enableAbiSplits) {
                 ndk {
                     abiFilters += listOf("arm64-v8a")
+                    debugSymbolLevel = "SYMBOL_TABLE"
+                }
+            } else {
+                ndk {
+                    debugSymbolLevel = "SYMBOL_TABLE"
                 }
             }
             if (signingConfigs.getByName("release").storeFile?.exists() == true) {
@@ -107,7 +122,15 @@ android {
             pickFirsts += listOf("lib/**/libc++_shared.so", "lib/**/libonnxruntime.so")
         }
         resources {
-            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += setOf(
+                "/META-INF/{AL2.0,LGPL2.1}",
+                "/META-INF/DEPENDENCIES",
+                "/META-INF/LICENSE*",
+                "/META-INF/NOTICE*",
+                "/META-INF/versions/9/previous-compilation-data.bin",
+                "DebugProbesKt.bin",
+                "kotlin-tooling-metadata.json"
+            )
         }
     }
 }
@@ -160,11 +183,9 @@ dependencies {
 
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
-    implementation(libs.litertlm.android)
-    implementation(libs.onnxruntime.android)
-    implementation(libs.whisper.android)
     implementation(libs.commons.compress)
-    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar"))))
+    implementation(libs.play.feature.delivery)
+    implementation(libs.play.feature.delivery.ktx)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

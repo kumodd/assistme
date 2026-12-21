@@ -72,7 +72,8 @@ class MemoryCoordinator @Inject constructor(
     private val executiveExtractionEngine: ExecutiveExtractionEngine,
     private val hybridRetriever: ExecutiveHybridRetriever,
     private val executiveDao: ExecutiveIntelligenceDao,
-    private val speakerMeetingDao: SpeakerMeetingDao
+    private val speakerMeetingDao: SpeakerMeetingDao,
+    private val chiefOfStaffTools: ChiefOfStaffTools
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -291,7 +292,8 @@ class MemoryCoordinator @Inject constructor(
     suspend fun generateSummary(
         summaryType: SummaryType,
         sessionId: String? = null,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        templateKey: String = "EXECUTIVE_BRIEF"
     ): Result<SummaryEntity> {
         val settings = settingsRepo.getSettings()
         val useThinking = summaryType == SummaryType.DAILY && settings.eodThinkingBudget > 0
@@ -304,7 +306,8 @@ class MemoryCoordinator @Inject constructor(
             } else {
                 LlmThinkingConfig(enableThinking = false, thinkingTokenBudget = 0)
             },
-            isNightDeepBrief = false
+            isNightDeepBrief = false,
+            templateKey = templateKey.uppercase(Locale.US).ifBlank { "EXECUTIVE_BRIEF" }
         )
     }
 
@@ -313,12 +316,13 @@ class MemoryCoordinator @Inject constructor(
         sessionId: String?,
         nowMs: Long,
         thinkingConfig: LlmThinkingConfig,
-        isNightDeepBrief: Boolean
+        isNightDeepBrief: Boolean,
+        templateKey: String = "EXECUTIVE_BRIEF"
     ): Result<SummaryEntity> {
         _status.value = _status.value.copy(isSummarizing = true, lastError = null)
         return try {
             val cal = Calendar.getInstance().apply { timeInMillis = nowMs }
-            val dayFmt = SimpleDateFormat("MMM dd, yyyy", Locale.getDefault())
+            val dayFmt = SimpleDateFormat("EEE, MMM dd yyyy", Locale.US)
 
             val (startMs, endMs, periodLabel, transcripts, memories) = when (summaryType) {
                 SummaryType.DAILY -> {
@@ -348,13 +352,15 @@ class MemoryCoordinator @Inject constructor(
                     val trs = if (sessionId != null) {
                         transcriptDao.getBySession(sessionId)
                     } else {
-                        transcriptDao.getRecentTranscripts(40).reversed()
+                        transcriptDao.getRecentTranscripts(48).reversed()
                     }
                     val conv = sessionId?.let { runCatching { executiveDao.getConversationSession(it) }.getOrNull() }
                     val s = trs.minOfOrNull { it.startTimeMs } ?: nowMs
                     val e = trs.maxOfOrNull { it.endTimeMs } ?: nowMs
-                    val mems = memoryDao.getByDateRange(s, e)
+                    val mems = if (sessionId != null) memoryDao.getBySession(sessionId) else memoryDao.getByDateRange(s, e)
                     val label = conv?.title?.takeIf { it.isNotBlank() }
+                        ?: conv?.userContext?.takeIf { it.isNotBlank() }
+                        ?: conv?.captureMode?.displayName
                         ?: sessionId?.take(8)
                         ?: "Latest Conversations"
                     SummaryScope(s, e, label, trs, mems)
@@ -368,29 +374,93 @@ class MemoryCoordinator @Inject constructor(
                 return Result.failure(err)
             }
 
-            val chunks = runCatching { transcriptChunkDao.getByDateRange(startMs, endMs) }.getOrDefault(emptyList())
-            val meetingConv = if (summaryType == SummaryType.MEETING && sessionId != null) {
-                runCatching { executiveDao.getConversationSession(sessionId) }.getOrNull()
-            } else null
-            val meetingParticipants = if (summaryType == SummaryType.MEETING && sessionId != null) {
+            val settings = settingsRepo.getSettings()
+            val canUseLiteRt = settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM &&
+                (isNightDeepBrief || deviceTierManager.ensureLlmReady(isNightDeepBrief = false).isSuccess)
+
+            var chunks = if (!sessionId.isNullOrBlank()) {
+                runCatching { transcriptChunkDao.getBySession(sessionId) }.getOrDefault(emptyList())
+            } else {
+                runCatching { transcriptChunkDao.getByDateRange(startMs, endMs) }.getOrDefault(emptyList())
+            }
+
+            // Map step: summarize multi-chunk sessions incrementally so full timeline fits 6K-8K context
+            if (canUseLiteRt && (chunks.size > 1 || spokenTranscripts.size > 24)) {
+                val unsummarized = chunks.filter { it.rollingSummary.isNullOrBlank() && it.mergedText.length >= 160 }.take(6)
+                if (unsummarized.isNotEmpty()) {
+                    for (ch in unsummarized) {
+                        val label = searchEngine.formatTimestamp(ch.startTimeMs)
+                        llmEngine.generateRollingSummary(
+                            chunkTexts = listOf(ch.mergedText),
+                            periodLabel = label
+                        ).onSuccess { rollDraft ->
+                            val summaryText = "${rollDraft.title}: ${rollDraft.markdownBody}".trim()
+                            if (summaryText.isNotBlank()) {
+                                transcriptChunkDao.updateRollingSummary(
+                                    chunkId = ch.chunkId,
+                                    summary = summaryText,
+                                    updatedAtMs = System.currentTimeMillis()
+                                )
+                            }
+                        }
+                    }
+                    chunks = if (!sessionId.isNullOrBlank()) {
+                        runCatching { transcriptChunkDao.getBySession(sessionId) }.getOrDefault(chunks)
+                    } else {
+                        runCatching { transcriptChunkDao.getByDateRange(startMs, endMs) }.getOrDefault(chunks)
+                    }
+                }
+            }
+
+            val allSessionIds = (
+                listOfNotNull(sessionId) +
+                    spokenTranscripts.map { it.sessionId } +
+                    chunks.map { it.sessionId }
+                ).filter { it.isNotBlank() }.distinct()
+            val sessionsById = if (allSessionIds.isNotEmpty()) {
+                runCatching { executiveDao.getConversationsByIds(allSessionIds) }
+                    .getOrDefault(emptyList())
+                    .associateBy { it.sessionId }
+            } else emptyMap()
+
+            val focusConv = sessionId?.let { sessionsById[it] ?: runCatching { executiveDao.getConversationSession(it) }.getOrNull() }
+            val sessionParticipants = if (!sessionId.isNullOrBlank()) {
                 runCatching { speakerMeetingDao.getParticipantsForSession(sessionId) }.getOrDefault(emptyList())
             } else emptyList()
-            val meetingTurnsByTranscript = if (summaryType == SummaryType.MEETING && sessionId != null) {
-                runCatching { speakerMeetingDao.getTurnsForSession(sessionId) }
-                    .getOrDefault(emptyList())
-                    .filter { it.transcriptId != null }
-                    .groupBy { it.transcriptId!! }
-            } else emptyMap()
+            val turnsByTranscript = buildMap<String, List<com.personalai.primary.data.db.SpeakerTurnEntity>> {
+                val sids = if (!sessionId.isNullOrBlank()) listOf(sessionId) else allSessionIds.take(10)
+                for (sid in sids) {
+                    runCatching { speakerMeetingDao.getTurnsForSession(sid) }
+                        .getOrDefault(emptyList())
+                        .filter { it.transcriptId != null }
+                        .groupBy { it.transcriptId!! }
+                        .forEach { (trId, turns) -> put(trId, turns) }
+                }
+            }
+
+            val sampledTranscripts = if (spokenTranscripts.size <= 32) {
+                spokenTranscripts
+            } else {
+                // Span the entire meeting/period evenly so late conclusions & actions are never cut off
+                val targetCap = 32
+                val step = maxOf(1, spokenTranscripts.size / targetCap)
+                val even = spokenTranscripts.filterIndexed { i, _ -> i % step == 0 || i >= spokenTranscripts.size - 4 }
+                even.distinctBy { it.transcriptId }.take(targetCap)
+            }
+
+            val normalizedTemplate = templateKey.uppercase(Locale.US).ifBlank { "EXECUTIVE_BRIEF" }
 
             val sources = buildList {
                 var idx = 1
-                if (meetingConv != null) {
-                    val participantLine = meetingParticipants.joinToString(", ") {
+                if (focusConv != null) {
+                    val participantLine = sessionParticipants.joinToString(", ") {
                         if (it.organization.isNotBlank()) "${it.displayName} (${it.organization})" else it.displayName
-                    }.ifBlank { meetingConv.participantsCsv }
+                    }.ifBlank { focusConv.participantsCsv }
                     val meta = buildString {
-                        if (meetingConv.title.isNotBlank()) append("Meeting: ${meetingConv.title}. ")
-                        if (meetingConv.category.isNotBlank()) append("Category: ${meetingConv.category}. ")
+                        append("Mode: ${focusConv.captureMode.displayName}. ")
+                        if (focusConv.title.isNotBlank()) append("Title: ${focusConv.title}. ")
+                        if (focusConv.userContext.isNotBlank()) append("Agenda/Context: ${focusConv.userContext}. ")
+                        if (focusConv.category.isNotBlank()) append("Category: ${focusConv.category}. ")
                         if (participantLine.isNotBlank()) append("Participants: $participantLine.")
                     }.trim()
                     if (meta.isNotEmpty()) {
@@ -400,27 +470,41 @@ class MemoryCoordinator @Inject constructor(
                                 transcriptId = spokenTranscripts.first().transcriptId,
                                 timestampMs = startMs,
                                 formattedTime = searchEngine.formatTimestamp(startMs),
-                                text = meta
+                                text = meta,
+                                sessionId = focusConv.sessionId,
+                                sourceLabel = focusConv.title.ifBlank { focusConv.captureMode.displayName },
+                                sourceCaptureMode = focusConv.captureMode.name,
+                                recordType = "${focusConv.captureMode.displayName} Overview"
                             )
                         )
                     }
                 }
-                for (ch in chunks.take(12)) {
+                for ((cIdx, ch) in chunks.take(20).withIndex()) {
+                    val sess = sessionsById[ch.sessionId]
+                    val modeName = sess?.captureMode?.name
+                    val modeDisplay = sess?.captureMode?.displayName ?: "Session"
                     add(
                         GroundedSourceSnippet(
                             citationTag = "S${idx++}",
                             transcriptId = ch.chunkId,
                             timestampMs = ch.startTimeMs,
                             formattedTime = searchEngine.formatTimestamp(ch.startTimeMs),
-                            text = ch.rollingSummary ?: ch.mergedText.take(650)
+                            text = "[Part ${cIdx + 1}/${chunks.size}] ${ch.rollingSummary ?: ch.mergedText.take(650)}",
+                            sessionId = ch.sessionId,
+                            sourceLabel = sess?.title?.ifBlank { modeDisplay } ?: modeDisplay,
+                            sourceCaptureMode = modeName,
+                            recordType = "$modeDisplay Section"
                         )
                     )
                 }
-                for (tr in spokenTranscripts.take(24)) {
-                    val turns = meetingTurnsByTranscript[tr.transcriptId].orEmpty()
+                for (tr in sampledTranscripts) {
+                    val sess = sessionsById[tr.sessionId]
+                    val modeDisplay = if (tr.sessionId == "manual_notes") "Manual Note" else (sess?.captureMode?.displayName ?: "Audio")
+                    val modeName = if (tr.sessionId == "manual_notes") "MANUAL_NOTE" else sess?.captureMode?.name
+                    val turns = turnsByTranscript[tr.transcriptId].orEmpty()
                     val attributedText = if (turns.isNotEmpty()) {
                         turns.joinToString(" | ") { turn ->
-                            val who = turn.matchedDisplayName ?: turn.clusterSpeakerId
+                            val who = turn.matchedDisplayName?.takeIf { it.isNotBlank() } ?: turn.clusterSpeakerId
                             "[$who]: ${turn.text}"
                         }
                     } else if (!tr.speakerLabel.isNullOrBlank()) {
@@ -428,17 +512,30 @@ class MemoryCoordinator @Inject constructor(
                     } else {
                         tr.text
                     }
+                    val spLabel = turns.mapNotNull { it.matchedDisplayName?.takeIf { n -> n.isNotBlank() } ?: it.clusterSpeakerId.takeIf { c -> c.isNotBlank() } }
+                        .distinct()
+                        .takeIf { it.isNotEmpty() }
+                        ?.joinToString(", ")
+                        ?: tr.speakerLabel
                     add(
                         GroundedSourceSnippet(
                             citationTag = "S${idx++}",
                             transcriptId = tr.transcriptId,
                             timestampMs = tr.startTimeMs,
                             formattedTime = searchEngine.formatTimestamp(tr.startTimeMs),
-                            text = attributedText
+                            text = attributedText,
+                            sessionId = tr.sessionId,
+                            sourceLabel = sess?.title?.takeIf { it.isNotBlank() } ?: modeDisplay,
+                            sourceCaptureMode = modeName,
+                            speakerLabel = spLabel,
+                            recordType = "$modeDisplay Transcript"
                         )
                     )
                 }
-                for (m in memories.take(20)) {
+                for (m in memories.take(32)) {
+                    val sess = sessionsById[m.sessionId]
+                    val modeName = if (m.sessionId == "manual_notes") "MANUAL_NOTE" else sess?.captureMode?.name
+                    val modeDisplay = if (m.sessionId == "manual_notes") "Manual Note" else (sess?.captureMode?.displayName ?: "Vault Memory")
                     add(
                         GroundedSourceSnippet(
                             citationTag = "M${idx++}",
@@ -448,15 +545,15 @@ class MemoryCoordinator @Inject constructor(
                             formattedTime = searchEngine.formatTimestamp(m.sourceTimestampMs),
                             category = m.category,
                             certaintyLevel = m.certaintyLevel,
-                            text = m.content
+                            text = m.content,
+                            sessionId = m.sessionId,
+                            sourceLabel = sess?.title?.takeIf { it.isNotBlank() } ?: modeDisplay,
+                            sourceCaptureMode = modeName,
+                            recordType = "$modeDisplay Memory"
                         )
                     )
                 }
             }
-
-            val settings = settingsRepo.getSettings()
-            val canUseLiteRt = settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM &&
-                (isNightDeepBrief || deviceTierManager.ensureLlmReady(isNightDeepBrief = false).isSuccess)
 
             var usedProviderName = if (canUseLiteRt) {
                 "LiteRT-LM (${llmEngine.activeModelId() ?: "local"})"
@@ -464,9 +561,19 @@ class MemoryCoordinator @Inject constructor(
                 offlineLlm.providerName
             }
 
+            val clockBanner = chiefOfStaffTools.buildClockBanner(nowMs)
+            var usedOfflineFallback = !canUseLiteRt
             val draftRes = if (canUseLiteRt) {
-                llmEngine.generateSummary(summaryType, periodLabel, sources, thinkingConfig)
+                llmEngine.generateSummary(
+                    summaryType = summaryType,
+                    periodLabel = periodLabel,
+                    sources = sources,
+                    thinkingConfig = thinkingConfig,
+                    templateKey = normalizedTemplate,
+                    clockBanner = clockBanner
+                )
                     .recoverCatching { err ->
+                        usedOfflineFallback = true
                         usedProviderName = "${offlineLlm.providerName} (fallback)"
                         _status.value = _status.value.copy(lastError = "Summary fallback to offline engine: ${err.message}")
                         offlineLlm.generateSummary(summaryType, periodLabel, sources).getOrThrow()
@@ -476,22 +583,39 @@ class MemoryCoordinator @Inject constructor(
             }
 
             val draft = draftRes.getOrThrow()
-            val existingSamePeriod = if (summaryType == SummaryType.DAILY) {
-                memoryDao.findRecentSummaryByType(SummaryType.DAILY, startMs)
-            } else null
+            val existingSamePeriod = when {
+                summaryType == SummaryType.DAILY -> memoryDao.findRecentSummaryByType(SummaryType.DAILY, startMs)
+                sessionId != null -> memoryDao.getSummariesForSession(sessionId).firstOrNull {
+                    it.templateKey.equals(normalizedTemplate, ignoreCase = true)
+                }
+                else -> null
+            }
+            val formattedBody = if (usedOfflineFallback || (normalizedTemplate == "FOLLOW_UP_EMAIL" && !draft.markdownBody.contains("Subject:", ignoreCase = true))) {
+                formatSummaryBodyForTemplate(draft.markdownBody, draft, normalizedTemplate)
+            } else {
+                draft.markdownBody
+            }
+            val tldrText = extractTldrSummary(draft.markdownBody, draft.keyDecisions, periodLabel)
+            val viewTitle = when (normalizedTemplate) {
+                "FOLLOW_UP_EMAIL" -> "${draft.title} · Follow-Up Email"
+                "BOARD_MINUTES" -> "${draft.title} · Board Minutes"
+                else -> draft.title
+            }
             val entity = SummaryEntity(
                 summaryId = existingSamePeriod?.summaryId ?: UUID.randomUUID().toString(),
                 summaryType = summaryType,
-                title = draft.title,
+                title = viewTitle,
                 periodStartMs = startMs,
                 periodEndMs = endMs,
                 sessionId = sessionId,
-                markdownBody = draft.markdownBody,
+                markdownBody = formattedBody,
                 keyDecisionsJson = json.encodeToString(draft.keyDecisions),
                 pendingTasksJson = json.encodeToString(draft.pendingTasks),
                 followUpsJson = json.encodeToString(draft.followUps),
                 sourceTranscriptIdsJson = json.encodeToString(transcripts.map { it.transcriptId }),
-                createdAtMs = System.currentTimeMillis()
+                createdAtMs = System.currentTimeMillis(),
+                tldr = tldrText,
+                templateKey = normalizedTemplate
             )
             memoryDao.upsertSummary(entity)
             runCatching { searchEngine.indexSummary(entity) }
@@ -506,54 +630,266 @@ class MemoryCoordinator @Inject constructor(
         }
     }
 
+    fun cancelActiveGeneration() {
+        llmEngine.cancelActiveGeneration()
+        _status.value = _status.value.copy(isAnswering = false)
+    }
+
     suspend fun askQuestion(
         question: String,
         nowMs: Long = System.currentTimeMillis(),
         priorTurns: List<AskConversationTurn> = emptyList(),
+        sessionId: String? = null,
+        customInstructions: String? = null,
+        toolPolicyMode: String? = null,
+        thinkingBudget: Int? = null,
+        preferredModelId: String? = null,
+        generalChatMode: Boolean = false,
+        attachedDocumentsContext: String? = null,
+        onStageChanged: ((String) -> Unit)? = null,
+        onActivityEvent: ((AskActivityEvent) -> Unit)? = null,
         onStreamToken: (String) -> Unit = {}
     ): AskAiAnswer {
         val cleaned = question.trim()
+        val askStartMs = android.os.SystemClock.elapsedRealtime()
+        fun emitActivity(
+            stageCode: String,
+            label: String,
+            activeModelId: String? = llmEngine.activeModelId(),
+            activeToolName: String? = null,
+            thinkingTokens: Int = 0,
+            thinkingDurationMs: Long = 0L
+        ) {
+            onStageChanged?.invoke(label)
+            onActivityEvent?.invoke(
+                AskActivityEvent(
+                    stageCode = stageCode,
+                    label = label,
+                    activeModelId = activeModelId,
+                    activeToolName = activeToolName,
+                    thinkingTokens = thinkingTokens,
+                    thinkingDurationMs = thinkingDurationMs,
+                    elapsedMs = (android.os.SystemClock.elapsedRealtime() - askStartMs).coerceAtLeast(0L)
+                )
+            )
+        }
+
         _status.value = _status.value.copy(isAnswering = true, lastError = null)
         return try {
             val settings = settingsRepo.getSettings()
-            if (settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM) {
-                deviceTierManager.ensureEmbeddingReady()
+            val queryId = UUID.randomUUID().toString()
+
+            if (generalChatMode) {
+                emitActivity("CHECKING_MODEL", "Checking Vault Text model availability…")
+                if (settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM) {
+                    val cleanPref = preferredModelId?.trim()?.takeIf { it.isNotEmpty() && !it.equals("auto", ignoreCase = true) }
+                    if (cleanPref != null && !cleanPref.equals(settings.preferredLlmModelId, ignoreCase = true)) {
+                        settingsRepo.setPreferredLlmModelId(cleanPref)
+                    }
+                    val needsLoad = !llmEngine.isLoaded() || (cleanPref != null && !llmEngine.activeModelId().equals(cleanPref, ignoreCase = true))
+                    if (needsLoad) {
+                        val labelId = cleanPref ?: settings.preferredLlmModelId.takeIf { it != "auto" } ?: "local Text model"
+                        emitActivity("LOADING_MODEL", "Auto-loading $labelId into Vault RAM…", activeModelId = labelId)
+                    }
+                }
+                val llmReady = settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM &&
+                    deviceTierManager.ensureLlmReady(isNightDeepBrief = false).isSuccess
+                if (!llmReady) {
+                    val errReply = "No local Text AI model is currently loaded or downloaded on your Sovereign Vault. Open Models to load or download a Text model matching your device RAM."
+                    emitActivity("COMPLETED", "Text model required")
+                    _status.value = _status.value.copy(isAnswering = false)
+                    return AskAiAnswer(
+                        queryId = queryId,
+                        question = cleaned,
+                        answer = errReply,
+                        citedSources = emptyList(),
+                        providerUsed = "Local AI (Unavailable)",
+                        grounded = false,
+                        detectedIntentLabel = "General Chat",
+                        retrievalChannelsUsed = emptyList()
+                    )
+                }
+
+                val docText = attachedDocumentsContext?.trim()?.take(14_000).orEmpty()
+                val docSources = if (docText.isEmpty()) {
+                    emptyList()
+                } else {
+                    docText.chunked(2_400).take(6).mapIndexed { idx, chunk ->
+                        GroundedSourceSnippet(
+                            citationTag = "S${idx + 1}",
+                            transcriptId = "doc-${idx + 1}",
+                            memoryId = null,
+                            timestampMs = nowMs,
+                            formattedTime = "Attached Doc",
+                            text = chunk,
+                            sourceLabel = "Attached Document",
+                            recordType = "DOCUMENT"
+                        )
+                    }
+                }
+
+                val activeModelId = llmEngine.activeModelId()
+                val activeModelSpec = activeModelId?.let { id ->
+                    com.personalai.primary.ai.models.LocalModelScanner.CATALOG.firstOrNull { it.id.equals(id, ignoreCase = true) }
+                }
+                val resolvedThinkingBudget = when {
+                    activeModelSpec?.supportsThinking != true -> 0
+                    thinkingBudget == 0 -> 0
+                    thinkingBudget != null && thinkingBudget > 0 -> thinkingBudget.coerceAtMost(2_048)
+                    else -> 0
+                }
+                val thinkingCfg = LlmThinkingConfig(
+                    enableThinking = resolvedThinkingBudget > 0,
+                    thinkingTokenBudget = resolvedThinkingBudget
+                )
+                val effectiveCustomInstructions = customInstructions?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: settings.customAskInstructions
+
+                emitActivity(
+                    if (resolvedThinkingBudget > 0) "THINKING" else "GENERATING",
+                    if (docSources.isEmpty()) "Answering with ${activeModelId ?: "local AI"}…" else "Reading attached docs with ${activeModelId ?: "local AI"}…",
+                    activeModelId = activeModelId
+                )
+
+                val streamed = StringBuilder()
+                llmEngine.streamGroundedQuestion(
+                    question = cleaned,
+                    sources = docSources,
+                    priorTurns = priorTurns,
+                    thinkingConfig = thinkingCfg,
+                    promptContext = com.personalai.primary.ai.contracts.AskPromptContext(
+                        customInstructions = effectiveCustomInstructions,
+                        generalChatMode = true
+                    ),
+                    tools = emptyList()
+                ).collect { chunk ->
+                    if (chunk.deltaText.isNotEmpty()) {
+                        streamed.append(chunk.deltaText)
+                        onStreamToken(streamed.toString())
+                    }
+                }
+                val finalGeneralText = streamed.toString().trim()
+                    .ifEmpty { "I couldn't generate a response from the local Text model. Please try rephrasing." }
+                emitActivity("COMPLETED", "Done", activeModelId = activeModelId)
+                _status.value = _status.value.copy(isAnswering = false, lastProviderUsed = "Local AI (General Chat)")
+                return AskAiAnswer(
+                    queryId = queryId,
+                    question = cleaned,
+                    answer = finalGeneralText,
+                    citedSources = emptyList(),
+                    providerUsed = "Local AI (General Chat)",
+                    grounded = docSources.isNotEmpty(),
+                    detectedIntentLabel = if (docSources.isEmpty()) "General Chat" else "Document Q&A",
+                    retrievalChannelsUsed = if (docSources.isEmpty()) listOf("General LLM") else listOf("Attached Docs"),
+                    activeModelId = activeModelId
+                )
             }
+
+            emitActivity("SEARCHING_VAULT", "Searching Vault transcripts, memories & commitments…")
             val retrievalResult = hybridRetriever.retrieve(
                 question = cleaned,
                 nowMs = nowMs,
-                maxSources = 10,
-                priorTurns = priorTurns
+                maxSources = if (!sessionId.isNullOrBlank()) 12 else 6,
+                priorTurns = priorTurns,
+                sessionId = sessionId
             )
             val sources = retrievalResult.sources
             val detectedIntentLabel = retrievalResult.classified.primaryIntent.displayLabel
             val channelsUsed = retrievalResult.channelsWithHits.map { it.displayLabel }
-            val queryId = UUID.randomUUID().toString()
 
-            if (sources.isEmpty()) {
-                val refusal = "I couldn't find any recorded conversations, structured memories, or evidence matching \"$cleaned\". No facts were invented."
+            // Deterministic Fast-Path: answer greetings, status/help, clock/date, session catalog,
+            // and pure open-task queries instantly (<50ms) instead of cold-loading a 1.7B LLM.
+            val qLower = cleaned.lowercase(Locale.US)
+            val isMutatingAction = listOf("remind me", "create task", "add task", "add a task", "make a task", "mark ", "complete task", "check off", "save note", "save a note", "add note", "rename speaker").any { qLower.contains(it) }
+            val isGreetingOrStatus = chiefOfStaffTools.isCasualGreetingOrStatus(cleaned)
+            val isFastPathCandidate = !isMutatingAction && !retrievalResult.classified.isFollowUpTurn && (
+                retrievalResult.classified.isCalendarOrCatalogMetaQuery ||
+                    isGreetingOrStatus ||
+                    chiefOfStaffTools.isPureOpenTasksQuery(cleaned)
+                )
+            if (isFastPathCandidate) {
+                val fastReply = chiefOfStaffTools.tryDeterministicMetaReply(cleaned, nowMs, sessionId)
+                if (fastReply != null) {
+                    memoryDao.insertAskAiAudit(
+                        AskAiAuditEntity(
+                            queryId = queryId,
+                            question = cleaned,
+                            answer = fastReply,
+                            citedTranscriptIdsJson = "[]",
+                            citedMemoryIdsJson = "[]",
+                            providerUsed = "Vault Instant Reply",
+                            createdAtMs = System.currentTimeMillis()
+                        )
+                    )
+                    emitActivity("COMPLETED", "Answered instantly from Vault")
+                    _status.value = _status.value.copy(isAnswering = false, lastProviderUsed = "Vault Instant Reply")
+                    return AskAiAnswer(
+                        queryId = queryId,
+                        question = cleaned,
+                        answer = fastReply,
+                        citedSources = emptyList(),
+                        providerUsed = "Vault Instant Reply",
+                        grounded = true,
+                        followUpSuggestions = listOf(
+                            "What am I supposed to do today?",
+                            "Summarize my latest meeting",
+                            "What decisions did we make this week?"
+                        ),
+                        detectedIntentLabel = detectedIntentLabel,
+                        retrievalChannelsUsed = listOf("Vault Instant Reply")
+                    )
+                }
+            }
+
+            emitActivity("CHECKING_MODEL", "Checking Vault model availability…")
+            if (settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM) {
+                val cleanPref = preferredModelId?.trim()?.takeIf { it.isNotEmpty() && !it.equals("auto", ignoreCase = true) }
+                if (cleanPref != null && !cleanPref.equals(settings.preferredLlmModelId, ignoreCase = true)) {
+                    settingsRepo.setPreferredLlmModelId(cleanPref)
+                }
+                val needsLoad = !llmEngine.isLoaded() || (cleanPref != null && !llmEngine.activeModelId().equals(cleanPref, ignoreCase = true))
+                if (needsLoad) {
+                    val labelId = cleanPref ?: settings.preferredLlmModelId.takeIf { it != "auto" } ?: "local LLM"
+                    emitActivity("LOADING_MODEL", "Loading $labelId into Vault RAM…", activeModelId = labelId)
+                }
+            }
+
+            val llmReady = settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM &&
+                deviceTierManager.ensureLlmReady(isNightDeepBrief = false).isSuccess
+            val canRunToolOrMetaWithLlm = llmReady && (
+                retrievalResult.classified.isCalendarOrCatalogMetaQuery ||
+                    chiefOfStaffTools.looksLikeToolAction(cleaned) ||
+                    retrievalResult.classified.isFollowUpTurn
+                )
+
+            if (sources.isEmpty() && !canRunToolOrMetaWithLlm) {
+                val deterministicReply = chiefOfStaffTools.tryDeterministicMetaReply(cleaned, nowMs, sessionId)
+                val finalEmptyReply = deterministicReply
+                    ?: "I couldn't find any recorded conversations, structured memories, or evidence matching \"$cleaned\". No facts were invented."
+                val emptyProvider = if (deterministicReply != null) "Vault Clock & Catalog" else "Grounding Guard"
                 memoryDao.insertAskAiAudit(
                     AskAiAuditEntity(
                         queryId = queryId,
                         question = cleaned,
-                        answer = refusal,
+                        answer = finalEmptyReply,
                         citedTranscriptIdsJson = "[]",
                         citedMemoryIdsJson = "[]",
-                        providerUsed = "Grounding Guard",
+                        providerUsed = emptyProvider,
                         createdAtMs = nowMs
                     )
                 )
+                emitActivity("COMPLETED", "No matching records found")
                 _status.value = _status.value.copy(isAnswering = false)
                 return AskAiAnswer(
                     queryId = queryId,
                     question = cleaned,
-                    answer = refusal,
+                    answer = finalEmptyReply,
                     citedSources = emptyList(),
-                    providerUsed = "Grounding Guard",
+                    providerUsed = emptyProvider,
                     grounded = true,
                     followUpSuggestions = listOf(
                         "What am I supposed to do today?",
-                        "Which commitments are pending?",
+                        "List my meetings this week",
                         "What happened in my previous meeting?"
                     ),
                     detectedIntentLabel = detectedIntentLabel,
@@ -561,13 +897,84 @@ class MemoryCoordinator @Inject constructor(
                 )
             }
 
-            val llmReady = settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM &&
-                deviceTierManager.ensureLlmReady(isNightDeepBrief = false).isSuccess
+            val effectiveCustomInstructions = customInstructions?.trim()?.takeIf { it.isNotEmpty() }
+                ?: settings.customAskInstructions
+            val effectiveToolPolicy = (toolPolicyMode?.trim()?.takeIf { it.isNotEmpty() }
+                ?: settings.askToolPolicyMode).uppercase(Locale.US)
+
+            val activeModelId = if (llmReady) llmEngine.activeModelId() else null
+            val activeModelSpec = activeModelId?.let { id ->
+                com.personalai.primary.ai.models.LocalModelScanner.CATALOG.firstOrNull { it.id.equals(id, ignoreCase = true) }
+            }
+            val modelSupportsThinking = activeModelSpec?.supportsThinking == true
+            val ramGb = deviceTierManager.snapshot.value.detectedRamGb
+            val isAnalyticalQuery = retrievalResult.classified.primaryIntent in setOf(
+                com.personalai.primary.executive.ExecutiveQueryIntent.STRATEGIC_DECISIONS,
+                com.personalai.primary.executive.ExecutiveQueryIntent.INVESTMENT_PIPELINE,
+                com.personalai.primary.executive.ExecutiveQueryIntent.FINANCIAL_NUMERIC
+            )
+            val resolvedThinkingBudget = when {
+                !modelSupportsThinking -> 0
+                thinkingBudget == 0 -> 0
+                thinkingBudget != null && thinkingBudget > 0 -> thinkingBudget.coerceAtMost(2_048)
+                isAnalyticalQuery -> if (ramGb >= 10f) 512 else 256
+                else -> 0
+            }
+            val thinkingCfg = LlmThinkingConfig(
+                enableThinking = resolvedThinkingBudget > 0,
+                thinkingTokenBudget = resolvedThinkingBudget
+            )
+
+            emitActivity(
+                if (resolvedThinkingBudget > 0) "THINKING" else "GENERATING",
+                if (resolvedThinkingBudget > 0) "Reasoning with ${activeModelId ?: "local AI"}…" else "Generating response with ${activeModelId ?: "local AI"}…",
+                activeModelId = activeModelId
+            )
+
+            var vaultMutatedByTool = false
+            val needsMetaDirectory = retrievalResult.classified.isCalendarOrCatalogMetaQuery ||
+                chiefOfStaffTools.looksLikeToolAction(cleaned)
+            val promptContext = chiefOfStaffTools.buildPromptContext(
+                nowMs = nowMs,
+                sessionId = sessionId,
+                classified = retrievalResult.classified,
+                customInstructions = effectiveCustomInstructions,
+                includeVaultDirectory = needsMetaDirectory
+            )
+            // Attach OpenAPI tools only when the query actually warrants tool calling;
+            // omitting 8 unused schemas saves ~1,200-1,800 prefill tokens per simple question.
+            val shouldAttachTools = effectiveToolPolicy != "NO_TOOLS" && (
+                needsMetaDirectory || (sources.isEmpty() && !isGreetingOrStatus)
+                )
+            val vaultTools = when {
+                !shouldAttachTools -> emptyList()
+                effectiveToolPolicy == "READ_ONLY" -> chiefOfStaffTools.buildToolsForQuery(
+                    question = cleaned,
+                    nowMs = nowMs,
+                    activeSessionId = sessionId,
+                    readOnly = true,
+                    onVaultMutated = { vaultMutatedByTool = true }
+                )
+                else -> chiefOfStaffTools.buildToolsForQuery(
+                    question = cleaned,
+                    nowMs = nowMs,
+                    activeSessionId = sessionId,
+                    readOnly = false,
+                    onVaultMutated = { vaultMutatedByTool = true }
+                )
+            }
+
             var usedProviderName = if (llmReady) {
-                "LiteRT-LM (${llmEngine.activeModelId() ?: "local"})"
+                "LiteRT-LM (${activeModelId ?: "local"})"
             } else {
                 offlineLlm.providerName
             }
+
+            var totalThoughtChars = 0
+            var thinkingStartMs = 0L
+            var thinkingDurationMs = 0L
+            var lastThinkingEmitMs = 0L
+            var hasEmittedGenerating = false
 
             val answerText = if (llmReady) {
                 val streamed = StringBuilder()
@@ -576,15 +983,55 @@ class MemoryCoordinator @Inject constructor(
                         question = cleaned,
                         sources = sources,
                         priorTurns = priorTurns,
-                        thinkingConfig = LlmThinkingConfig(enableThinking = false, thinkingTokenBudget = 0)
+                        thinkingConfig = thinkingCfg,
+                        promptContext = promptContext,
+                        tools = vaultTools,
+                        onToolExecuting = { toolName ->
+                            emitActivity(
+                                "EXECUTING_TOOL",
+                                "Running Vault tool: ${toolName.replace('_', ' ')}…",
+                                activeModelId = activeModelId,
+                                activeToolName = toolName
+                            )
+                        }
                     ).collect { chunk ->
+                        if (chunk.thoughtDelta.isNotEmpty()) {
+                            val now = android.os.SystemClock.elapsedRealtime()
+                            if (thinkingStartMs == 0L) thinkingStartMs = now
+                            totalThoughtChars += chunk.thoughtDelta.length
+                            thinkingDurationMs = (now - thinkingStartMs).coerceAtLeast(1L)
+                            if (now - lastThinkingEmitMs >= 500L) {
+                                lastThinkingEmitMs = now
+                                emitActivity(
+                                    "THINKING",
+                                    "Reasoning with ${activeModelId ?: "local AI"}…",
+                                    activeModelId = activeModelId,
+                                    thinkingTokens = (totalThoughtChars / 4).coerceAtLeast(1),
+                                    thinkingDurationMs = thinkingDurationMs
+                                )
+                            }
+                        }
                         if (chunk.deltaText.isNotEmpty()) {
+                            if (!hasEmittedGenerating) {
+                                hasEmittedGenerating = true
+                                if (thinkingStartMs > 0L) {
+                                    thinkingDurationMs = (android.os.SystemClock.elapsedRealtime() - thinkingStartMs).coerceAtLeast(1L)
+                                }
+                                emitActivity(
+                                    "GENERATING",
+                                    "Generating response with ${activeModelId ?: "local AI"}…",
+                                    activeModelId = activeModelId,
+                                    thinkingTokens = if (totalThoughtChars > 0) (totalThoughtChars / 4).coerceAtLeast(1) else 0,
+                                    thinkingDurationMs = thinkingDurationMs
+                                )
+                            }
                             streamed.append(chunk.deltaText)
                             onStreamToken(streamed.toString())
                         }
                     }
                     streamed.toString().trim().ifBlank {
-                        offlineLlm.answerGroundedQuestion(cleaned, sources, priorTurns).getOrThrow()
+                        chiefOfStaffTools.tryDeterministicMetaReply(cleaned, nowMs, sessionId)
+                            ?: offlineLlm.answerGroundedQuestion(cleaned, sources, priorTurns).getOrThrow()
                     }
                 } catch (ce: CancellationException) {
                     llmEngine.cancelActiveGeneration()
@@ -592,14 +1039,25 @@ class MemoryCoordinator @Inject constructor(
                 } catch (err: Throwable) {
                     usedProviderName = "${offlineLlm.providerName} (fallback)"
                     _status.value = _status.value.copy(lastError = "LiteRT-LM fallback: ${err.message}")
-                    offlineLlm.answerGroundedQuestion(cleaned, sources, priorTurns).getOrElse {
-                        "Unable to generate answer right now: ${it.message}"
-                    }
+                    chiefOfStaffTools.tryDeterministicMetaReply(cleaned, nowMs, sessionId)
+                        ?: offlineLlm.answerGroundedQuestion(cleaned, sources, priorTurns).getOrElse {
+                            "Unable to generate answer right now: ${it.message}"
+                        }
                 }
             } else {
-                offlineLlm.answerGroundedQuestion(cleaned, sources, priorTurns)
-                    .getOrElse { "Unable to generate answer right now: ${it.message}" }
+                chiefOfStaffTools.tryDeterministicMetaReply(cleaned, nowMs, sessionId)
+                    ?: offlineLlm.answerGroundedQuestion(cleaned, sources, priorTurns)
+                        .getOrElse { "Unable to generate answer right now: ${it.message}" }
             }
+
+            val finalThoughtTokens = if (totalThoughtChars > 0) (totalThoughtChars / 4).coerceAtLeast(1) else 0
+            emitActivity(
+                "COMPLETED",
+                "Completed",
+                activeModelId = activeModelId,
+                thinkingTokens = finalThoughtTokens,
+                thinkingDurationMs = thinkingDurationMs
+            )
 
             val precisionSources = filterPrecisionCitedSources(answerText, sources)
             val followUps = buildContextualFollowUps(
@@ -633,7 +1091,11 @@ class MemoryCoordinator @Inject constructor(
                 grounded = true,
                 followUpSuggestions = followUps,
                 detectedIntentLabel = detectedIntentLabel,
-                retrievalChannelsUsed = channelsUsed
+                retrievalChannelsUsed = channelsUsed,
+                vaultMutated = vaultMutatedByTool,
+                thinkingTokens = finalThoughtTokens,
+                thinkingDurationMs = thinkingDurationMs,
+                activeModelId = activeModelId
             )
         } finally {
             _status.value = _status.value.copy(isAnswering = false)
@@ -937,6 +1399,7 @@ class MemoryCoordinator @Inject constructor(
         )
         memoryDao.insertMemories(listOf(memory))
         runCatching { searchEngine.indexMemory(memory) }
+        runCatching { executiveExtractionEngine.extractAndPersist(transcript = transcript, useLiteRt = false) }
 
         if (detectedEntities.isNotEmpty()) {
             val crossRefs = mutableListOf<MemoryEntityCrossRef>()
@@ -1070,6 +1533,127 @@ class MemoryCoordinator @Inject constructor(
         }.trim()
         settingsRepo.setCachedProductivityBrief(fallback)
         return Result.success(fallback)
+    }
+
+    suspend fun editTranscriptText(transcriptId: String, newText: String): Result<TranscriptEntity> = runCatching {
+        val clean = newText.trim()
+        require(clean.isNotEmpty()) { "Transcript text cannot be empty." }
+        val existing = transcriptDao.getById(transcriptId)
+            ?: throw IllegalArgumentException("Transcript not found.")
+        val now = System.currentTimeMillis()
+        transcriptDao.updateText(transcriptId, clean)
+        speakerMeetingDao.updateTurnTextBySegmentId(existing.segmentId, clean, now)
+        val updated = existing.copy(text = clean)
+        runCatching { searchEngine.indexTranscript(updated) }
+        updated
+    }
+
+    suspend fun cascadeRenameInSessionSummaries(
+        sessionId: String,
+        oldNames: List<String>,
+        newName: String
+    ) {
+        val cleanNew = newName.trim()
+        if (cleanNew.isEmpty() || oldNames.isEmpty()) return
+        val summaries = memoryDao.getSummariesForSession(sessionId)
+        for (summary in summaries) {
+            var body = summary.markdownBody
+            var decisions = summary.keyDecisionsJson
+            var tasks = summary.pendingTasksJson
+            var followUps = summary.followUpsJson
+            var tldr = summary.tldr
+            for (old in oldNames) {
+                if (old.isNotBlank() && !old.equals(cleanNew, ignoreCase = true)) {
+                    body = body.replace(old, cleanNew)
+                    decisions = decisions.replace(old, cleanNew)
+                    tasks = tasks.replace(old, cleanNew)
+                    followUps = followUps.replace(old, cleanNew)
+                    tldr = tldr.replace(old, cleanNew)
+                }
+            }
+            if (body != summary.markdownBody ||
+                decisions != summary.keyDecisionsJson ||
+                tasks != summary.pendingTasksJson ||
+                followUps != summary.followUpsJson ||
+                tldr != summary.tldr
+            ) {
+                val updated = summary.copy(
+                    markdownBody = body,
+                    keyDecisionsJson = decisions,
+                    pendingTasksJson = tasks,
+                    followUpsJson = followUps,
+                    tldr = tldr
+                )
+                memoryDao.upsertSummary(updated)
+                runCatching { searchEngine.indexSummary(updated) }
+            }
+        }
+    }
+
+    private fun extractTldrSummary(
+        markdownBody: String,
+        keyDecisions: List<String>,
+        periodLabel: String
+    ): String {
+        val plainLines = markdownBody
+            .lineSequence()
+            .map { it.trim().removePrefix("- ").removePrefix("* ").removePrefix("### ").removePrefix("## ").removePrefix("# ").trim() }
+            .filter { it.length >= 24 && !it.startsWith("Subject:", ignoreCase = true) }
+            .take(2)
+            .toList()
+        if (plainLines.isNotEmpty()) {
+            return plainLines.joinToString(" ").take(320)
+        }
+        if (keyDecisions.isNotEmpty()) {
+            return keyDecisions.take(2).joinToString(" · ").take(320)
+        }
+        return "Executive synthesis for $periodLabel."
+    }
+
+    private fun formatSummaryBodyForTemplate(
+        rawMarkdown: String,
+        draft: GeneratedSummaryDraft,
+        templateKey: String
+    ): String = when (templateKey) {
+        "FOLLOW_UP_EMAIL" -> buildString {
+            appendLine("Subject: Follow-up & Next Steps — ${draft.title}")
+            appendLine()
+            appendLine("Hi team,")
+            appendLine()
+            appendLine("Thank you for the discussion. Below is a concise recap of confirmed decisions and next actions:")
+            appendLine()
+            if (draft.keyDecisions.isNotEmpty()) {
+                appendLine("**Confirmed Decisions**")
+                draft.keyDecisions.forEach { appendLine("- $it") }
+                appendLine()
+            }
+            if (draft.pendingTasks.isNotEmpty()) {
+                appendLine("**Action Items**")
+                draft.pendingTasks.forEach { appendLine("- $it") }
+                appendLine()
+            }
+            if (draft.followUps.isNotEmpty()) {
+                appendLine("**Open Follow-Ups**")
+                draft.followUps.forEach { appendLine("- $it") }
+                appendLine()
+            }
+            append("Best regards,")
+        }.trim()
+        "BOARD_MINUTES" -> buildString {
+            appendLine("## Formal Minutes: ${draft.title}")
+            appendLine()
+            appendLine("### Resolutions & Key Decisions")
+            if (draft.keyDecisions.isEmpty()) appendLine("- No formal resolutions recorded.")
+            else draft.keyDecisions.forEachIndexed { idx, item -> appendLine("${idx + 1}. $item") }
+            appendLine()
+            appendLine("### Assigned Action Register")
+            if (draft.pendingTasks.isEmpty()) appendLine("- No action items recorded.")
+            else draft.pendingTasks.forEach { appendLine("- $it") }
+            appendLine()
+            appendLine("### Discussion Summary")
+            appendLine(rawMarkdown)
+        }.trim()
+        else -> rawMarkdown
     }
 
     fun clearSearchCache() {

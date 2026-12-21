@@ -14,12 +14,15 @@ import com.personalai.primary.audio.AudioRetentionManager
 import com.personalai.primary.data.db.AsrProcessingStatus
 import com.personalai.primary.data.db.CaptureMode
 import com.personalai.primary.data.db.ExecutiveIntelligenceDao
+import com.personalai.primary.data.db.SummaryType
 import com.personalai.primary.data.db.SyncedContentDao
 import com.personalai.primary.data.db.SyncedSegmentEntity
 import com.personalai.primary.data.db.SyncedSessionEntity
 import com.personalai.primary.data.db.TranscriptDao
 import com.personalai.primary.data.db.TranscriptEntity
 import com.personalai.primary.data.prefs.PrimarySettingsRepository
+import com.personalai.primary.speaker.MeetingIntelligenceCoordinator
+import com.personalai.protocol.RemotePipelineQueueItemDto
 import com.personalai.primary.memory.AskAiAnswer
 import com.personalai.primary.memory.AskConversationTurn
 import com.personalai.primary.memory.MemoryCoordinator
@@ -106,7 +109,8 @@ class SovereignPipelineCoordinator @Inject constructor(
     private val chunkAggregator: TranscriptChunkAggregator,
     private val memoryCoordinator: MemoryCoordinator,
     private val audioRetentionManager: AudioRetentionManager,
-    private val syncExporter: SovereignVaultSyncExporter
+    private val syncExporter: SovereignVaultSyncExporter,
+    private val meetingIntelligence: dagger.Lazy<MeetingIntelligenceCoordinator>
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val drainMutex = Mutex()
@@ -227,15 +231,35 @@ class SovereignPipelineCoordinator @Inject constructor(
     suspend fun runInteractiveAsk(
         question: String,
         priorTurns: List<AskConversationTurn> = emptyList(),
+        sessionId: String? = null,
+        customSystemPrompt: String? = null,
+        toolPolicyMode: String? = null,
+        thinkingBudget: Int? = null,
+        preferredModelId: String? = null,
+        generalChatMode: Boolean = false,
+        attachedDocumentsContext: String? = null,
+        onStageChanged: ((String) -> Unit)? = null,
+        onActivityEvent: ((com.personalai.primary.memory.AskActivityEvent) -> Unit)? = null,
         onPartial: (String) -> Unit
     ): AskAiAnswer {
         return arbiter.withInteractivePriority {
             val answer = memoryCoordinator.askQuestion(
                 question = question,
                 priorTurns = priorTurns,
+                sessionId = sessionId,
+                customInstructions = customSystemPrompt,
+                toolPolicyMode = toolPolicyMode,
+                thinkingBudget = thinkingBudget,
+                preferredModelId = preferredModelId,
+                generalChatMode = generalChatMode,
+                attachedDocumentsContext = attachedDocumentsContext,
+                onStageChanged = onStageChanged,
+                onActivityEvent = onActivityEvent,
                 onStreamToken = onPartial
             )
-            syncExporter.notifyVaultMutated("ask_completed")
+            if (!generalChatMode) {
+                syncExporter.notifyVaultMutated("ask_completed")
+            }
             answer
         }
     }
@@ -282,10 +306,55 @@ class SovereignPipelineCoordinator @Inject constructor(
             return@withLock
         }
 
+        var pipelineAbortedThermal = false
         while (true) {
             val pending = syncedContentDao.getPendingAsrSegments()
-            _pipelineSnapshot.value = _pipelineSnapshot.value.copy(queuedCount = pending.size)
-            if (pending.isEmpty()) break
+            val thermalStatus = deviceTierManager.readThermalStatus()
+            val queueBySession = pending.groupBy { it.sessionId }.entries.mapIndexed { idx, (sid, segs) ->
+                val conv = runCatching { executiveDao.getConversationSession(sid) }.getOrNull()
+                val title = conv?.title?.takeIf { it.isNotBlank() } ?: "Session ${sid.take(8)}"
+                val estSec = segs.sumOf { (it.durationMs / 1000.0 * 0.45 + 3.0).toInt() }.coerceAtLeast(5)
+                RemotePipelineQueueItemDto(
+                    sessionId = sid,
+                    sessionTitle = title,
+                    stageName = if (idx == 0 && _pipelineSnapshot.value.isTranscribing) "TRANSCRIBING" else "CAPTURED",
+                    queuePosition = idx + 1,
+                    estimatedSecondsRemaining = estSec,
+                    progressFraction = if (idx == 0) 0.35f else 0.05f
+                )
+            }
+            val totalEstSec = queueBySession.sumOf { it.estimatedSecondsRemaining }
+            if (pending.isEmpty()) {
+                _pipelineSnapshot.value = _pipelineSnapshot.value.copy(
+                    queuedCount = 0,
+                    estimatedSecondsRemaining = 0,
+                    thermalPaused = false,
+                    queueItems = emptyList()
+                )
+                break
+            }
+            if (thermalStatus >= android.os.PowerManager.THERMAL_STATUS_SEVERE) {
+                pipelineAbortedThermal = true
+                _pipelineSnapshot.value = _pipelineSnapshot.value.copy(
+                    isTranscribing = false,
+                    queuedCount = pending.size,
+                    currentStageName = "THERMAL_PAUSED",
+                    estimatedSecondsRemaining = totalEstSec,
+                    thermalPaused = true,
+                    queueItems = queueBySession,
+                    backoffMessage = "Thermal cooldown active — ${pending.size} audio clip(s) safely encrypted and queued."
+                )
+                syncExporter.notifyVaultMutated("thermal_paused")
+                delay(15_000L)
+                break
+            }
+            _pipelineSnapshot.value = _pipelineSnapshot.value.copy(
+                queuedCount = pending.size,
+                currentStageName = "TRANSCRIBING",
+                estimatedSecondsRemaining = totalEstSec,
+                thermalPaused = false,
+                queueItems = queueBySession
+            )
 
             val segment = pending.first()
             val curPrimary = primarySettingsRepo.getSettings()
@@ -318,13 +387,20 @@ class SovereignPipelineCoordinator @Inject constructor(
             }
         }
 
-        _pipelineSnapshot.value = _pipelineSnapshot.value.copy(
-            isTranscribing = false,
-            activeSegmentSequence = null,
-            streamingTranscriptText = "",
-            queuedCount = syncedContentDao.getPendingAsrSegments().size
-        )
-        runCatching { audioRetentionManager.enforceRetentionPolicy() }
+        if (!pipelineAbortedThermal) {
+            _pipelineSnapshot.value = _pipelineSnapshot.value.copy(
+                isTranscribing = false,
+                activeSegmentSequence = null,
+                streamingTranscriptText = "",
+                queuedCount = syncedContentDao.getPendingAsrSegments().size,
+                estimatedSecondsRemaining = 0,
+                thermalPaused = false,
+                queueItems = emptyList()
+            )
+            val cleanupReport = runCatching { audioRetentionManager.enforceRetentionPolicy() }.getOrNull()
+            val finalStage = if ((cleanupReport?.deletedChunks ?: 0) > 0) "AUDIO_SHREDDED" else "SYNCED"
+            _pipelineSnapshot.value = _pipelineSnapshot.value.copy(currentStageName = finalStage)
+        }
     }
 
     private sealed interface SegmentProcessOutcome {
@@ -395,10 +471,15 @@ class SovereignPipelineCoordinator @Inject constructor(
                 val finalText = if (hasSpeechText) cleanedText else TranscriptionCoordinator.NO_SPEECH_PLACEHOLDER
                 val now = System.currentTimeMillis()
 
+                val convForSeg = runCatching { executiveDao.getConversationSession(segment.sessionId) }.getOrNull()
                 val existing = transcriptDao.getBySegmentId(segment.segmentId)
                 val resolvedSpeakerLabel = existing?.speakerLabel ?: runCatching {
-                    val conv = executiveDao.getConversationSession(segment.sessionId)
-                    if (conv?.captureMode == CaptureMode.VOICE_JOURNAL) "Principal" else null
+                    when {
+                        convForSeg?.captureMode == CaptureMode.MEETING && segment.sourceDeviceId.endsWith(":MIC") -> "You (Mic)"
+                        convForSeg?.captureMode == CaptureMode.MEETING && segment.sourceDeviceId.endsWith(":SYSTEM") -> "System Audio"
+                        convForSeg?.captureMode == CaptureMode.VOICE_JOURNAL || convForSeg?.captureMode == CaptureMode.QUICK_CAPTURE -> "Principal"
+                        else -> null
+                    }
                 }.getOrNull()
                 val saved = if (existing != null) {
                     transcriptDao.updateInPlace(
@@ -409,11 +490,14 @@ class SovereignPipelineCoordinator @Inject constructor(
                         asrProvider = output.providerLabel,
                         createdAtMs = now
                     )
+                    if (existing.speakerLabel == null && resolvedSpeakerLabel != null) {
+                        transcriptDao.updateSpeakerLabel(existing.transcriptId, resolvedSpeakerLabel)
+                    }
                     existing.copy(
                         text = finalText,
                         language = output.detectedLanguage,
                         confidence = output.confidence,
-                        speakerLabel = resolvedSpeakerLabel,
+                        speakerLabel = existing.speakerLabel ?: resolvedSpeakerLabel,
                         asrProvider = output.providerLabel,
                         createdAtMs = now
                     )
@@ -439,6 +523,32 @@ class SovereignPipelineCoordinator @Inject constructor(
 
                 syncedContentDao.updateAsrStatus(segment.segmentId, AsrProcessingStatus.COMPLETED, null)
                 val remainingForSession = syncedContentDao.getIncompleteAsrCountForSession(segment.sessionId)
+                if (remainingForSession == 0 && hasSpeechText) {
+                    when (convForSeg?.captureMode) {
+                        CaptureMode.MEETING -> {
+                            if (convForSeg.recordingState != "RECORDING") {
+                                _pipelineSnapshot.value = _pipelineSnapshot.value.copy(currentStageName = "DIARIZING")
+                                runCatching { meetingIntelligence.get().runSessionDiarization(segment.sessionId) }
+                                _pipelineSnapshot.value = _pipelineSnapshot.value.copy(currentStageName = "SUMMARIZING")
+                                runCatching { meetingIntelligence.get().generateMeetingSummary(segment.sessionId) }
+                            }
+                        }
+                        CaptureMode.VOICE_JOURNAL, CaptureMode.QUICK_CAPTURE -> {
+                            val trs = runCatching { transcriptDao.getBySession(segment.sessionId) }.getOrDefault(emptyList())
+                            val totalChars = trs.sumOf { it.text.length }
+                            if (trs.size >= 2 || totalChars >= 160) {
+                                _pipelineSnapshot.value = _pipelineSnapshot.value.copy(currentStageName = "SUMMARIZING")
+                                runCatching {
+                                    memoryCoordinator.generateSummary(
+                                        summaryType = SummaryType.CONVERSATION,
+                                        sessionId = segment.sessionId
+                                    )
+                                }
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
                 if (remainingForSession == 0) {
                     runCatching {
                         executiveDao.updateConversationSessionProcessingState(
@@ -456,26 +566,35 @@ class SovereignPipelineCoordinator @Inject constructor(
                     lastError = null
                 )
 
-                if (hasSpeechText) {
-                    runCatching { audioRetentionManager.onTranscriptionConfirmed(segment.segmentId) }
-                }
+                val shreddedNow = if (hasSpeechText) {
+                    runCatching { audioRetentionManager.onTranscriptionConfirmed(segment.segmentId) }.getOrDefault(false)
+                } else false
 
                 // In Mode A (16/24GB), extract memories immediately; in Mode B (12GB), RollingBatchExtractionWorker
                 // batches extraction every 15–30 min so < 3.8 GB PSS is maintained while recording.
                 if (hasSpeechText && autoExtract && keepLlmWarm) {
                     scope.launch {
                         arbiter.withBackgroundExtractionPriority {
-                            _pipelineSnapshot.value = _pipelineSnapshot.value.copy(isExtracting = true)
+                            _pipelineSnapshot.value = _pipelineSnapshot.value.copy(
+                                isExtracting = true,
+                                currentStageName = "SUMMARIZING"
+                            )
                             try {
                                 memoryCoordinator.extractPendingTranscripts()
                             } finally {
-                                _pipelineSnapshot.value = _pipelineSnapshot.value.copy(isExtracting = false)
+                                _pipelineSnapshot.value = _pipelineSnapshot.value.copy(
+                                    isExtracting = false,
+                                    currentStageName = if (shreddedNow) "AUDIO_SHREDDED" else "SYNCED"
+                                )
                                 syncExporter.notifyVaultMutated("memory_extracted")
                             }
                         }
                     }
                 }
-                syncExporter.notifyVaultMutated("asr_completed")
+                _pipelineSnapshot.value = _pipelineSnapshot.value.copy(
+                    currentStageName = if (shreddedNow) "AUDIO_SHREDDED" else "SYNCED"
+                )
+                syncExporter.notifyVaultMutated(if (remainingForSession == 0) "session_pipeline_completed" else "asr_completed")
                 SegmentProcessOutcome.SUCCESS
             },
             onFailure = { err ->
@@ -495,6 +614,29 @@ class SovereignPipelineCoordinator @Inject constructor(
                 }
             }
         )
+    }
+
+    fun finalizeMeetingSessionIfReady(sessionId: String) {
+        scope.launch {
+            val conv = runCatching { executiveDao.getConversationSession(sessionId) }.getOrNull() ?: return@launch
+            if (conv.captureMode != CaptureMode.MEETING) return@launch
+            val incomplete = runCatching { syncedContentDao.getIncompleteAsrCountForSession(sessionId) }.getOrDefault(1)
+            val total = runCatching { syncedContentDao.getSegmentsCountForSession(sessionId) }.getOrDefault(0)
+            if (incomplete > 0 || total == 0) return@launch
+            _pipelineSnapshot.value = _pipelineSnapshot.value.copy(currentStageName = "DIARIZING")
+            runCatching { meetingIntelligence.get().runSessionDiarization(sessionId) }
+            _pipelineSnapshot.value = _pipelineSnapshot.value.copy(currentStageName = "SUMMARIZING")
+            runCatching { meetingIntelligence.get().generateMeetingSummary(sessionId) }
+            runCatching {
+                executiveDao.updateConversationSessionProcessingState(
+                    sessionId = sessionId,
+                    processingState = "COMPLETED",
+                    updatedAtMs = System.currentTimeMillis()
+                )
+            }
+            _pipelineSnapshot.value = _pipelineSnapshot.value.copy(currentStageName = "SYNCED")
+            syncExporter.notifyVaultMutated("meeting_finalized")
+        }
     }
 
     companion object {

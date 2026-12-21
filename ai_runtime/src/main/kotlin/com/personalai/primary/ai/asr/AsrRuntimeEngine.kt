@@ -1,21 +1,17 @@
 package com.personalai.primary.ai.asr
 
-import android.os.SystemClock
 import com.personalai.primary.ai.contracts.AsrAccelerator
 import com.personalai.primary.ai.contracts.AsrBackend
 import com.personalai.primary.ai.contracts.AsrBackendId
 import com.personalai.primary.ai.contracts.AsrEngine
 import com.personalai.primary.ai.contracts.AsrEngineRequest
 import com.personalai.primary.ai.contracts.AsrEngineResult
-import com.personalai.primary.ai.contracts.TimedTranscriptSegment
 import com.personalai.primary.ai.models.LocalModelRegistry
+import com.personalai.primary.ai.runtime.DynamicAsrEngine
 import com.personalai.primary.asr.AndroidOnDeviceAsrProvider
-import com.personalai.primary.asr.AsrRequest
 import com.personalai.primary.data.prefs.PrimarySettingsRepository
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import javax.inject.Inject
-import javax.inject.Singleton
 
 /**
  * Pluggable in-app ASR orchestrator routing audio chunks across:
@@ -25,8 +21,7 @@ import javax.inject.Singleton
  * 4. Gemma 4 Native Audio (Zero-Extra-RAM shared LiteRT-LM encoder)
  * 5. Android On-Device Speech (optional system fallback when weights aren't sideloaded)
  */
-@Singleton
-class AsrRuntimeEngine @Inject constructor(
+class AsrRuntimeEngine(
     private val modelRegistry: LocalModelRegistry,
     private val settingsRepo: PrimarySettingsRepository,
     private val mayaBackend: MayaTranscribeBackend,
@@ -160,32 +155,6 @@ class AsrRuntimeEngine @Inject constructor(
     private suspend fun transcribeViaAndroidFallback(
         request: AsrEngineRequest,
         onPartial: ((String) -> Unit)?
-    ): Result<AsrEngineResult> {
-        val pcm = WavAudioUtils.decodeWavToMono16k(request.wavBytes, request.sampleRateHz)
-        val t0 = SystemClock.elapsedRealtime()
-        return androidFallbackProvider.transcribe(
-            AsrRequest(
-                segmentId = request.segmentId,
-                wavBytes = request.wavBytes,
-                languageMode = request.languageMode
-            )
-        ).map { legacy ->
-            val inferenceMs = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
-            val clean = legacy.text.trim()
-            onPartial?.invoke(clean)
-            AsrEngineResult(
-                text = clean,
-                segments = if (clean.isNotEmpty()) listOf(TimedTranscriptSegment(0L, pcm.durationMs, clean)) else emptyList(),
-                detectedLanguage = legacy.detectedLanguage,
-                scriptMetadata = WavAudioUtils.classifyScript(clean),
-                confidence = legacy.confidence,
-                backendId = AsrBackendId.ANDROID_ON_DEVICE_FALLBACK,
-                modelId = "android-soda",
-                providerLabel = legacy.providerName,
-                inferenceMs = inferenceMs,
-                audioDurationMs = pcm.durationMs,
-                rtf = inferenceMs.toFloat() / pcm.durationMs.coerceAtLeast(1L).toFloat()
-            )
-        }
-    }
+    ): Result<AsrEngineResult> =
+        DynamicAsrEngine.transcribeViaAndroidFallback(androidFallbackProvider, request, onPartial)
 }

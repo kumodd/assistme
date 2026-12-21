@@ -26,9 +26,11 @@ public final class RemoteAudioPlayer: NSObject, AVAudioPlayerDelegate {
         }
         stop()
         do {
+            #if os(iOS)
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
             try session.setActive(true)
+            #endif
             let p = try AVAudioPlayer(data: wavData, fileTypeHint: AVFileType.wav.rawValue)
             p.delegate = self
             p.prepareToPlay()
@@ -54,7 +56,9 @@ public final class RemoteAudioPlayer: NSObject, AVAudioPlayerDelegate {
         player = nil
         playingSegmentId = nil
         playbackProgress = 0
+        #if os(iOS)
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        #endif
     }
 
     public func clearCache() {

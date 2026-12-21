@@ -75,8 +75,7 @@ import com.personalai.primary.ai.models.ModelSlotSpec
 import com.personalai.primary.ai.models.RecommendedPackPlan
 import com.personalai.primary.ai.models.RecommendedPackResolver
 import com.personalai.primary.ai.runtime.RuntimeResidencySnapshot
-import com.personalai.primary.kiosk.KioskPolicyRules
-import com.personalai.primary.kiosk.KioskRestrictions
+import com.personalai.primary.ui.components.AiRuntimePackCard
 import com.personalai.primary.ui.theme.SecondMindColors
 import kotlinx.coroutines.launch
 
@@ -259,6 +258,15 @@ fun LocalModelManagerScreen(
                 onCancelDownloads = viewModel::cancelAllDownloads,
                 onReleaseRam = viewModel::unloadTransientModels,
                 onOpenStarterPack = { showRecommendedPackDialog = true }
+            )
+
+            AiRuntimePackCard(
+                state = uiState.aiRuntimeState,
+                isDarkVault = false,
+                onInstall = viewModel::installAiRuntime,
+                onCancel = viewModel::cancelAiRuntimeInstall,
+                onConfirmIntent = viewModel::launchAiRuntimeConfirmation,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
             )
 
             ModelCategoryTabs(
@@ -620,7 +628,7 @@ private fun CompactRamStatusStrip(
                         color = SecondMindColors.PrimaryInk
                     )
                     Text(
-                        text = "· ${residency.activeProfile.label.substringBefore(" ")} (${"%.0f".format(residency.detectedRamGb)}GB)",
+                        text = "· ${residency.activeProfile.label.substringBefore(" •")} (${"%.0f".format(residency.detectedRamGb)}GB)",
                         style = MaterialTheme.typography.labelSmall,
                         color = SecondMindColors.MutedText,
                         maxLines = 1,
@@ -769,7 +777,7 @@ private fun formatModelSize(status: LocalModelStatus?): String {
     return when {
         status.sizeBytes >= 1024L * 1024L * 1024L -> "%.2f GB".format(status.sizeBytes / (1024.0 * 1024.0 * 1024.0))
         status.sizeBytes > 0L -> "%.1f MB".format(status.sizeBytes / (1024.0 * 1024.0))
-        else -> if (status.spec.approxDownloadSizeMb > 0) "~${status.spec.approxDownloadSizeMb} MB" else "Shared"
+        else -> if (status.spec.approxDownloadSizeMb > 0) "~${status.spec.approxDownloadSizeMb} MB" else if (status.isPresent) "Shared" else "Needs Gemma 4"
     }
 }
 
@@ -798,7 +806,7 @@ private fun LocalModelSlotCard(
     val (stateLabel, dotColor) = when {
         isDownloading -> "Downloading" to SecondMindColors.CyanAccent
         isLoadedInRam -> "Loaded" to SecondMindColors.EmeraldPrivacy
-        status.spec.isVirtualSharedLlm -> "Shared" to SecondMindColors.MutedText
+        status.spec.isVirtualSharedLlm -> (if (status.isPresent) "Shared" else "Requires Gemma 4") to SecondMindColors.MutedText
         status.isPresent -> "Ready" to SecondMindColors.EmeraldPrivacy
         else -> "Not installed" to SecondMindColors.AmberHighlight
     }
@@ -868,7 +876,7 @@ private fun LocalModelSlotCard(
                     }
                     status.spec.isVirtualSharedLlm -> {
                         StatusPill(
-                            label = "Shared",
+                            label = if (status.isPresent) "Shared" else "Unavailable",
                             dotColor = SecondMindColors.CyanAccent,
                             containerColor = SecondMindColors.BlueSoftContainer
                         )

@@ -456,15 +456,48 @@ class SovereignVaultService : LifecycleService() {
         }
     }
 
+    private data class NotificationSignature(
+        val state: SovereignCaptureState,
+        val captureMode: CaptureMode,
+        val sessionClipsCount: Int,
+        val isTranscribing: Boolean,
+        val activeSegmentSequence: Long?,
+        val queuedCount: Int
+    )
+
     private fun startNotificationObserver() {
         notificationObserverJob?.cancel()
+        var lastNotifyElapsedMs = 0L
+        var lastSig: NotificationSignature? = null
         notificationObserverJob = lifecycleScope.launch {
             combine(
                 stateMachine.captureSnapshot,
                 pipelineCoordinator.pipelineSnapshot
-            ) { cap, pipe -> cap to pipe }.collect {
-                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                nm.notify(NOTIFICATION_ID, buildNotification())
+            ) { cap, pipe ->
+                NotificationSignature(
+                    state = cap.state,
+                    captureMode = cap.captureMode,
+                    sessionClipsCount = cap.sessionClipsCount,
+                    isTranscribing = pipe.isTranscribing,
+                    activeSegmentSequence = pipe.activeSegmentSequence,
+                    queuedCount = pipe.queuedCount
+                )
+            }.collect { sig ->
+                val now = SystemClock.elapsedRealtime()
+                val urgentTransition = lastSig == null ||
+                    sig.state != lastSig?.state ||
+                    sig.captureMode != lastSig?.captureMode
+                if (!urgentTransition && (sig == lastSig || now - lastNotifyElapsedMs < 600L)) {
+                    return@collect
+                }
+                lastSig = sig
+                lastNotifyElapsedMs = now
+                runCatching {
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    nm.notify(NOTIFICATION_ID, buildNotification())
+                }.onFailure { err ->
+                    Log.w(TAG, "Ignoring notification update error: ${err.message}")
+                }
             }
         }
     }

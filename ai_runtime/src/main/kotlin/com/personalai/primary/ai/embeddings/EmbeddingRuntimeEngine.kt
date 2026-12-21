@@ -8,8 +8,6 @@ import com.personalai.primary.memory.LocalSemanticEmbedder
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
-import javax.inject.Inject
-import javax.inject.Singleton
 
 /**
  * Unified local embedding engine coordinating:
@@ -17,8 +15,7 @@ import javax.inject.Singleton
  * 2. `Multilingual-E5-Small` via ONNX Runtime (benchmark alternative)
  * 3. `LocalSemanticEmbedder` 256-dim hash encoder (zero-download deterministic fallback)
  */
-@Singleton
-class EmbeddingRuntimeEngine @Inject constructor(
+class EmbeddingRuntimeEngine(
     private val modelRegistry: LocalModelRegistry,
     private val settingsRepo: PrimarySettingsRepository,
     private val liteRtEmbedder: LiteRtEmbeddingEngine,

@@ -48,12 +48,12 @@ class SecondMindProductivityTest {
     }
 
     @Test
-    fun `shouldAllowAutoShred protects pending and processing audio chunks until ASR finishes`() {
+    fun `shouldAllowAutoShred protects pending, processing, and failed audio chunks until ASR succeeds`() {
         assertFalse(AudioRetentionManager.shouldAllowAutoShred(AsrProcessingStatus.PENDING, audioDeleted = false))
         assertFalse(AudioRetentionManager.shouldAllowAutoShred(AsrProcessingStatus.PROCESSING, audioDeleted = false))
         assertFalse(AudioRetentionManager.shouldAllowAutoShred(AsrProcessingStatus.COMPLETED, audioDeleted = true))
         assertTrue(AudioRetentionManager.shouldAllowAutoShred(AsrProcessingStatus.COMPLETED, audioDeleted = false))
-        assertTrue(AudioRetentionManager.shouldAllowAutoShred(AsrProcessingStatus.FAILED, audioDeleted = false))
+        assertFalse(AudioRetentionManager.shouldAllowAutoShred(AsrProcessingStatus.FAILED, audioDeleted = false))
     }
 
     @Test

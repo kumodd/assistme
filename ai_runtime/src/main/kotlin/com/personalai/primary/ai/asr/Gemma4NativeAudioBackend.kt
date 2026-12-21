@@ -10,15 +10,12 @@ import com.personalai.primary.ai.contracts.LlmEngine
 import com.personalai.primary.ai.contracts.TimedTranscriptSegment
 import com.personalai.primary.asr.LanguageDetector
 import java.io.File
-import javax.inject.Inject
-import javax.inject.Singleton
 
 /**
  * Zero-extra-RAM ASR experiment routing audio chunks directly to the already-loaded
  * Gemma 4 E2B / E4B LiteRT-LM audio encoder.
  */
-@Singleton
-class Gemma4NativeAudioBackend @Inject constructor(
+class Gemma4NativeAudioBackend(
     private val llmEngine: LlmEngine
 ) : AsrBackend {
 

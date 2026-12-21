@@ -2,18 +2,19 @@ package com.personalai.primary.di
 
 import android.content.Context
 import androidx.room.Room
-import com.personalai.primary.ai.asr.AsrRuntimeEngine
+import com.personalai.primary.ai.runtime.DynamicAsrEngine
 import com.personalai.primary.ai.contracts.AsrEngine
 import com.personalai.primary.ai.contracts.EmbeddingEngine
 import com.personalai.primary.ai.contracts.LlmEngine
-import com.personalai.primary.ai.embeddings.EmbeddingRuntimeEngine
-import com.personalai.primary.ai.llm.LiteRtLmEngine
+import com.personalai.primary.ai.runtime.DynamicEmbeddingEngine
+import com.personalai.primary.ai.runtime.DynamicLlmEngine
 import com.personalai.primary.data.db.CommandAuditDao
 import com.personalai.primary.data.db.ExecutiveGraphDao
 import com.personalai.primary.data.db.ExecutiveIntelligenceDao
 import com.personalai.primary.data.db.MemoryDao
 import com.personalai.primary.data.db.PairedRecorderDao
 import com.personalai.primary.data.db.PrimaryDatabase
+import com.personalai.primary.data.db.SessionBookmarkDao
 import com.personalai.primary.data.db.SovereignSyncDao
 import com.personalai.primary.data.db.SpeakerMeetingDao
 import com.personalai.primary.data.db.SyncedContentDao
@@ -65,7 +66,8 @@ object PrimaryModule {
                 PrimaryDatabase.MIGRATION_7_8,
                 PrimaryDatabase.MIGRATION_8_9,
                 PrimaryDatabase.MIGRATION_9_10,
-                PrimaryDatabase.MIGRATION_10_11
+                PrimaryDatabase.MIGRATION_10_11,
+                PrimaryDatabase.MIGRATION_11_12
             )
             .build()
     }
@@ -101,6 +103,9 @@ object PrimaryModule {
     fun provideExecutiveGraphDao(db: PrimaryDatabase): ExecutiveGraphDao = db.executiveGraphDao()
 
     @Provides
+    fun provideSessionBookmarkDao(db: PrimaryDatabase): SessionBookmarkDao = db.sessionBookmarkDao()
+
+    @Provides
     @Singleton
     fun provideSovereignMirrorDatabase(
         @ApplicationContext context: Context,
@@ -133,13 +138,13 @@ abstract class LocalAiBindingsModule {
 
     @Binds
     @Singleton
-    abstract fun bindAsrEngine(impl: AsrRuntimeEngine): AsrEngine
+    abstract fun bindAsrEngine(impl: DynamicAsrEngine): AsrEngine
 
     @Binds
     @Singleton
-    abstract fun bindLlmEngine(impl: LiteRtLmEngine): LlmEngine
+    abstract fun bindLlmEngine(impl: DynamicLlmEngine): LlmEngine
 
     @Binds
     @Singleton
-    abstract fun bindEmbeddingEngine(impl: EmbeddingRuntimeEngine): EmbeddingEngine
+    abstract fun bindEmbeddingEngine(impl: DynamicEmbeddingEngine): EmbeddingEngine
 }

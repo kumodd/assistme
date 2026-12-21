@@ -30,6 +30,7 @@ data class SovereignVaultSettings(
     val useStreamingAsr: Boolean = true,
     val privacyKillSwitch: Boolean = false,
     val remoteBleHostEnabled: Boolean = false,
+    val vaultTabEnabled: Boolean = true,
     val minFreeStorageMb: Long = 250L,
     val minBatteryPct: Int = 5
 ) {
@@ -61,6 +62,7 @@ class SovereignSettingsRepository @Inject constructor(
         val USE_STREAMING_ASR = booleanPreferencesKey("sv_use_streaming_asr")
         val PRIVACY_KILL_SWITCH = booleanPreferencesKey("sv_privacy_kill_switch")
         val REMOTE_BLE_HOST_ENABLED = booleanPreferencesKey("sv_remote_ble_host_enabled")
+        val VAULT_TAB_ENABLED = booleanPreferencesKey("sv_vault_tab_enabled")
         val SEQUENCE_COUNTER = longPreferencesKey("sv_sequence_counter")
         val VAULT_REVISION = longPreferencesKey("sv_vault_revision")
     }
@@ -78,7 +80,8 @@ class SovereignSettingsRepository @Inject constructor(
             audioSource = source,
             useStreamingAsr = prefs[Keys.USE_STREAMING_ASR] ?: true,
             privacyKillSwitch = prefs[Keys.PRIVACY_KILL_SWITCH] ?: false,
-            remoteBleHostEnabled = prefs[Keys.REMOTE_BLE_HOST_ENABLED] ?: false
+            remoteBleHostEnabled = prefs[Keys.REMOTE_BLE_HOST_ENABLED] ?: false,
+            vaultTabEnabled = prefs[Keys.VAULT_TAB_ENABLED] ?: true
         )
     }
 
@@ -126,6 +129,10 @@ class SovereignSettingsRepository @Inject constructor(
 
     suspend fun setPrivacyKillSwitch(enabled: Boolean) {
         context.sovereignDataStore.edit { it[Keys.PRIVACY_KILL_SWITCH] = enabled }
+    }
+
+    suspend fun setVaultTabEnabled(enabled: Boolean) {
+        context.sovereignDataStore.edit { it[Keys.VAULT_TAB_ENABLED] = enabled }
     }
 
     suspend fun nextSequenceNumber(): Long {

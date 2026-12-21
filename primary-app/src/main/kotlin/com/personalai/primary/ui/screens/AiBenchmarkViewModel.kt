@@ -17,8 +17,9 @@ import com.personalai.primary.ai.models.ModelCategory
 import com.personalai.primary.ai.models.ModelDownloadManager
 import com.personalai.primary.ai.models.ModelDownloadProgress
 import com.personalai.primary.ai.models.ModelSlotSpec
+import com.personalai.primary.ai.runtime.AiRuntimeInstallState
 import com.personalai.primary.ai.runtime.DeviceTierManager
-import com.personalai.primary.kiosk.KioskModeManager
+import com.personalai.primary.ai.runtime.DynamicAiRuntimeManager
 import com.personalai.primary.ai.runtime.RuntimeResidencySnapshot
 import com.personalai.primary.data.prefs.PrimarySettingsRepository
 import com.personalai.primary.security.PrimaryCredentialsStore
@@ -63,7 +64,8 @@ data class AiBenchmarkUiState(
     val isRunningBenchmark: Boolean = false,
     val benchmarkStageText: String = "",
     val latestReport: AiBenchmarkReport? = null,
-    val savedReports: List<SavedBenchmarkFile> = emptyList()
+    val savedReports: List<SavedBenchmarkFile> = emptyList(),
+    val aiRuntimeState: AiRuntimeInstallState = AiRuntimeInstallState.Checking
 )
 
 @HiltViewModel
@@ -78,7 +80,7 @@ class AiBenchmarkViewModel @Inject constructor(
     private val llmEngine: LlmEngine,
     private val embeddingEngine: EmbeddingEngine,
     private val speakerEmbeddingService: SpeakerEmbeddingService,
-    private val kioskModeManager: KioskModeManager
+    private val aiRuntimeManager: DynamicAiRuntimeManager
 ) : ViewModel() {
 
     private val _hasHfToken = MutableStateFlow(credentialsStore.hasHuggingFaceToken())
@@ -144,13 +146,18 @@ class AiBenchmarkViewModel @Inject constructor(
         )
     }
 
+    private val savedAndRuntimeFlow = combine(
+        _savedReports,
+        aiRuntimeManager.state
+    ) { saved, runtimeState -> saved to runtimeState }
+
     val uiState: StateFlow<AiBenchmarkUiState> = combine(
         managerGroupFlow,
         benchConfigFlow,
         _isRunning,
         _stageText,
         _latestReport,
-        _savedReports
+        savedAndRuntimeFlow
     ) { vals ->
         val mgr = vals[0] as ManagerGroup
         val cfg = vals[1] as BenchConfigGroup
@@ -158,7 +165,7 @@ class AiBenchmarkViewModel @Inject constructor(
         val stage = vals[3] as String
         val report = vals[4] as AiBenchmarkReport?
         @Suppress("UNCHECKED_CAST")
-        val saved = vals[5] as List<SavedBenchmarkFile>
+        val savedPair = vals[5] as Pair<List<SavedBenchmarkFile>, AiRuntimeInstallState>
         AiBenchmarkUiState(
             models = mgr.models,
             residency = mgr.residency,
@@ -179,7 +186,8 @@ class AiBenchmarkViewModel @Inject constructor(
             isRunningBenchmark = running,
             benchmarkStageText = stage,
             latestReport = report,
-            savedReports = saved
+            savedReports = savedPair.first,
+            aiRuntimeState = savedPair.second
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), AiBenchmarkUiState())
 
@@ -403,17 +411,24 @@ class AiBenchmarkViewModel @Inject constructor(
         }
     }
 
+    fun installAiRuntime() = aiRuntimeManager.installOnDemand()
+
+    fun cancelAiRuntimeInstall() = aiRuntimeManager.cancelDownload()
+
+    fun launchAiRuntimeConfirmation(
+        activity: android.app.Activity?,
+        launcher: androidx.activity.result.ActivityResultLauncher<androidx.activity.result.IntentSenderRequest>
+    ) = aiRuntimeManager.launchConfirmation(activity, launcher)
+
     fun downloadModel(modelId: String, customUrl: String? = null, forceRedownload: Boolean = false) {
-        if (!kioskModeManager.canDownloadModels()) {
-            _notice.value = "Model downloads are disabled outside admin maintenance mode."
-            return
-        }
+        aiRuntimeManager.installOnDemand()
         downloadManager.enqueueDownload(modelId, customUrlOverride = customUrl, forceRedownload = forceRedownload)
             .onSuccess { msg -> _notice.value = msg }
             .onFailure { err -> _notice.value = "Download error: ${err.message}" }
     }
 
     fun downloadRecommendedPack() {
+        aiRuntimeManager.installOnDemand()
         val snap = deviceTierManager.snapshot.value
         val count = downloadManager.enqueueRecommendedPack(
             isTier2 = snap.activeProfile.isModeA,
@@ -427,6 +442,7 @@ class AiBenchmarkViewModel @Inject constructor(
     }
 
     fun downloadAllMissing() {
+        aiRuntimeManager.installOnDemand()
         val count = downloadManager.enqueueDownloadAllMissing(includeGated = credentialsStore.hasHuggingFaceToken())
         _notice.value = if (count > 0) {
             "Queued $count missing model(s) for one-time HTTPS download."

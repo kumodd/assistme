@@ -5,7 +5,8 @@ import kotlinx.serialization.Serializable
 @Serializable
 enum class CaptureDeviceType {
     ANDROID,
-    IPHONE
+    IPHONE,
+    MACOS
 }
 
 @Serializable
@@ -79,6 +80,23 @@ object CaptureModePolicy {
         val parsed = UnifiedRecordingMode.fromWire(modeName) ?: return false
         return parsed.requiredDevice == CaptureDeviceType.IPHONE
     }
+
+    fun canMacosCapture(modeName: String?): Boolean {
+        val parsed = UnifiedRecordingMode.fromWire(modeName) ?: return false
+        return parsed == UnifiedRecordingMode.MEETING
+    }
+
+    fun canCompanionPushAudio(
+        modeName: String?,
+        captureDeviceName: String? = null,
+        sourceDeviceId: String? = null
+    ): Boolean {
+        if (canIphoneCapture(modeName)) return true
+        val parsed = UnifiedRecordingMode.fromWire(modeName) ?: return false
+        if (parsed != UnifiedRecordingMode.MEETING) return false
+        return captureDeviceName.equals(CaptureDeviceType.MACOS.name, ignoreCase = true) ||
+            sourceDeviceId?.startsWith("mac_", ignoreCase = true) == true
+    }
 }
 
 @Serializable
@@ -121,6 +139,50 @@ enum class SovereignPipelineAction {
     PURGE_EXPIRED_AUDIO,
     DELETE_SEGMENT_AUDIO,
     REFRESH_LOCAL_AI
+}
+
+@Serializable
+data class RemotePipelineQueueItemDto(
+    val sessionId: String,
+    val sessionTitle: String = "",
+    val stageName: String = "CAPTURED",
+    val queuePosition: Int = 1,
+    val estimatedSecondsRemaining: Int = 0,
+    val progressFraction: Float = 0f
+)
+
+@Serializable
+data class RemoteSpeakerTurnDto(
+    val turnId: String,
+    val sessionId: String,
+    val segmentId: String? = null,
+    val speakerLabel: String,
+    val speakerDisplayName: String = "",
+    val speakerProfileId: String? = null,
+    val text: String = "",
+    val startTimeMs: Long = 0L,
+    val endTimeMs: Long = 0L,
+    val confidence: Float = 0.8f,
+    val sequenceIndex: Int = 0,
+    val isUserCorrected: Boolean = false
+)
+
+@Serializable
+data class RemoteSessionBookmarkDto(
+    val bookmarkId: String,
+    val sessionId: String,
+    val timestampMs: Long = 0L,
+    val relativeMs: Long = 0L,
+    val label: String = "Highlight",
+    val note: String = "",
+    val createdAtMs: Long = 0L
+)
+
+@Serializable
+enum class SovereignSyncTier {
+    FULL,
+    TIER1_EXEC,
+    TIER2_TRANSCRIPTS
 }
 
 @Serializable
@@ -183,7 +245,17 @@ data class SovereignLiveStatusPayload(
     val micPermissionGranted: Boolean = true,
     val standbyReadyAfterStop: Boolean = false,
     val lastFinalizedSessionId: String? = null,
-    val importedIphonePendingCount: Int = 0
+    val importedIphonePendingCount: Int = 0,
+    val pipelineStageName: String? = null,
+    val estimatedQueueSecondsRemaining: Int = 0,
+    val thermalPaused: Boolean = false,
+    val activeSessionBookmarkCount: Int = 0,
+    val pipelineQueueItems: List<RemotePipelineQueueItemDto> = emptyList(),
+    val textModelLoaded: Boolean = false,
+    val loadedTextModelId: String? = null,
+    val asrModelLoaded: Boolean = false,
+    val embeddingModelLoaded: Boolean = false,
+    val vaultTabEnabled: Boolean = true
 )
 
 @Serializable
@@ -209,20 +281,31 @@ data class SovereignConfigUpdatePayload(
     val llmProviderName: String? = null,
     val autoTranscribe: Boolean? = null,
     val autoExtractMemory: Boolean? = null,
-    val audioRetentionPolicyName: String? = null
+    val audioRetentionPolicyName: String? = null,
+    val vaultTabEnabled: Boolean? = null
 )
 
 @Serializable
 data class AskPriorTurnDto(
     val question: String,
-    val answer: String
+    val answer: String,
+    val citedTranscriptIds: List<String> = emptyList(),
+    val citedSessionIds: List<String> = emptyList(),
+    val temporalLabel: String? = null
 )
 
 @Serializable
 data class SovereignAskRequestPayload(
     val queryId: String,
     val question: String,
-    val priorTurns: List<AskPriorTurnDto> = emptyList()
+    val priorTurns: List<AskPriorTurnDto> = emptyList(),
+    val sessionId: String? = null,
+    val customSystemPrompt: String? = null,
+    val toolPolicyMode: String? = null,
+    val thinkingBudget: Int? = null,
+    val preferredModelId: String? = null,
+    val generalChatMode: Boolean = false,
+    val attachedDocumentsContext: String? = null
 )
 
 @Serializable
@@ -263,7 +346,14 @@ data class SovereignAskStreamEventPayload(
     val errorMessage: String? = null,
     val vaultRevision: Long = 0L,
     val detectedIntentLabel: String? = null,
-    val retrievalChannelsUsed: List<String> = emptyList()
+    val retrievalChannelsUsed: List<String> = emptyList(),
+    val stageLabel: String? = null,
+    val stageCode: String? = null,
+    val activeModelId: String? = null,
+    val activeToolName: String? = null,
+    val thinkingTokens: Int = 0,
+    val thinkingDurationMs: Long = 0L,
+    val elapsedMs: Long = 0L
 )
 
 @Serializable
@@ -293,7 +383,12 @@ enum class SovereignMutationType {
     UPDATE_DECISION_STATUS,
     UPDATE_OPPORTUNITY_STAGE,
     MARK_QUESTION_ANSWERED,
-    BACKFILL_EXECUTIVE_RECORDS
+    BACKFILL_EXECUTIVE_RECORDS,
+    ADD_SESSION_BOOKMARK,
+    RENAME_SPEAKER_CLUSTER,
+    EDIT_TRANSCRIPT_TEXT,
+    UPDATE_COMMITMENT_OWNER,
+    RENAME_SESSION
 }
 
 @Serializable
@@ -319,7 +414,14 @@ data class SovereignVaultMutationPayload(
     val attributionName: String? = null,
     val stageName: String? = null,
     val verificationStatusName: String? = null,
-    val nextStep: String? = null
+    val nextStep: String? = null,
+    val sessionId: String? = null,
+    val segmentId: String? = null,
+    val transcriptId: String? = null,
+    val turnId: String? = null,
+    val timestampMs: Long? = null,
+    val speakerLabel: String? = null,
+    val ownerName: String? = null
 )
 
 @Serializable
@@ -341,7 +443,9 @@ enum class SovereignReportType {
 
 @Serializable
 data class SovereignReportRequestPayload(
-    val reportType: SovereignReportType
+    val reportType: SovereignReportType,
+    val sessionId: String? = null,
+    val templateKey: String? = null
 )
 
 @Serializable
@@ -356,7 +460,9 @@ data class SovereignReportResponsePayload(
 data class SovereignSyncDeltaRequestPayload(
     val sinceRevision: Long = 0L,
     val sinceTimestampMs: Long = 0L,
-    val preferL2cap: Boolean = true
+    val preferL2cap: Boolean = true,
+    val syncTier: SovereignSyncTier = SovereignSyncTier.FULL,
+    val targetSessionId: String? = null
 )
 
 @Serializable
@@ -368,7 +474,9 @@ data class SovereignSyncDeltaResponsePayload(
     val totalItemCount: Int = 0,
     val message: String = "OK",
     val protocolVersion: Int = 2,
-    val payloadSha256: String? = null
+    val payloadSha256: String? = null,
+    val syncTier: SovereignSyncTier = SovereignSyncTier.FULL,
+    val hasMoreTranscripts: Boolean = false
 )
 
 @Serializable
@@ -494,7 +602,9 @@ data class RemoteSummaryDto(
     val pendingTasksJson: String = "[]",
     val followUpsJson: String = "[]",
     val sourceTranscriptIdsJson: String = "[]",
-    val createdAtMs: Long
+    val createdAtMs: Long,
+    val tldr: String = "",
+    val templateKey: String = "EXECUTIVE_BRIEF"
 )
 
 @Serializable
@@ -549,7 +659,8 @@ data class IphoneAudioSegmentDescriptor(
     val endTimestampMs: Long,
     val durationMs: Long,
     val wavSizeBytes: Long,
-    val sha256Checksum: String
+    val sha256Checksum: String,
+    val audioStreamRole: String? = null
 )
 
 @Serializable
@@ -563,7 +674,8 @@ data class RegisterIphoneAudioSessionRequestPayload(
     val endTimestampMs: Long? = null,
     val segments: List<IphoneAudioSegmentDescriptor> = emptyList(),
     val preferL2cap: Boolean = true,
-    val protocolVersion: Int = 2
+    val protocolVersion: Int = 2,
+    val captureDeviceName: String? = null
 )
 
 @Serializable
@@ -813,12 +925,17 @@ data class SovereignSyncDeltaBundle(
     val people: List<RemotePersonDto> = emptyList(),
     val companies: List<RemoteCompanyDto> = emptyList(),
     val relationships: List<RemoteRelationshipDto> = emptyList(),
-    val dailyBriefing: RemoteDailyBriefingDto? = null
+    val dailyBriefing: RemoteDailyBriefingDto? = null,
+    val syncTier: SovereignSyncTier = SovereignSyncTier.FULL,
+    val hasMoreTranscripts: Boolean = false,
+    val speakerTurns: List<RemoteSpeakerTurnDto> = emptyList(),
+    val bookmarks: List<RemoteSessionBookmarkDto> = emptyList()
 )
 
 @Serializable
 enum class SovereignModelAction {
     LOAD_MODEL,
+    LOAD_ALL_MODELS,
     UNLOAD_MODEL,
     UNLOAD_ALL_TRANSIENT,
     DOWNLOAD_MODEL,
@@ -829,7 +946,8 @@ enum class SovereignModelAction {
     SET_PREFERRED_LLM,
     SET_EMBEDDING_BACKEND,
     SET_DEVICE_TIER_OVERRIDE,
-    SET_HF_TOKEN
+    SET_HF_TOKEN,
+    SET_AUTO_LOAD_ALL_MODELS
 }
 
 @Serializable
@@ -856,7 +974,8 @@ data class RemoteModelItemDto(
     val downloadProgress: Float = 0f,
     val bytesDownloaded: Long = 0L,
     val totalBytes: Long = 0L,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val supportsThinking: Boolean = false
 )
 
 @Serializable
@@ -872,6 +991,7 @@ data class SovereignModelsStatePayload(
     val activeEmbeddingBackendId: String,
     val hasHfToken: Boolean = false,
     val activeDownloadCount: Int = 0,
+    val autoLoadAllModels: Boolean = false,
     val models: List<RemoteModelItemDto> = emptyList(),
     val timestampMs: Long = 0L
 )

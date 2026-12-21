@@ -41,6 +41,7 @@ data class ModelSlotSpec(
     val recommendedTier: String,
     val defaultContextTokens: Int = 4_096,
     val supportsAudioEncoder: Boolean = false,
+    val supportsThinking: Boolean = false,
     val expectedSha256: String? = null,
     val downloadFiles: List<ModelDownloadFile> = emptyList(),
     val approxDownloadSizeMb: Int = 0,
@@ -163,6 +164,7 @@ object LocalModelScanner {
             recommendedTier = "Tier 1 (12GB)",
             defaultContextTokens = 4_096,
             supportsAudioEncoder = true,
+            supportsThinking = true,
             downloadFiles = listOf(
                 ModelDownloadFile(
                     url = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm",
@@ -181,6 +183,7 @@ object LocalModelScanner {
             recommendedTier = "Tier 2 (16–24GB) & 12GB Night",
             defaultContextTokens = 8_192,
             supportsAudioEncoder = true,
+            supportsThinking = true,
             downloadFiles = listOf(
                 ModelDownloadFile(
                     url = "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/resolve/main/gemma-4-E4B-it.litertlm",
@@ -198,6 +201,7 @@ object LocalModelScanner {
             alternateFileNames = listOf("qwen3-1.7b.litertlm"),
             recommendedTier = "Benchmark",
             defaultContextTokens = 4_096,
+            supportsThinking = true,
             downloadFiles = listOf(
                 ModelDownloadFile(
                     url = "https://huggingface.co/litert-community/Qwen3-1.7B/resolve/main/Qwen3-1.7B_dynamic_wi4b32_afp32.litertlm",

@@ -70,10 +70,10 @@ fun RoleSelectionScreen(
             RoleOptionCard(
                 recommendedLabel = "Recommended for your main daily phone",
                 title = "Primary — Sunbo 2nd Mind",
-                description = "Receives encrypted audio over Bluetooth, transcribes offline with Gemma 4 / Whisper / Cactus, extracts memories & tasks, and answers cited questions on-device.",
+                description = "Receives encrypted audio over Bluetooth, transcribes offline with Whisper / Maya / IndicConformer, extracts memories & tasks, and answers cited questions on-device.",
                 highlights = listOf(
                     "Offline speech-to-text (English, Hindi & Hinglish)",
-                    "Local Gemma 4 Ask AI with cited transcripts",
+                    "Local on-device LLM Ask AI with cited transcripts",
                     "Memory Vault, Focus Tasks, Insights & WAV export",
                     "Encrypted Bluetooth auto-sync & remote controls"
                 ),
@@ -104,12 +104,12 @@ fun RoleSelectionScreen(
             RoleOptionCard(
                 recommendedLabel = "Single-phone • Standalone Local AI",
                 title = "Sovereign Vault — All-in-One Live AI",
-                description = "Listens on-device with Silero VAD and transcribes, embeds, & extracts memories in-process with Maya/Whisper ASR and LiteRT-LM Gemma 4 — zero external apps or network.",
+                description = "Listens on-device with Silero VAD and transcribes, embeds, & extracts memories in-process with Maya/Whisper ASR and LiteRT-LM (Qwen3 / Gemma 4) — zero cloud APIs.",
                 highlights = listOf(
                     "Simultaneous on-device Silero VAD + CPU/NPU Hinglish ASR",
-                    "In-process LiteRT-LM Gemma 4 memory extraction & RAG retrieval",
-                    "Hardware-aware 12GB Mode B / 16GB+ Mode A residency management",
-                    "100% single-device air-gapped — zero Bluetooth & zero network"
+                    "In-process LiteRT-LM memory extraction & RAG retrieval",
+                    "Hardware-aware RAM residency management",
+                    "On-device privacy vault with optional encrypted BLE companion"
                 ),
                 icon = Icons.Default.Shield,
                 accentColor = SecondMindColors.EmeraldPrivacy,

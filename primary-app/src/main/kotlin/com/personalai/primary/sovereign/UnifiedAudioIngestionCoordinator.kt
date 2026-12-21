@@ -19,6 +19,7 @@ import com.personalai.protocol.PushAudioChunkGattRequestPayload
 import com.personalai.protocol.PushAudioChunkGattResponsePayload
 import com.personalai.protocol.RegisterIphoneAudioSessionRequestPayload
 import com.personalai.protocol.RegisterIphoneAudioSessionResponsePayload
+import com.personalai.protocol.SpeechAudioCodec
 import com.personalai.protocol.SyncTransportMode
 import com.personalai.protocol.UnifiedRecordingMode
 import com.personalai.recorder.audio.CompletedSpeechSegment
@@ -43,7 +44,9 @@ data class IphonePendingSegmentMeta(
     val captureModeName: String,
     val sourceDeviceId: String,
     val userContext: String,
-    val title: String
+    val title: String,
+    val audioStreamRole: String? = null,
+    val captureDeviceName: String = CaptureDeviceType.IPHONE.name
 )
 
 /**
@@ -155,14 +158,27 @@ class UnifiedAudioIngestionCoordinator @Inject constructor(
         val normalizedMode = UnifiedRecordingMode.fromWire(request.captureModeName)
             ?: return@withLock Result.failure(IllegalArgumentException("Unknown capture mode: ${request.captureModeName}"))
 
-        if (!CaptureModePolicy.canIphoneCapture(normalizedMode.name)) {
+        val resolvedSourceDevice = request.sourceDeviceId.ifBlank { sourceDeviceId }.ifBlank { "iphone_companion" }
+        val isMacOrigin = request.captureDeviceName.equals(CaptureDeviceType.MACOS.name, ignoreCase = true) ||
+            request.sessionId.startsWith("mac_", ignoreCase = true) ||
+            resolvedSourceDevice.startsWith("mac_", ignoreCase = true)
+        val resolvedCaptureDevice = if (isMacOrigin) CaptureDeviceType.MACOS.name else CaptureDeviceType.IPHONE.name
+        if (!CaptureModePolicy.canCompanionPushAudio(normalizedMode.name, resolvedCaptureDevice, resolvedSourceDevice)) {
             return@withLock Result.failure(
-                IllegalArgumentException("${normalizedMode.displayName} captures on Android only; iPhone cannot originate this session.")
+                IllegalArgumentException("${normalizedMode.displayName} cannot originate from $resolvedCaptureDevice companion.")
             )
         }
         val dbMode = CaptureMode.valueOf(normalizedMode.name)
         val now = System.currentTimeMillis()
-        val resolvedSourceDevice = request.sourceDeviceId.ifBlank { sourceDeviceId }.ifBlank { "iphone_companion" }
+        if (dbMode == CaptureMode.MEETING) {
+            meetingCoordinator.ensureSessionCreatedForMeeting(
+                sessionId = request.sessionId,
+                title = request.title.trim().ifBlank { "Meeting" },
+                category = "",
+                participantsCsv = "",
+                consentConfirmed = true
+            )
+        }
         val existing = executiveDao.getConversationSession(request.sessionId)
         val derivedRecState = if (request.endTimestampMs != null) "SAVED_LOCALLY" else "RECORDING"
         val sessionEntity = ConversationSessionEntity(
@@ -172,13 +188,13 @@ class UnifiedAudioIngestionCoordinator @Inject constructor(
             category = existing?.category.orEmpty(),
             participantsCsv = existing?.participantsCsv.orEmpty(),
             consentConfirmed = true,
-            preserveAudio = false,
+            preserveAudio = dbMode == CaptureMode.MEETING || existing?.preserveAudio == true,
             summaryId = existing?.summaryId,
             diarizationStatus = existing?.diarizationStatus ?: DiarizationStatus.PENDING,
             diarizationNote = existing?.diarizationNote.orEmpty(),
             createdAtMs = existing?.createdAtMs ?: request.startTimestampMs.takeIf { it > 0L } ?: now,
             updatedAtMs = now,
-            captureDevice = CaptureDeviceType.IPHONE.name,
+            captureDevice = resolvedCaptureDevice,
             sourceDeviceId = resolvedSourceDevice,
             recordingState = derivedRecState,
             transferState = existing?.transferState?.takeIf { it != "NOT_APPLICABLE" } ?: "TRANSFERRING",
@@ -215,7 +231,9 @@ class UnifiedAudioIngestionCoordinator @Inject constructor(
                 captureModeName = normalizedMode.name,
                 sourceDeviceId = resolvedSourceDevice,
                 userContext = request.userContext.trim(),
-                title = request.title.trim()
+                title = request.title.trim(),
+                audioStreamRole = seg.audioStreamRole?.trim()?.uppercase()?.takeIf { it.isNotEmpty() },
+                captureDeviceName = resolvedCaptureDevice
             )
             val committed = syncedContentDao.getSegment(seg.segmentId)
             if (committed != null && (seg.sha256Checksum.isBlank() || committed.checksum.equals(seg.sha256Checksum, ignoreCase = true))) {
@@ -232,6 +250,14 @@ class UnifiedAudioIngestionCoordinator @Inject constructor(
             }
         }
 
+        if (dbMode == CaptureMode.MEETING && request.endTimestampMs != null && resumeOffsets.isEmpty()) {
+            val incomplete = syncedContentDao.getIncompleteAsrCountForSession(request.sessionId)
+            val total = syncedContentDao.getSegmentsCountForSession(request.sessionId)
+            if (incomplete == 0 && total > 0) {
+                pipelineCoordinator.finalizeMeetingSessionIfReady(request.sessionId)
+            }
+        }
+
         syncExporter.notifyVaultMutated("iphone_session_registered")
         Result.success(
             RegisterIphoneAudioSessionResponsePayload(
@@ -241,7 +267,7 @@ class UnifiedAudioIngestionCoordinator @Inject constructor(
                 l2capPsm = l2capPsm,
                 resumeOffsets = resumeOffsets,
                 alreadyCommittedSegmentIds = alreadyCommitted,
-                message = "Registered iPhone ${dbMode.displayName} session (${alreadyCommitted.size} committed, ${resumeOffsets.size} pending)"
+                message = "Registered $resolvedCaptureDevice ${dbMode.displayName} session (${alreadyCommitted.size} committed, ${resumeOffsets.size} pending)"
             )
         )
     }
@@ -395,7 +421,9 @@ class UnifiedAudioIngestionCoordinator @Inject constructor(
             userContext = userCtx,
             title = title,
             expectedSha256Hex = expectedSha256Hex.ifBlank { meta?.sha256Checksum.orEmpty() },
-            plainWavFile = partFile
+            plainWavFile = partFile,
+            audioStreamRole = meta?.audioStreamRole,
+            captureDeviceName = meta?.captureDeviceName ?: conv?.captureDevice ?: CaptureDeviceType.IPHONE.name
         )
         return ingestRes.fold(
             onSuccess = {
@@ -472,13 +500,20 @@ class UnifiedAudioIngestionCoordinator @Inject constructor(
         userContext: String,
         title: String,
         expectedSha256Hex: String,
-        plainWavFile: File
+        plainWavFile: File,
+        audioStreamRole: String? = null,
+        captureDeviceName: String = CaptureDeviceType.IPHONE.name
     ): Result<SyncedSegmentEntity> = ingestMutex.withLock {
         val normalizedMode = UnifiedRecordingMode.fromWire(captureModeName)
             ?: return@withLock Result.failure(IllegalArgumentException("Unsupported capture mode: $captureModeName"))
-        if (!CaptureModePolicy.canIphoneCapture(normalizedMode.name)) {
+        val resolvedCaptureDevice = if (
+            captureDeviceName.equals(CaptureDeviceType.MACOS.name, ignoreCase = true) ||
+            sessionId.startsWith("mac_", ignoreCase = true) ||
+            sourceDeviceId.startsWith("mac_", ignoreCase = true)
+        ) CaptureDeviceType.MACOS.name else CaptureDeviceType.IPHONE.name
+        if (!CaptureModePolicy.canCompanionPushAudio(normalizedMode.name, resolvedCaptureDevice, sourceDeviceId)) {
             return@withLock Result.failure(
-                IllegalArgumentException("Security policy violation: Android-only mode ${normalizedMode.name} rejected from iPhone upload.")
+                IllegalArgumentException("Security policy violation: mode ${normalizedMode.name} rejected from $resolvedCaptureDevice upload.")
             )
         }
 
@@ -502,11 +537,35 @@ class UnifiedAudioIngestionCoordinator @Inject constructor(
 
         val dbMode = CaptureMode.valueOf(normalizedMode.name)
         val now = System.currentTimeMillis()
+        val isImaCompressed = runCatching {
+            val header = ByteArray(minOf(plainWavFile.length(), 128L).toInt())
+            plainWavFile.inputStream().use { it.read(header) }
+            SpeechAudioCodec.isImaAdpcmWav(header)
+        }.getOrDefault(false)
+        val decodedPcmWavBytes: ByteArray? = if (isImaCompressed) {
+            runCatching { SpeechAudioCodec.decodeImaAdpcmWavToPcm16Wav(plainWavFile.readBytes()) }
+                .onFailure { Log.w(TAG, "IMA-ADPCM decode failed for $segmentId: ${it.message}") }
+                .getOrNull()
+        } else {
+            null
+        }
         val wavSizeBytes = plainWavFile.length()
-        val durationMs = computeWavDurationMs(plainWavFile, startTimestampMs, endTimestampMs)
+        val durationMs = if (decodedPcmWavBytes != null) {
+            val pcmBytes = (decodedPcmWavBytes.size - 44L).coerceAtLeast(0L)
+            ((pcmBytes * 1000L) / 32_000L).coerceAtLeast(500L)
+        } else {
+            computeWavDurationMs(plainWavFile, startTimestampMs, endTimestampMs)
+        }
         val resolvedStartMs = startTimestampMs.takeIf { it > 0L } ?: (now - durationMs).coerceAtLeast(1L)
         val resolvedEndMs = endTimestampMs.takeIf { it > resolvedStartMs } ?: (resolvedStartMs + durationMs)
 
+        val resolvedSourceDevice = sourceDeviceId.ifBlank { "iphone_companion" }
+        val normalizedRole = audioStreamRole?.trim()?.uppercase()?.takeIf { it == "MIC" || it == "SYSTEM" }
+        val segmentSourceDeviceId = if (normalizedRole != null) {
+            "$resolvedSourceDevice:$normalizedRole"
+        } else {
+            resolvedSourceDevice
+        }
         val existingConv = executiveDao.getConversationSession(sessionId)
         executiveDao.upsertConversationSession(
             ConversationSessionEntity(
@@ -516,14 +575,14 @@ class UnifiedAudioIngestionCoordinator @Inject constructor(
                 category = existingConv?.category.orEmpty(),
                 participantsCsv = existingConv?.participantsCsv.orEmpty(),
                 consentConfirmed = true,
-                preserveAudio = existingConv?.preserveAudio ?: false,
+                preserveAudio = dbMode == CaptureMode.MEETING || existingConv?.preserveAudio == true,
                 summaryId = existingConv?.summaryId,
                 diarizationStatus = existingConv?.diarizationStatus ?: DiarizationStatus.PENDING,
                 diarizationNote = existingConv?.diarizationNote.orEmpty(),
                 createdAtMs = existingConv?.createdAtMs ?: resolvedStartMs,
                 updatedAtMs = now,
-                captureDevice = CaptureDeviceType.IPHONE.name,
-                sourceDeviceId = sourceDeviceId.ifBlank { "iphone_companion" },
+                captureDevice = resolvedCaptureDevice,
+                sourceDeviceId = resolvedSourceDevice,
                 recordingState = existingConv?.recordingState ?: "SAVED_LOCALLY",
                 transferState = "TRANSFERRED",
                 processingState = "PROCESSING",
@@ -534,11 +593,23 @@ class UnifiedAudioIngestionCoordinator @Inject constructor(
             )
         )
 
-        val relativeEncryptedPath = audioStorage.encryptFromWavFile(
-            sessionId = sessionId,
-            segmentId = segmentId,
-            wavFile = plainWavFile
-        )
+        val relativeEncryptedPath = if (decodedPcmWavBytes != null) {
+            try {
+                audioStorage.encryptWavBytes(
+                    sessionId = sessionId,
+                    segmentId = segmentId,
+                    wavBytes = decodedPcmWavBytes
+                )
+            } finally {
+                decodedPcmWavBytes.fill(0)
+            }
+        } else {
+            audioStorage.encryptFromWavFile(
+                sessionId = sessionId,
+                segmentId = segmentId,
+                wavFile = plainWavFile
+            )
+        }
 
         val committed = commitSegmentLocked(
             sessionId = sessionId,
@@ -550,7 +621,7 @@ class UnifiedAudioIngestionCoordinator @Inject constructor(
             wavSizeBytes = wavSizeBytes,
             checksum = actualSha,
             captureMode = dbMode,
-            sourceDeviceId = sourceDeviceId.ifBlank { "iphone_companion" },
+            sourceDeviceId = segmentSourceDeviceId,
             transferState = "TRANSFERRED"
         )
         Result.success(committed)

@@ -1,5 +1,7 @@
 package com.personalai.primary.sovereign
 
+import com.personalai.primary.audio.AudioRetentionManager
+import com.personalai.primary.data.db.AsrProcessingStatus
 import com.personalai.protocol.AudioSourcePreset
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -167,5 +169,14 @@ class SovereignVaultTest {
         assertEquals(60_000, extremeHigh.maxSegmentDurationMs)
         assertEquals(1_500, extremeHigh.preRollMs)
         assertEquals(AudioSourcePreset.UNPROCESSED, extremeHigh.audioSource)
+    }
+
+    @Test
+    fun `AudioRetentionManager never auto-shreds FAILED ASR clips and allows COMPLETED non-deleted clips`() {
+        assertFalse(AudioRetentionManager.shouldAllowAutoShred(AsrProcessingStatus.FAILED, audioDeleted = false))
+        assertFalse(AudioRetentionManager.shouldAllowAutoShred(AsrProcessingStatus.PENDING, audioDeleted = false))
+        assertFalse(AudioRetentionManager.shouldAllowAutoShred(AsrProcessingStatus.PROCESSING, audioDeleted = false))
+        assertFalse(AudioRetentionManager.shouldAllowAutoShred(AsrProcessingStatus.COMPLETED, audioDeleted = true))
+        assertTrue(AudioRetentionManager.shouldAllowAutoShred(AsrProcessingStatus.COMPLETED, audioDeleted = false))
     }
 }

@@ -193,7 +193,8 @@ class LocalHeuristicLlmProvider @Inject constructor() : LlmProvider {
                 val typePrefix = src.recordType?.takeIf { it.isNotBlank() }?.let { "[$it] " }
                     ?: src.category?.let { "[${it.name}] " }
                     ?: ""
-                appendLine("- **[${src.citationTag} | ${src.formattedTime}]** $typePrefix${src.text}$qualifier")
+                val modePrefix = src.sourceCaptureMode?.takeIf { it.isNotBlank() }?.let { "[$it] " } ?: ""
+                appendLine("- **[${src.citationTag} | ${src.formattedTime}]** $modePrefix$typePrefix${src.text}$qualifier")
                 val provenanceParts = buildList {
                     src.sourceLabel?.takeIf { it.isNotBlank() }?.let { add("Source: $it") }
                     src.speakerLabel?.takeIf { it.isNotBlank() }?.let { add("Speaker: $it") }

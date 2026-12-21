@@ -740,7 +740,7 @@ private fun TodayBriefingTab(
                 )
                 SetupChecklistRow(
                     done = hasAiReady,
-                    label = "Sideload local models (Gemma 4 + Maya/Whisper ASR)",
+                    label = "Download local AI models (LLM + ASR)",
                     actionLabel = "Setup",
                     onAction = onOpenAiSetup
                 )
@@ -858,7 +858,7 @@ private fun TodayBriefingTab(
                 }
                 if (uiState.memoryStatus.isExtracting) {
                     Text(
-                        "Distilling memories with Gemma offline...",
+                        "Distilling memories with local AI offline...",
                         style = MaterialTheme.typography.bodySmall,
                         color = SecondMindColors.VioletAi
                     )

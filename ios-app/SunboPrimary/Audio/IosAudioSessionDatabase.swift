@@ -55,8 +55,49 @@ public struct IosLocalSegmentRecord: Identifiable, Sendable, Equatable {
     public var lastError: String?
     public var committedOnAndroid: Bool
     public var isFinalized: Bool
+    public var audioStreamRole: String?
     public let createdAtMs: Int64
     public var updatedAtMs: Int64
+
+    public init(
+        segmentId: String,
+        sessionId: String,
+        sequenceNumber: Int64,
+        startTimestampMs: Int64,
+        endTimestampMs: Int64,
+        durationMs: Int64,
+        wavRelativePath: String,
+        wavSizeBytes: Int64,
+        sha256Hex: String,
+        transferState: AudioTransferState,
+        uploadedBytes: Int64,
+        retryCount: Int,
+        lastError: String?,
+        committedOnAndroid: Bool,
+        isFinalized: Bool,
+        audioStreamRole: String? = nil,
+        createdAtMs: Int64,
+        updatedAtMs: Int64
+    ) {
+        self.segmentId = segmentId
+        self.sessionId = sessionId
+        self.sequenceNumber = sequenceNumber
+        self.startTimestampMs = startTimestampMs
+        self.endTimestampMs = endTimestampMs
+        self.durationMs = durationMs
+        self.wavRelativePath = wavRelativePath
+        self.wavSizeBytes = wavSizeBytes
+        self.sha256Hex = sha256Hex
+        self.transferState = transferState
+        self.uploadedBytes = uploadedBytes
+        self.retryCount = retryCount
+        self.lastError = lastError
+        self.committedOnAndroid = committedOnAndroid
+        self.isFinalized = isFinalized
+        self.audioStreamRole = audioStreamRole
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs
+    }
 }
 
 public enum WavFileHelper {
@@ -136,13 +177,27 @@ public final class IosAudioSessionDatabase: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.personalai.sunbo.ios.audio.db")
     private var db: OpaquePointer?
 
+    private static var directoryAttributes: [FileAttributeKey: Any] {
+        #if os(iOS)
+        [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+        #else
+        [.posixPermissions: NSNumber(value: 0o700)]
+        #endif
+    }
+
+    private static var fileAttributes: [FileAttributeKey: Any] {
+        #if os(iOS)
+        [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+        #else
+        [.posixPermissions: NSNumber(value: 0o600)]
+        #endif
+    }
+
     public static func defaultRootURL() -> URL {
         let fm = FileManager.default
         let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
         let dir = base.appendingPathComponent("SunboRecordings", isDirectory: true)
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [
-            .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication
-        ])
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: Self.directoryAttributes)
         return dir
     }
 
@@ -150,9 +205,7 @@ public final class IosAudioSessionDatabase: @unchecked Sendable {
         let resolvedRoot = rootURL ?? Self.defaultRootURL()
         self.recordingsRootURL = resolvedRoot
         if !inMemory {
-            try FileManager.default.createDirectory(at: resolvedRoot, withIntermediateDirectories: true, attributes: [
-                .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication
-            ])
+            try FileManager.default.createDirectory(at: resolvedRoot, withIntermediateDirectories: true, attributes: Self.directoryAttributes)
         }
         let dbPath = inMemory ? ":memory:" : resolvedRoot.appendingPathComponent("iphone_capture_queue.sqlite").path
         var handle: OpaquePointer?
@@ -164,9 +217,7 @@ public final class IosAudioSessionDatabase: @unchecked Sendable {
         }
         self.db = handle
         if !inMemory {
-            try? FileManager.default.setAttributes([
-                .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication
-            ], ofItemAtPath: dbPath)
+            try? FileManager.default.setAttributes(Self.fileAttributes, ofItemAtPath: dbPath)
         }
         try exec("""
         PRAGMA journal_mode=WAL;
@@ -209,12 +260,15 @@ public final class IosAudioSessionDatabase: @unchecked Sendable {
             lastError TEXT,
             committedOnAndroid INTEGER NOT NULL DEFAULT 0,
             isFinalized INTEGER NOT NULL DEFAULT 0,
+            audioStreamRole TEXT,
             createdAtMs INTEGER NOT NULL,
             updatedAtMs INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_ios_seg_session ON ios_audio_segments(sessionId, sequenceNumber);
         CREATE INDEX IF NOT EXISTS idx_ios_seg_transfer ON ios_audio_segments(transferState, committedOnAndroid);
         """)
+        // Idempotent migration for existing databases created before dual-stream macOS Meeting Mode.
+        try? exec("ALTER TABLE ios_audio_segments ADD COLUMN audioStreamRole TEXT")
     }
 
     deinit {
@@ -229,13 +283,9 @@ public final class IosAudioSessionDatabase: @unchecked Sendable {
         let relDir = "segments/\(sessionId)"
         let relPath = "\(relDir)/\(segmentId).wav"
         let fullDir = recordingsRootURL.appendingPathComponent(relDir, isDirectory: true)
-        try FileManager.default.createDirectory(at: fullDir, withIntermediateDirectories: true, attributes: [
-            .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication
-        ])
+        try FileManager.default.createDirectory(at: fullDir, withIntermediateDirectories: true, attributes: Self.directoryAttributes)
         let fileURL = recordingsRootURL.appendingPathComponent(relPath, isDirectory: false)
-        FileManager.default.createFile(atPath: fileURL.path, contents: WavFileHelper.makeHeader(pcmDataByteCount: 0), attributes: [
-            .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication
-        ])
+        FileManager.default.createFile(atPath: fileURL.path, contents: WavFileHelper.makeHeader(pcmDataByteCount: 0), attributes: Self.fileAttributes)
         return (fileURL, relPath)
     }
 
@@ -254,7 +304,11 @@ public final class IosAudioSessionDatabase: @unchecked Sendable {
         userContext: String,
         startTimestampMs: Int64
     ) throws -> IosLocalSessionRecord {
-        guard CaptureModePolicy.isDeviceAllowedForNewSession(mode: captureMode, device: .iphone) else {
+        guard CaptureModePolicy.canCompanionPushAudio(
+            modeName: captureMode.rawValue,
+            captureDeviceName: sessionId.hasPrefix("mac_") ? "MACOS" : "IPHONE",
+            sourceDeviceId: sessionId
+        ) else {
             throw IosAudioDbError.forbiddenModeForIphone(captureMode.displayName)
         }
         let rec = IosLocalSessionRecord(
@@ -276,7 +330,11 @@ public final class IosAudioSessionDatabase: @unchecked Sendable {
     }
 
     public func upsertSession(_ s: IosLocalSessionRecord) throws {
-        guard CaptureModePolicy.isDeviceAllowedForNewSession(mode: s.captureMode, device: .iphone) else {
+        guard CaptureModePolicy.canCompanionPushAudio(
+            modeName: s.captureMode.rawValue,
+            captureDeviceName: s.sessionId.hasPrefix("mac_") ? "MACOS" : "IPHONE",
+            sourceDeviceId: s.sessionId
+        ) else {
             throw IosAudioDbError.forbiddenModeForIphone(s.captureMode.displayName)
         }
         try queue.sync {
@@ -336,14 +394,30 @@ public final class IosAudioSessionDatabase: @unchecked Sendable {
         }
     }
 
+    public func updateSessionTitle(
+        sessionId: String,
+        title: String,
+        updatedAtMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) throws {
+        let clean = String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+        guard !sessionId.isEmpty, !clean.isEmpty else { return }
+        try queue.sync {
+            try exec("""
+            UPDATE ios_capture_sessions
+            SET title = ?, updatedAtMs = ?
+            WHERE sessionId = ?
+            """, params: [clean, updatedAtMs, sessionId])
+        }
+    }
+
     public func upsertSegment(_ seg: IosLocalSegmentRecord) throws {
         try queue.sync {
             try exec("""
             INSERT OR REPLACE INTO ios_audio_segments(
                 segmentId, sessionId, sequenceNumber, startTimestampMs, endTimestampMs, durationMs,
                 wavRelativePath, wavSizeBytes, sha256Hex, transferState, uploadedBytes, retryCount,
-                lastError, committedOnAndroid, isFinalized, createdAtMs, updatedAtMs
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                lastError, committedOnAndroid, isFinalized, audioStreamRole, createdAtMs, updatedAtMs
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, params: [
                 seg.segmentId,
                 seg.sessionId,
@@ -360,6 +434,7 @@ public final class IosAudioSessionDatabase: @unchecked Sendable {
                 seg.lastError as Any?,
                 seg.committedOnAndroid ? 1 : 0,
                 seg.isFinalized ? 1 : 0,
+                seg.audioStreamRole as Any?,
                 seg.createdAtMs,
                 seg.updatedAtMs
             ])
@@ -496,6 +571,18 @@ public final class IosAudioSessionDatabase: @unchecked Sendable {
             for seg in unfinalized {
                 let fileURL = wavFileURL(relativePath: seg.wavRelativePath)
                 if FileManager.default.fileExists(atPath: fileURL.path),
+                   let rawData = try? Data(contentsOf: fileURL),
+                   SpeechAudioCodec.isImaAdpcmWav(rawData),
+                   let sha = try? WavFileHelper.streamingSha256Hex(fileURL: fileURL) {
+                    let durMs = SpeechAudioCodec.durationMs(forWavData: rawData)
+                    try exec("""
+                    UPDATE ios_audio_segments
+                    SET wavSizeBytes = ?, durationMs = ?, endTimestampMs = ?, sha256Hex = ?,
+                        isFinalized = 1, transferState = 'QUEUED', updatedAtMs = ?
+                    WHERE segmentId = ?
+                    """, params: [Int64(rawData.count), durMs, seg.startTimestampMs + durMs, sha, now, seg.segmentId])
+                    recoveredCount += 1
+                } else if FileManager.default.fileExists(atPath: fileURL.path),
                    let res = try? WavFileHelper.finalizeAndHashWavFile(at: fileURL),
                    res.fileSizeBytes > Int64(WavFileHelper.headerSize) {
                     try exec("""
@@ -520,6 +607,14 @@ public final class IosAudioSessionDatabase: @unchecked Sendable {
                     """, params: [now, seg.segmentId])
                 }
             }
+
+            // Reset any finalized uncommitted segments left stuck in TRANSFERRING or PAUSED_RETRY
+            // from an interrupted link/crash so they resume automatically over fast L2CAP on launch.
+            try exec("""
+            UPDATE ios_audio_segments
+            SET transferState = 'QUEUED', lastError = NULL, updatedAtMs = ?
+            WHERE isFinalized = 1 AND committedOnAndroid = 0 AND transferState IN ('TRANSFERRING', 'PAUSED_RETRY')
+            """, params: [now])
 
             let openSessions = try fetchSessionsLocked(
                 whereClause: "recordingState IN ('STARTING', 'RECORDING', 'PAUSED', 'STOPPING')",
@@ -589,7 +684,7 @@ public final class IosAudioSessionDatabase: @unchecked Sendable {
         let sql = """
         SELECT segmentId, sessionId, sequenceNumber, startTimestampMs, endTimestampMs, durationMs,
                wavRelativePath, wavSizeBytes, sha256Hex, transferState, uploadedBytes, retryCount,
-               lastError, committedOnAndroid, isFinalized, createdAtMs, updatedAtMs
+               lastError, committedOnAndroid, isFinalized, audioStreamRole, createdAtMs, updatedAtMs
         FROM ios_audio_segments
         WHERE \(whereClause)
         """
@@ -619,8 +714,9 @@ public final class IosAudioSessionDatabase: @unchecked Sendable {
                 lastError: sqlite3_column_type(stmt, 12) == SQLITE_NULL ? nil : colText(stmt, 12),
                 committedOnAndroid: sqlite3_column_int(stmt, 13) != 0,
                 isFinalized: sqlite3_column_int(stmt, 14) != 0,
-                createdAtMs: sqlite3_column_int64(stmt, 15),
-                updatedAtMs: sqlite3_column_int64(stmt, 16)
+                audioStreamRole: sqlite3_column_type(stmt, 15) == SQLITE_NULL ? nil : colText(stmt, 15),
+                createdAtMs: sqlite3_column_int64(stmt, 16),
+                updatedAtMs: sqlite3_column_int64(stmt, 17)
             ))
         }
         return out

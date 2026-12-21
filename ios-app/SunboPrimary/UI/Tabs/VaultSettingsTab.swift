@@ -10,6 +10,23 @@ public struct VaultSettingsTab: View {
     @State private var silenceDraftMs: Double = 1500
     @State private var maxClipDraftSec: Double = 30
     @State private var initializedSliders = false
+    @State private var customPromptDraft: String = ""
+    @State private var initializedPromptDraft = false
+    @State private var editingToolPreset: SunboCustomToolPrompt?
+    @State private var showAddToolPreset = false
+
+    private let toolPolicyOptions: [(id: String, label: String, hint: String)] = [
+        ("AUTO_ALL", "Auto Tools", "Read + create reminders, notes & speaker renames"),
+        ("READ_ONLY", "Lookup Only", "Search Vault, calendar & tasks without edits"),
+        ("NO_TOOLS", "Chat Only", "Grounded transcript/memory answers only")
+    ]
+
+    private let instructionPresets: [(label: String, text: String)] = [
+        ("Executive Bullets", "Always lead with a 1-sentence answer followed by crisp bullet points with owners, dates, and exact numbers."),
+        ("Hinglish Friendly", "Reply concisely in natural Hinglish when my note or question is in Hindi/Hinglish; highlight action items first."),
+        ("Decisions & Risks", "Always separate Confirmed Decisions, Tentative Ideas, and Open Risks explicitly. Surface dates clearly."),
+        ("Brief + Actions", "Keep responses under 140 words and end with concrete next steps.")
+    ]
 
     private let engineOptions: [(id: String, label: String)] = [
         ("maya_transcribe", "Maya Transcribe"),
@@ -59,13 +76,21 @@ public struct VaultSettingsTab: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     VStack(alignment: .leading, spacing: 4) {
+                        #if os(macOS)
+                        StarEyebrowBadge("Mac Companion Settings")
+                        #else
                         StarEyebrowBadge("Primary Companion Settings")
+                        #endif
                         Text("Vault & Link")
-                            .font(.largeTitle.weight(.bold))
+                            .sunboHeadlineMedium()
                             .foregroundStyle(SunboPalette.inkPrimary)
                     }
 
                     pairedVaultCard
+                    #if os(iOS)
+                    notificationsPermissionCard
+                    #endif
+                    aiPromptAndToolsStudioCard
                     if let st = controller.liveStatus {
                         privacyKillSwitchCard(st)
                         vaultModelsControlCard(st)
@@ -87,16 +112,51 @@ public struct VaultSettingsTab: View {
                 .padding(.bottom, 32)
             }
             .background(SunboPalette.canvas.ignoresSafeArea())
-            .navigationBarTitleDisplayMode(.inline)
-            .onAppear { syncSlidersFromLiveStatus() }
+            .sunboInlineNavigationBar()
+            .onAppear {
+                syncSlidersFromLiveStatus()
+                #if os(iOS)
+                controller.refreshNotificationPermissionStatus(resyncRemindersIfAuthorized: false)
+                #endif
+                if !initializedPromptDraft {
+                    customPromptDraft = controller.keyBundle.effectiveCustomPromptInstructions
+                    initializedPromptDraft = true
+                }
+            }
             .onChange(of: controller.liveStatus?.vadThreshold) { _, _ in syncSlidersFromLiveStatus() }
+            .sheet(isPresented: $showAddToolPreset) {
+                CustomToolPromptEditorSheet(
+                    existing: nil,
+                    onSave: { preset in
+                        controller.upsertCustomToolPrompt(preset)
+                        controller.showNotice("Saved custom tool prompt \"\(preset.title)\".")
+                    }
+                )
+            }
+            .sheet(item: $editingToolPreset) { preset in
+                CustomToolPromptEditorSheet(
+                    existing: preset,
+                    onSave: { updated in
+                        controller.upsertCustomToolPrompt(updated)
+                        controller.showNotice("Updated \"\(updated.title)\".")
+                    },
+                    onDelete: {
+                        controller.deleteCustomToolPrompt(id: preset.id)
+                        controller.showNotice("Removed \"\(preset.title)\".")
+                    }
+                )
+            }
             .alert("Unpair Sovereign Vault?", isPresented: $showUnpairConfirmation) {
-                Button("Unpair & Clear iPhone Mirror", role: .destructive) {
+                Button("Unpair & Clear Local Mirror", role: .destructive) {
                     controller.unpairVault()
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
+                #if os(macOS)
+                Text("This removes the Bluetooth pairing key from this Mac's Keychain and wipes the local mirror cache. Your data on the Android Sovereign Vault remains untouched.")
+                #else
                 Text("This removes the Bluetooth pairing key from this iPhone's Keychain and wipes the local mirror cache. Your data on the Android Sovereign Vault remains untouched.")
+                #endif
             }
         }
     }
@@ -182,6 +242,68 @@ public struct VaultSettingsTab: View {
         }
     }
 
+    #if os(iOS)
+    private var notificationsPermissionCard: some View {
+        let guidance = controller.notificationPermissionGuidance
+        let badgeFg: Color
+        let badgeBg: Color
+        switch guidance.state {
+        case .authorized:
+            badgeFg = guidance.bannersDisabled ? SunboPalette.amber : SunboPalette.emerald
+            badgeBg = guidance.bannersDisabled ? SunboPalette.amberSoft : SunboPalette.emeraldSoft
+        case .provisional, .ephemeral:
+            badgeFg = SunboPalette.amber
+            badgeBg = SunboPalette.amberSoft
+        case .denied:
+            badgeFg = SunboPalette.coralAlert
+            badgeBg = SunboPalette.heroCoralSoft
+        case .notDetermined, .unavailable:
+            badgeFg = SunboPalette.amber
+            badgeBg = SunboPalette.amberSoft
+        }
+
+        return MindSurfaceCard {
+            HStack(alignment: .top) {
+                GallerySectionLabel(
+                    "Notifications & Reminders",
+                    subtitle: "On-device meeting task & commitment alerts"
+                )
+                Spacer()
+                StatusPill(guidance.badgeLabel, fg: badgeFg, bg: badgeBg, dot: true)
+            }
+
+            Text(guidance.detailMessage)
+                .font(SunboTypography.bodySmall)
+                .foregroundStyle(guidance.canDeliverSystemAlerts ? SunboPalette.inkSecondary : SunboPalette.inkPrimary)
+                .lineSpacing(2)
+
+            if guidance.canDeliverSystemAlerts {
+                Text("\(controller.scheduledLocalReminderCount) upcoming reminder(s) scheduled on this iPhone.")
+                    .font(SunboTypography.labelSmall)
+                    .foregroundStyle(SunboPalette.inkMuted)
+            }
+
+            HStack(spacing: 8) {
+                if let actionLabel = guidance.primaryActionLabel, guidance.primaryAction != .none {
+                    SoftPillButton(
+                        actionLabel,
+                        systemImage: guidance.primaryAction == .requestSystemPrompt ? "bell.badge.fill" : "gear",
+                        fg: .white,
+                        bg: guidance.state == .denied ? SunboPalette.coralAlert : SunboPalette.heroCoral,
+                        border: nil,
+                        fullWidth: true
+                    ) {
+                        controller.requestOrOpenNotificationSettings()
+                    }
+                }
+                SoftPillButton("Test Alert", systemImage: "bell.and.waves.left.and.right") {
+                    controller.sendTestLocalNotification()
+                }
+            }
+        }
+    }
+    #endif
+
     private func privacyKillSwitchCard(_ st: SovereignLiveStatusPayload) -> some View {
         MindSurfaceCard(
             background: st.privacyKillSwitch ? SunboPalette.heroCoralSoft : SunboPalette.surface,
@@ -203,6 +325,29 @@ public struct VaultSettingsTab: View {
                 }
             }
             .tint(SunboPalette.heroCoral)
+
+            Divider()
+
+            Toggle(isOn: Binding(
+                get: { st.vaultTabEnabled },
+                set: { newVal in
+                    controller.setAndroidVaultTabEnabled(newVal)
+                }
+            )) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Label("Android Vault Tab Access", systemImage: st.vaultTabEnabled ? "lock.open.fill" : "lock.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(st.vaultTabEnabled ? SunboPalette.inkPrimary : SunboPalette.heroCoral)
+                    Text(
+                        st.vaultTabEnabled
+                            ? "Enabled — transcripts & sessions can be read on the Android Vault screen."
+                            : "Disabled (Private) — Vault tab is locked on Android so nobody holding it can read anything."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(SunboPalette.inkSecondary)
+                }
+            }
+            .tint(SunboPalette.emerald)
         }
     }
 
@@ -232,6 +377,74 @@ public struct VaultSettingsTab: View {
                 Text("Load, unload, download over HTTPS once, or delete AI models directly on your Android Sovereign Vault.")
                     .font(.caption)
                     .foregroundStyle(SunboPalette.inkSecondary)
+            }
+
+            Divider()
+
+            Toggle(isOn: Binding(
+                get: { controller.autoLoadAllModelsOnVault },
+                set: { controller.setVaultAutoLoadAllModels($0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Auto-Load All Models (Vault)")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                    Text("Automatically loads all installed Vault models and reloads them if somehow unloaded.")
+                        .font(.caption)
+                        .foregroundStyle(SunboPalette.inkSecondary)
+                }
+            }
+            .tint(SunboPalette.emerald)
+            .disabled(!controller.isReady)
+
+            Toggle(isOn: $controller.autoLoadDownloadedModel) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Auto-Load Downloaded Model")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                    Text("Automatically load a present Vault model into RAM when Ask Sunbo needs it, with live loading progress.")
+                        .font(.caption)
+                        .foregroundStyle(SunboPalette.inkSecondary)
+                }
+            }
+            .tint(SunboPalette.linkBlue)
+
+            SoftPillButton(
+                controller.isLoadingAllModels ? (controller.loadingAllProgressLabel ?? "Loading All Models…") : "Load All Models",
+                systemImage: "play.fill",
+                fg: .white,
+                bg: (controller.modelStation?.allCoreLoaded == true) ? SunboPalette.emerald : SunboPalette.heroCoral,
+                border: nil,
+                fullWidth: true,
+                disabled: !controller.isReady || controller.isLoadingAllModels || (controller.modelStation?.allCoreLoaded == true)
+            ) {
+                controller.loadAllDownloadedModelsTextFirst()
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Reasoning / Thinking Mode")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(SunboPalette.inkSecondary)
+                HStack(spacing: 6) {
+                    ForEach(ThinkingModePreference.allCases) { mode in
+                        let selected = controller.thinkingModePreference == mode
+                        Button {
+                            controller.thinkingModePreference = mode
+                        } label: {
+                            Text(mode.shortLabel)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(selected ? .white : SunboPalette.inkSecondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 7)
+                                .background(selected ? SunboPalette.amber : SunboPalette.tonalPill)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                Text("Applied only to models that support thinking (e.g., Qwen3 1.7B, Gemma 4). Internal chain-of-thought is never exposed.")
+                    .font(.caption2)
+                    .foregroundStyle(SunboPalette.inkMuted)
             }
 
             HStack(spacing: 8) {
@@ -379,36 +592,311 @@ public struct VaultSettingsTab: View {
                 SoftPillButton("Purge Expired on Vault", systemImage: "sparkles.rectangle.stack", fullWidth: true, disabled: !controller.isReady) {
                     controller.triggerPipeline(.purgeExpiredAudio)
                 }
+                #if os(macOS)
+                SoftPillButton("Clear Mac Cache", systemImage: "trash.slash", fullWidth: true) {
+                    controller.audioPlayer.clearCache()
+                }
+                #else
                 SoftPillButton("Clear iPhone Cache", systemImage: "trash.slash", fullWidth: true) {
                     controller.audioPlayer.clearCache()
                 }
+                #endif
             }
         }
     }
 
     private var iphoneCompanionInfoCard: some View {
         MindSurfaceCard(background: SunboPalette.surface, borderColor: SunboPalette.border) {
-            GallerySectionLabel("iPhone Stateless Storage", subtitle: "Zero iCloud Backups • Zero Disk Audio")
+            GallerySectionLabel("Companion Security & Storage", subtitle: "Zero iCloud Backups · Hardware Keychain")
+
+            SunboThemePickerView(controller: controller)
+
+            Divider()
+
             Toggle(isOn: Binding(
-                get: { controller.keyBundle.isStatelessMode },
-                set: { controller.setStatelessMode($0) }
+                get: { AppEnvironment.shared.privacyLockManager.lockFeatureFlagEnabled },
+                set: { AppEnvironment.shared.privacyLockManager.setLockFeatureFlag($0) }
             )) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Stateless RAM-Only Mode")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("App Lock Feature Flag")
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(SunboPalette.inkPrimary)
-                    Text("Keeps transcripts, memories, and streamed audio strictly in RAM — zero user files written to iPhone flash. Only the hardware Keychain BLE key (ThisDeviceOnly) is stored.")
+                    Text(AppEnvironment.shared.privacyLockManager.lockFeatureFlagEnabled
+                         ? "Enabled: Face ID & passcode lock rules are enforced."
+                         : "Disabled by default for fast access — toggle on anytime without rebuilding.")
                         .font(.caption)
-                        .foregroundStyle(SunboPalette.inkSecondary)
+                        .foregroundStyle(AppEnvironment.shared.privacyLockManager.lockFeatureFlagEnabled ? SunboPalette.emerald : SunboPalette.amber)
                 }
             }
             .tint(SunboPalette.emerald)
 
             Divider()
 
-            Text("Bundle ID: com.personalai.sunbo • Zero IP networking (`URLSession` absent) • AES-256-GCM + HMAC-SHA256 BLE tunnel • Keychain `AfterFirstUnlockThisDeviceOnly` (never synced to iCloud).")
-                .font(.caption2)
+            Toggle(isOn: Binding(
+                get: { controller.keyBundle.isFaceIdLockEnabled },
+                set: { controller.updatePrivacyPreferences(faceIdLock: $0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    #if os(macOS)
+                    Text("Touch ID & Password Lock")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                    Text("Locks cached notes automatically using Touch ID or login password.")
+                        .font(.caption)
+                        .foregroundStyle(SunboPalette.inkSecondary)
+                    #else
+                    Text("Face ID & Passcode Lock")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                    Text("Blurs screen in App Switcher and locks notes automatically.")
+                        .font(.caption)
+                        .foregroundStyle(SunboPalette.inkSecondary)
+                    #endif
+                }
+            }
+            .tint(SunboPalette.emerald)
+            .disabled(!AppEnvironment.shared.privacyLockManager.lockFeatureFlagEnabled)
+
+            if AppEnvironment.shared.privacyLockManager.lockFeatureFlagEnabled && controller.keyBundle.isFaceIdLockEnabled {
+                HStack(spacing: 6) {
+                    Text("Auto-Lock:")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkSecondary)
+                    ForEach([(0, "Immediate"), (60, "1 min"), (300, "5 min")], id: \.0) { sec, label in
+                        let selected = controller.keyBundle.effectiveAutoLockTimeoutSeconds == sec
+                        Button(label) {
+                            controller.updatePrivacyPreferences(autoLockSeconds: sec)
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(selected ? SunboPalette.linkBlue : SunboPalette.tonalPill, in: Capsule())
+                        .foregroundStyle(selected ? Color.white : SunboPalette.inkPrimary)
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Divider()
+
+            Toggle(isOn: Binding(
+                get: { controller.keyBundle.isStatelessMode },
+                set: { controller.setStatelessMode($0) }
+            )) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("RAM-Only Burn Mode (Ephemeral)")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkPrimary)
+                    Text("Off (Default): Encrypted SQLite cache (`FileProtectionComplete`, `isExcludedFromBackup = true`) keeps notes offline. On: RAM-only `:memory:` with instant shred.")
+                        .font(.caption)
+                        .foregroundStyle(SunboPalette.inkSecondary)
+                }
+            }
+            .tint(SunboPalette.amber)
+
+            HStack {
+                StatusPill("iCloud Sync: Disabled", fg: SunboPalette.emerald, bg: SunboPalette.emeraldSoft, systemImage: "icloud.slash.fill")
+                Spacer()
+                SoftPillButton(
+                    "Panic Quick-Wipe",
+                    systemImage: "flame.fill",
+                    fg: SunboPalette.heroCoral,
+                    bg: SunboPalette.heroCoralSoft,
+                    border: SunboPalette.heroCoral.opacity(0.3)
+                ) {
+                    controller.triggerPanicWipe(includeVaultUnpair: false)
+                }
+            }
+
+            Divider()
+
+            #if os(macOS)
+            Text("Bundle ID: com.personalai.sunbo.mac • Zero IP networking (`URLSession` absent) • AES-256-GCM + HMAC-SHA256 BLE tunnel • Keychain `AfterFirstUnlockThisDeviceOnly` (never synced to iCloud).")
+                .font(SunboTypography.labelSmall)
                 .foregroundStyle(SunboPalette.inkMuted)
+            #else
+            Text("Bundle ID: com.personalai.sunbo • Zero IP networking (`URLSession` absent) • AES-256-GCM + HMAC-SHA256 BLE tunnel • Keychain `AfterFirstUnlockThisDeviceOnly` (never synced to iCloud).")
+                .font(SunboTypography.labelSmall)
+                .foregroundStyle(SunboPalette.inkMuted)
+            #endif
+        }
+    }
+
+    private var aiPromptAndToolsStudioCard: some View {
+        let activeMode = controller.keyBundle.effectiveAskToolPolicyMode
+        let presets = controller.keyBundle.effectiveCustomToolPrompts
+
+        return MindSurfaceCard {
+            HStack {
+                GallerySectionLabel(
+                    "AI Prompts & Built-in Tools",
+                    subtitle: "Customizes Ask Sunbo tone, tool permissions & quick shortcuts"
+                )
+                Spacer()
+                StatusPill(
+                    toolPolicyOptions.first(where: { $0.id == activeMode })?.label ?? "Auto Tools",
+                    fg: SunboPalette.linkBlue,
+                    bg: SunboPalette.linkBlueSoft,
+                    systemImage: "wrench.and.screwdriver"
+                )
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Built-in Vault Tool Permissions")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(SunboPalette.inkSecondary)
+                HStack(spacing: 8) {
+                    ForEach(toolPolicyOptions, id: \.id) { opt in
+                        let selected = activeMode.caseInsensitiveCompare(opt.id) == .orderedSame
+                        Button {
+                            controller.updateAiCustomization(toolPolicyMode: opt.id)
+                        } label: {
+                            Text(opt.label)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(selected ? .white : SunboPalette.inkSecondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(selected ? SunboPalette.linkBlue : SunboPalette.tonalPill)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                if let activeHint = toolPolicyOptions.first(where: { $0.id == activeMode })?.hint {
+                    Text(activeHint)
+                        .font(.caption2)
+                        .foregroundStyle(SunboPalette.inkMuted)
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Custom Chief-of-Staff Instructions")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkSecondary)
+                    Spacer()
+                    if !customPromptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button("Clear") {
+                            customPromptDraft = ""
+                            controller.updateAiCustomization(customInstructions: "")
+                            controller.showNotice("Cleared custom instructions.")
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(SunboPalette.heroCoral)
+                    }
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(instructionPresets, id: \.label) { preset in
+                            Button(preset.label) {
+                                customPromptDraft = preset.text
+                                controller.updateAiCustomization(customInstructions: preset.text)
+                                controller.showNotice("Applied \"\(preset.label)\" instructions.")
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(SunboPalette.tonalPill, in: Capsule())
+                            .foregroundStyle(SunboPalette.inkSecondary)
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                TextEditor(text: $customPromptDraft)
+                    .font(.caption)
+                    .frame(minHeight: 74, maxHeight: 110)
+                    .padding(8)
+                    .scrollContentBackground(.hidden)
+                    .background(SunboPalette.canvas, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(SunboPalette.border, lineWidth: 1)
+                    )
+                    .overlay(alignment: .topLeading) {
+                        if customPromptDraft.isEmpty {
+                            Text("e.g. Lead with a 1-sentence answer, use crisp bullets, show INR amounts & owners first…")
+                                .font(.caption)
+                                .foregroundStyle(SunboPalette.inkMuted)
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 15)
+                                .allowsHitTesting(false)
+                        }
+                    }
+
+                Button {
+                    controller.updateAiCustomization(customInstructions: customPromptDraft)
+                    controller.showNotice("Saved custom AI instructions to local Keychain.")
+                } label: {
+                    Label("Save Custom Instructions", systemImage: "checkmark.circle.fill")
+                        .font(SunboTypography.labelMedium.weight(.semibold))
+                        .foregroundStyle(SunboPalette.onInkPrimary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(SunboPalette.inkPrimary, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Customised Tool Prompts (\(presets.count))")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(SunboPalette.inkSecondary)
+                    Spacer()
+                    Button("Reset") {
+                        controller.resetCustomToolPrompts()
+                        controller.showNotice("Restored default tool prompts.")
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(SunboPalette.inkMuted)
+
+                    Button {
+                        showAddToolPreset = true
+                    } label: {
+                        Label("New Prompt", systemImage: "plus.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(SunboPalette.linkBlue)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                ForEach(presets) { preset in
+                    Button {
+                        editingToolPreset = preset
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: preset.iconName)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(SunboPalette.linkBlue)
+                                .frame(width: 26, height: 26)
+                                .background(SunboPalette.linkBlueSoft, in: Circle())
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(preset.title)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(SunboPalette.inkPrimary)
+                                Text(preset.prompt)
+                                    .font(.caption2)
+                                    .foregroundStyle(SunboPalette.inkMuted)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Image(systemName: "pencil")
+                                .font(.caption2)
+                                .foregroundStyle(SunboPalette.inkMuted)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(SunboPalette.canvas, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
         }
     }
 
@@ -455,6 +943,111 @@ public struct VaultSettingsTab: View {
     }
 }
 
+private struct CustomToolPromptEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let existing: SunboCustomToolPrompt?
+    let onSave: (SunboCustomToolPrompt) -> Void
+    var onDelete: (() -> Void)? = nil
+
+    @State private var title: String
+    @State private var prompt: String
+    @State private var systemHint: String
+    @State private var iconName: String
+
+    private let iconChoices = [
+        "sparkles", "sunrise.fill", "envelope.fill", "calendar.badge.clock",
+        "chart.line.uptrend.xyaxis", "checklist", "person.2.fill", "exclamationmark.triangle"
+    ]
+
+    init(
+        existing: SunboCustomToolPrompt?,
+        onSave: @escaping (SunboCustomToolPrompt) -> Void,
+        onDelete: (() -> Void)? = nil
+    ) {
+        self.existing = existing
+        self.onSave = onSave
+        self.onDelete = onDelete
+        _title = State(initialValue: existing?.title ?? "")
+        _prompt = State(initialValue: existing?.prompt ?? "")
+        _systemHint = State(initialValue: existing?.systemHint ?? "")
+        _iconName = State(initialValue: existing?.iconName ?? "sparkles")
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Shortcut Name & Icon") {
+                    TextField("e.g. Board Prep Audit", text: $title)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            ForEach(iconChoices, id: \.self) { sym in
+                                Button {
+                                    iconName = sym
+                                } label: {
+                                    Image(systemName: sym)
+                                        .font(.body)
+                                        .foregroundStyle(iconName == sym ? .white : SunboPalette.inkSecondary)
+                                        .frame(width: 34, height: 34)
+                                        .background(iconName == sym ? SunboPalette.linkBlue : SunboPalette.tonalPill, in: Circle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                Section("Prompt Question / Tool Command") {
+                    TextEditor(text: $prompt)
+                        .frame(minHeight: 84)
+                }
+
+                Section("Optional Tool / Format Instruction") {
+                    TextEditor(text: $systemHint)
+                        .frame(minHeight: 70)
+                    Text("Example: Group output by speaker, or use create_task_or_reminder for urgent items.")
+                        .font(.caption2)
+                        .foregroundStyle(SunboPalette.inkMuted)
+                }
+
+                if let onDelete {
+                    Section {
+                        Button("Delete Custom Prompt", role: .destructive) {
+                            onDelete()
+                            dismiss()
+                        }
+                    }
+                }
+            }
+            .navigationTitle(existing == nil ? "New Tool Prompt" : "Edit Tool Prompt")
+            .sunboInlineNavigationBar()
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let cleanPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !cleanTitle.isEmpty, !cleanPrompt.isEmpty else { return }
+                        onSave(
+                            SunboCustomToolPrompt(
+                                id: existing?.id ?? UUID().uuidString.lowercased(),
+                                title: cleanTitle,
+                                prompt: cleanPrompt,
+                                systemHint: systemHint.trimmingCharacters(in: .whitespacesAndNewlines),
+                                iconName: iconName
+                            )
+                        )
+                        dismiss()
+                    }
+                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+    }
+}
+
 private struct RemotePackItem: Identifiable {
     let categoryLabel: String
     let modelId: String
@@ -482,7 +1075,8 @@ public struct VaultModelManagerView: View {
     private let tabs: [(id: String, label: String)] = [
         ("LLM", "LLM"),
         ("ASR", "ASR"),
-        ("EMBEDDINGS", "Emb")
+        ("EMBEDDINGS", "Emb"),
+        ("SPEAKER", "Speaker")
     ]
 
     private let tierOptions: [(id: String, label: String)] = [
@@ -524,9 +1118,9 @@ public struct VaultModelManagerView: View {
                     .padding(.bottom, 24)
                 }
             } else {
-                MindSurfaceCard {
-                    ProgressView("Fetching Sovereign Vault model catalog...")
-                        .frame(maxWidth: .infinity, alignment: .center)
+                VStack(spacing: 12) {
+                    SkeletonCardPlaceholder(lineCount: 3)
+                    SkeletonCardPlaceholder(lineCount: 2)
                 }
                 .padding(16)
                 Spacer()
@@ -534,9 +1128,9 @@ public struct VaultModelManagerView: View {
         }
         .background(SunboPalette.canvas.ignoresSafeArea())
         .navigationTitle("Vault Models")
-        .navigationBarTitleDisplayMode(.inline)
+        .sunboInlineNavigationBar()
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .sunboTrailing) {
                 Button {
                     Task { await controller.refreshRemoteModelsState() }
                 } label: {
@@ -653,7 +1247,7 @@ public struct VaultModelManagerView: View {
                 Form {
                     Section("Custom HTTPS URL for \(target.displayName)") {
                         TextField("https://...", text: $customUrlInput)
-                            .keyboardType(.URL)
+                            .sunboUrlKeyboard()
                             .autocorrectionDisabled()
                         Button("Start Download on Vault") {
                             controller.downloadRemoteModel(target.modelId, customUrl: customUrlInput)
@@ -783,7 +1377,7 @@ public struct VaultModelManagerView: View {
                 }
             }
             .navigationTitle(pack.tierTitle)
-            .navigationBarTitleDisplayMode(.inline)
+            .sunboInlineNavigationBar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { showRecommendedPackSheet = false }
@@ -821,7 +1415,7 @@ public struct VaultModelManagerView: View {
                         controller.unloadAllTransientRemoteModels()
                     }
                 } else if !allRecommendedReady {
-                    SoftPillButton("Starter Pack", systemImage: "arrow.down.circle", fg: .white, bg: SunboPalette.inkPrimary, border: nil, fullWidth: false, disabled: !controller.isReady) {
+                    SoftPillButton("Starter Pack", systemImage: "arrow.down.circle", fg: SunboPalette.onInkPrimary, bg: SunboPalette.inkPrimary, border: nil, fullWidth: false, disabled: !controller.isReady) {
                         showRecommendedPackSheet = true
                     }
                 }
@@ -856,11 +1450,11 @@ public struct VaultModelManagerView: View {
                         } else if hasReady {
                             Image(systemName: "checkmark")
                                 .font(.caption2.weight(.bold))
-                                .foregroundStyle(selected ? Color.white.opacity(0.85) : SunboPalette.emerald)
+                                .foregroundStyle(selected ? SunboPalette.onInkPrimary.opacity(0.85) : SunboPalette.emerald)
                         }
                         Text(tab.label)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(selected ? .white : SunboPalette.inkPrimary)
+                            .font(SunboTypography.labelLarge.weight(.semibold))
+                            .foregroundStyle(selected ? SunboPalette.onInkPrimary : SunboPalette.inkPrimary)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 8)
@@ -941,7 +1535,7 @@ public struct VaultModelManagerView: View {
                     } else if item.isVirtualSharedLlm {
                         StatusPill("Shared", fg: SunboPalette.linkBlue, bg: SunboPalette.linkBlueSoft)
                     } else if !item.isPresent {
-                        SoftPillButton("Download", systemImage: "arrow.down.circle", fg: .white, bg: SunboPalette.inkPrimary, border: nil, fullWidth: false, disabled: !controller.isReady || isBusy) {
+                        SoftPillButton("Download", systemImage: "arrow.down.circle", fg: SunboPalette.onInkPrimary, bg: SunboPalette.inkPrimary, border: nil, fullWidth: false, disabled: !controller.isReady || isBusy) {
                             controller.downloadRemoteModel(item.modelId)
                         }
                     } else if item.isLoaded {
@@ -949,7 +1543,7 @@ public struct VaultModelManagerView: View {
                             controller.unloadRemoteModel(item.modelId, categoryName: item.categoryName)
                         }
                     } else {
-                        SoftPillButton("Load", systemImage: "play.fill", fg: .white, bg: SunboPalette.inkPrimary, border: nil, fullWidth: false, disabled: !controller.isReady || isBusy) {
+                        SoftPillButton("Load", systemImage: "play.fill", fg: SunboPalette.onInkPrimary, bg: SunboPalette.inkPrimary, border: nil, fullWidth: false, disabled: !controller.isReady || isBusy) {
                             controller.loadRemoteModel(item.modelId, categoryName: item.categoryName)
                         }
                     }

@@ -12,6 +12,7 @@
 		8525A3BA39B1C716B127D4C9 /* AppEnvironment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D5363C641966C96E0811A7B /* AppEnvironment.swift */; };
 		6F7C11AEE20CC422A9747BCE /* SunboPrimaryApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = C72E44556761F455FF5B9F50 /* SunboPrimaryApp.swift */; };
 		7CAC4274C462B7C382F0E947 /* RemoteAudioPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9E8A90C68AA5C675E14B57B /* RemoteAudioPlayer.swift */; };
+		DOC00001DOC00001DOC00001 /* AttachedDocumentExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = DOC00002DOC00002DOC00002 /* AttachedDocumentExtractor.swift */; };
 		AA100001AA100001AA100001 /* IosAudioSessionDatabase.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA200001AA200001AA200001 /* IosAudioSessionDatabase.swift */; };
 		AA100002AA100002AA100002 /* IosRecordingSessionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA200002AA200002AA200002 /* IosRecordingSessionManager.swift */; };
 		AA100003AA100003AA100003 /* IphoneAudioTransferManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA200003AA200003AA200003 /* IphoneAudioTransferManager.swift */; };
@@ -28,8 +29,56 @@
 		E8B10C224A5F9177823B9011 /* ExecutiveCompanionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8B10C224A5F9177823B9012 /* ExecutiveCompanionView.swift */; };
 		D54171E00B0099900F796AA1 /* SecondMindHubTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63D91987886552ADF992ECF2 /* SecondMindHubTab.swift */; };
 		79C649BAC574B45BCA44D33D /* VaultAudioTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECF58C12DF124B924724FBCD /* VaultAudioTab.swift */; };
+		UCH00001A52B082132B04DFF /* UnifiedCaptureHubView.swift in Sources */ = {isa = PBXBuildFile; fileRef = UCH00003DF124B924724FBCD /* UnifiedCaptureHubView.swift */; };
 		D34521FC22FCDCF59D5A4371 /* VaultSettingsTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D93167850D03C771D14AFA2 /* VaultSettingsTab.swift */; };
 		20EA315DF7DAFCFCCCBFF4F6 /* SunboTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51D31CB9E54F0E89052EBEB0 /* SunboTheme.swift */; };
+		A1B2C3D4E5F6010100000001 /* CompanionPrivacyLockManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000001 /* CompanionPrivacyLockManager.swift */; };
+		A1B2C3D4E5F6010100000002 /* TranscriptEvidenceSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000002 /* TranscriptEvidenceSheet.swift */; };
+		A1B2C3D4E5F6010100000003 /* SessionExportHelper.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000003 /* SessionExportHelper.swift */; };
+		A1B2C3D4E5F6010100000004 /* SessionDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000004 /* SessionDetailView.swift */; };
+		A1B2C3D4E5F6010100000007 /* TranscriptChatTimelineView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000007 /* TranscriptChatTimelineView.swift */; };
+		A1B2C3D4E5F6010100000005 /* ActionsTriageTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000005 /* ActionsTriageTab.swift */; };
+		A1B2C3D4E5F6010100000006 /* LiveActivityComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000006 /* LiveActivityComponents.swift */; };
+		MAC577D97E9068C36CF33870 /* AppEnvironment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D5363C641966C96E0811A7B /* AppEnvironment.swift */; };
+		MACDF6F0FE812D0103E0E906 /* RemoteAudioPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9E8A90C68AA5C675E14B57B /* RemoteAudioPlayer.swift */; };
+		MACDOC01MACDOC01MACDOC01 /* AttachedDocumentExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = DOC00002DOC00002DOC00002 /* AttachedDocumentExtractor.swift */; };
+		MAC83A63E1D90C7C1DD2A220 /* IosAudioSessionDatabase.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA200001AA200001AA200001 /* IosAudioSessionDatabase.swift */; };
+		MACBB4CE97C6444675EA240D /* IosRecordingSessionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA200002AA200002AA200002 /* IosRecordingSessionManager.swift */; };
+		MAC141E9D7C1225BB0B87563 /* IphoneAudioTransferManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA200003AA200003AA200003 /* IphoneAudioTransferManager.swift */; };
+		MACC493C024D234093D1ED76 /* RemoteSovereignController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04CD5642987AF9280F8FD5C5 /* RemoteSovereignController.swift */; };
+		MACC4627BF4B19EB11C0192F /* SovereignBleCentralManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = D931D5E45B27DED904BE5005 /* SovereignBleCentralManager.swift */; };
+		MAC60EC5C1B1ED5AD250A95A /* SovereignL2capClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6993D65DD1358952EF27775 /* SovereignL2capClient.swift */; };
+		MAC88FEE714DB50F9DC7F728 /* KeychainCredentialsStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28A80055E9283182CAFD5812 /* KeychainCredentialsStore.swift */; };
+		MAC784ECFFFD6B14393B29CD /* RootShellView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79033C5388453EA89612D5F4 /* RootShellView.swift */; };
+		MAC108117633BC7E1D911EC2 /* SunboComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = C05155AD18664703E3F81E35 /* SunboComponents.swift */; };
+		MAC0300C8ADF5A52822BFA1A /* SovereignPairingScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB7C15FB498313B7B397D897 /* SovereignPairingScreen.swift */; };
+		MAC94285C627C137AB91051A /* AskSunboTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F1029BD2B393BCF107402B3 /* AskSunboTab.swift */; };
+		MAC87C78C8D21E221AD67545 /* LiveControlTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = D91EEC853BEDE814FCD444FC /* LiveControlTab.swift */; };
+		MACF9F6A06010B7F926557BC /* JournalSpaceTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA200004AA200004AA200004 /* JournalSpaceTab.swift */; };
+		MACD324CBFF733D974DFB553 /* ExecutiveCompanionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8B10C224A5F9177823B9012 /* ExecutiveCompanionView.swift */; };
+		MACECD3FA4C96BCE90FD223B /* SecondMindHubTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63D91987886552ADF992ECF2 /* SecondMindHubTab.swift */; };
+		MAC10E726C8AF9FE1AAE6FD7 /* VaultAudioTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECF58C12DF124B924724FBCD /* VaultAudioTab.swift */; };
+		UCH00002FF0A7A7D9C1DC93A /* UnifiedCaptureHubView.swift in Sources */ = {isa = PBXBuildFile; fileRef = UCH00003DF124B924724FBCD /* UnifiedCaptureHubView.swift */; };
+		MAC265EA8A595FE954F29870 /* VaultSettingsTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D93167850D03C771D14AFA2 /* VaultSettingsTab.swift */; };
+		MACA155F72CEF359F3792298 /* SunboTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51D31CB9E54F0E89052EBEB0 /* SunboTheme.swift */; };
+		MACC347170AC640FC753BD7C /* CompanionPrivacyLockManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000001 /* CompanionPrivacyLockManager.swift */; };
+		MACA8D54FF9049293469BF32 /* TranscriptEvidenceSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000002 /* TranscriptEvidenceSheet.swift */; };
+		MACD03DBF47AE0A3B258DA51 /* SessionExportHelper.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000003 /* SessionExportHelper.swift */; };
+		MAC6897440BC2530A9344A3F /* SessionDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000004 /* SessionDetailView.swift */; };
+		MACF1301E0E2B5C25A2CC062 /* TranscriptChatTimelineView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000007 /* TranscriptChatTimelineView.swift */; };
+		MAC1464A7CE207F9812EF1F6 /* ActionsTriageTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000005 /* ActionsTriageTab.swift */; };
+		MAC8FB8D1A767382612DAB43 /* LiveActivityComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6010200000006 /* LiveActivityComponents.swift */; };
+		MAC92550951DB3CCC9C4F83D /* PlatformCompat.swift in Sources */ = {isa = PBXBuildFile; fileRef = MACFD49AC1E55AC32E64C7E5 /* PlatformCompat.swift */; };
+		MAC68D87CD2AB9DE0AF8E409 /* PlatformCompat.swift in Sources */ = {isa = PBXBuildFile; fileRef = MACFD49AC1E55AC32E64C7E5 /* PlatformCompat.swift */; };
+		MACB214DEDF0D92E3562E030 /* MacCompanionPreferences.swift in Sources */ = {isa = PBXBuildFile; fileRef = MACE4627F7FAE74FF5660C61 /* MacCompanionPreferences.swift */; };
+		MAC13705BD4EEA592F6AE8B1 /* SystemMediaUsageMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC40603D491FF30429D7AEC /* SystemMediaUsageMonitor.swift */; };
+		MACMTG01BD4EEA592F6AE8B1 /* MacMeetingCaptureManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = MACMTG02D491FF30429D7AEC /* MacMeetingCaptureManager.swift */; };
+		MACCBE052108BAA442169B67 /* MacNotificationManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = MACD3A61CF1D198B8BFF6C7C /* MacNotificationManager.swift */; };
+		MACABF94EDBAA111E6BAF867 /* MacMenuBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MACC36A34649D2847DB7926B /* MacMenuBarView.swift */; };
+		MAC68CFAB92600234CEE4B94 /* MacRootShellView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC0339F72EAE0B07A93506E /* MacRootShellView.swift */; };
+		MAC9B506BA4457CA468C24D4 /* SunboMacApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = MACC02B334BB6F058E9AA24B /* SunboMacApp.swift */; };
+		MAC458F17C667F9740BF1395 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = MAC3D6AC1917EB7EBE862588 /* Assets.xcassets */; };
+		MACC10A26651522E236ACC45 /* SunboProtocol in Frameworks */ = {isa = PBXBuildFile; productRef = MACFAAA8189E18F30E8D11EB /* SunboProtocol */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -39,6 +88,7 @@
 		7D5363C641966C96E0811A7B /* AppEnvironment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppEnvironment.swift; sourceTree = "<group>"; };
 		C72E44556761F455FF5B9F50 /* SunboPrimaryApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SunboPrimaryApp.swift; sourceTree = "<group>"; };
 		E9E8A90C68AA5C675E14B57B /* RemoteAudioPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteAudioPlayer.swift; sourceTree = "<group>"; };
+		DOC00002DOC00002DOC00002 /* AttachedDocumentExtractor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttachedDocumentExtractor.swift; sourceTree = "<group>"; };
 		AA200001AA200001AA200001 /* IosAudioSessionDatabase.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IosAudioSessionDatabase.swift; sourceTree = "<group>"; };
 		AA200002AA200002AA200002 /* IosRecordingSessionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IosRecordingSessionManager.swift; sourceTree = "<group>"; };
 		AA200003AA200003AA200003 /* IphoneAudioTransferManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IphoneAudioTransferManager.swift; sourceTree = "<group>"; };
@@ -55,8 +105,28 @@
 		E8B10C224A5F9177823B9012 /* ExecutiveCompanionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExecutiveCompanionView.swift; sourceTree = "<group>"; };
 		63D91987886552ADF992ECF2 /* SecondMindHubTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecondMindHubTab.swift; sourceTree = "<group>"; };
 		ECF58C12DF124B924724FBCD /* VaultAudioTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultAudioTab.swift; sourceTree = "<group>"; };
+		UCH00003DF124B924724FBCD /* UnifiedCaptureHubView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnifiedCaptureHubView.swift; sourceTree = "<group>"; };
 		7D93167850D03C771D14AFA2 /* VaultSettingsTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultSettingsTab.swift; sourceTree = "<group>"; };
 		51D31CB9E54F0E89052EBEB0 /* SunboTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SunboTheme.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6010200000001 /* CompanionPrivacyLockManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanionPrivacyLockManager.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6010200000002 /* TranscriptEvidenceSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptEvidenceSheet.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6010200000003 /* SessionExportHelper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionExportHelper.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6010200000004 /* SessionDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionDetailView.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6010200000007 /* TranscriptChatTimelineView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptChatTimelineView.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6010200000005 /* ActionsTriageTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActionsTriageTab.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6010200000006 /* LiveActivityComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveActivityComponents.swift; sourceTree = "<group>"; };
+		MACFD49AC1E55AC32E64C7E5 /* PlatformCompat.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlatformCompat.swift; sourceTree = "<group>"; };
+		MACE4627F7FAE74FF5660C61 /* MacCompanionPreferences.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacCompanionPreferences.swift; sourceTree = "<group>"; };
+		MAC40603D491FF30429D7AEC /* SystemMediaUsageMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemMediaUsageMonitor.swift; sourceTree = "<group>"; };
+		MACMTG02D491FF30429D7AEC /* MacMeetingCaptureManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacMeetingCaptureManager.swift; sourceTree = "<group>"; };
+		MACD3A61CF1D198B8BFF6C7C /* MacNotificationManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacNotificationManager.swift; sourceTree = "<group>"; };
+		MACC36A34649D2847DB7926B /* MacMenuBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacMenuBarView.swift; sourceTree = "<group>"; };
+		MAC0339F72EAE0B07A93506E /* MacRootShellView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacRootShellView.swift; sourceTree = "<group>"; };
+		MACC02B334BB6F058E9AA24B /* SunboMacApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SunboMacApp.swift; sourceTree = "<group>"; };
+		MAC3D6AC1917EB7EBE862588 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		MAC743B2EE4FE98417A14428 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		MAC882444B31685BF98D6FD8 /* SunboMac.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = SunboMac.entitlements; sourceTree = "<group>"; };
+		MACD4CB5868F94EE5B1FD38F /* SunboMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Sunbo.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -68,6 +138,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		MACA51105A273CFF3457CAE9 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				MACC10A26651522E236ACC45 /* SunboProtocol in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -75,6 +153,7 @@
 			isa = PBXGroup;
 			children = (
 				9DF1545E1169C759B91D3ED7 /* SunboPrimary */,
+				MACC123FB65FD758DCBF6EE9 /* SunboMac */,
 				00C45FD35CB0F9C5F764F070 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -83,6 +162,7 @@
 			isa = PBXGroup;
 			children = (
 				FB471B92DC17C23F5D7DC000 /* Sunbo.app */,
+				MACD4CB5868F94EE5B1FD38F /* SunboMac.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -94,6 +174,7 @@
 				8831FE924564EA2574AF3462 /* Audio */,
 				BE0C04979C3099C9DE44CB68 /* Bluetooth */,
 				B4F7B8093A7AF845A9B4F867 /* Security */,
+				DOC00003DOC00003DOC00003 /* Services */,
 				7FDE5A7481D1F8FD52DEED3F /* UI */,
 				CFDBAC21689581B04CB7ABB5 /* Assets.xcassets */,
 				3FB6BD64A997C517BC11CC6E /* Info.plist */,
@@ -135,8 +216,17 @@
 			isa = PBXGroup;
 			children = (
 				28A80055E9283182CAFD5812 /* KeychainCredentialsStore.swift */,
+				A1B2C3D4E5F6010200000001 /* CompanionPrivacyLockManager.swift */,
 			);
 			path = Security;
+			sourceTree = "<group>";
+		};
+		DOC00003DOC00003DOC00003 /* Services */ = {
+			isa = PBXGroup;
+			children = (
+				DOC00002DOC00002DOC00002 /* AttachedDocumentExtractor.swift */,
+			);
+			path = Services;
 			sourceTree = "<group>";
 		};
 		7FDE5A7481D1F8FD52DEED3F /* UI */ = {
@@ -155,6 +245,9 @@
 			isa = PBXGroup;
 			children = (
 				C05155AD18664703E3F81E35 /* SunboComponents.swift */,
+				A1B2C3D4E5F6010200000002 /* TranscriptEvidenceSheet.swift */,
+				A1B2C3D4E5F6010200000003 /* SessionExportHelper.swift */,
+				A1B2C3D4E5F6010200000006 /* LiveActivityComponents.swift */,
 			);
 			path = Components;
 			sourceTree = "<group>";
@@ -176,7 +269,11 @@
 				E8B10C224A5F9177823B9012 /* ExecutiveCompanionView.swift */,
 				63D91987886552ADF992ECF2 /* SecondMindHubTab.swift */,
 				ECF58C12DF124B924724FBCD /* VaultAudioTab.swift */,
+				UCH00003DF124B924724FBCD /* UnifiedCaptureHubView.swift */,
 				7D93167850D03C771D14AFA2 /* VaultSettingsTab.swift */,
+				A1B2C3D4E5F6010200000004 /* SessionDetailView.swift */,
+				A1B2C3D4E5F6010200000007 /* TranscriptChatTimelineView.swift */,
+				A1B2C3D4E5F6010200000005 /* ActionsTriageTab.swift */,
 			);
 			path = Tabs;
 			sourceTree = "<group>";
@@ -185,8 +282,50 @@
 			isa = PBXGroup;
 			children = (
 				51D31CB9E54F0E89052EBEB0 /* SunboTheme.swift */,
+				MACFD49AC1E55AC32E64C7E5 /* PlatformCompat.swift */,
 			);
 			path = Theme;
+			sourceTree = "<group>";
+		};
+		MACC123FB65FD758DCBF6EE9 /* SunboMac */ = {
+			isa = PBXGroup;
+			children = (
+				MAC234F98C606DE109FC9D76 /* App */,
+				MAC7A762DD3B09DC19A2D825 /* Services */,
+				MAC5090D55E35F30E014F80C /* UI */,
+				MAC3D6AC1917EB7EBE862588 /* Assets.xcassets */,
+				MAC743B2EE4FE98417A14428 /* Info.plist */,
+				MAC882444B31685BF98D6FD8 /* SunboMac.entitlements */,
+			);
+			path = SunboMac;
+			sourceTree = "<group>";
+		};
+		MAC234F98C606DE109FC9D76 /* App */ = {
+			isa = PBXGroup;
+			children = (
+				MACC02B334BB6F058E9AA24B /* SunboMacApp.swift */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		MAC7A762DD3B09DC19A2D825 /* Services */ = {
+			isa = PBXGroup;
+			children = (
+				MACE4627F7FAE74FF5660C61 /* MacCompanionPreferences.swift */,
+				MAC40603D491FF30429D7AEC /* SystemMediaUsageMonitor.swift */,
+				MACMTG02D491FF30429D7AEC /* MacMeetingCaptureManager.swift */,
+				MACD3A61CF1D198B8BFF6C7C /* MacNotificationManager.swift */,
+			);
+			path = Services;
+			sourceTree = "<group>";
+		};
+		MAC5090D55E35F30E014F80C /* UI */ = {
+			isa = PBXGroup;
+			children = (
+				MACC36A34649D2847DB7926B /* MacMenuBarView.swift */,
+				MAC0339F72EAE0B07A93506E /* MacRootShellView.swift */,
+			);
+			path = UI;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -210,6 +349,26 @@
 			);
 			productName = Sunbo;
 			productReference = FB471B92DC17C23F5D7DC000 /* Sunbo.app */;
+			productType = "com.apple.product-type.application";
+		};
+		MAC04B6F65638D85D044C6F3 /* SunboMac */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = MACC03F94168421CEFF69EE9 /* Build configuration list for PBXNativeTarget "SunboMac" */;
+			buildPhases = (
+				MAC1713F1FF0A7A7D9C1DC93 /* Sources */,
+				MACA51105A273CFF3457CAE9 /* Frameworks */,
+				MAC72D8AACA20F2F00078F99 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = SunboMac;
+			packageProductDependencies = (
+				MACFAAA8189E18F30E8D11EB /* SunboProtocol */,
+			);
+			productName = Sunbo;
+			productReference = MACD4CB5868F94EE5B1FD38F /* SunboMac.app */;
 			productType = "com.apple.product-type.application";
 		};
 /* End PBXNativeTarget section */
@@ -244,6 +403,7 @@
 			projectRoot = "";
 			targets = (
 				37548D55E01628DA7BADB819 /* SunboPrimary */,
+				MAC04B6F65638D85D044C6F3 /* SunboMac */,
 			);
 		};
 /* End PBXProject section */
@@ -257,6 +417,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		MAC72D8AACA20F2F00078F99 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				MAC458F17C667F9740BF1395 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -267,6 +435,7 @@
 				8525A3BA39B1C716B127D4C9 /* AppEnvironment.swift in Sources */,
 				6F7C11AEE20CC422A9747BCE /* SunboPrimaryApp.swift in Sources */,
 				7CAC4274C462B7C382F0E947 /* RemoteAudioPlayer.swift in Sources */,
+				DOC00001DOC00001DOC00001 /* AttachedDocumentExtractor.swift in Sources */,
 				AA100001AA100001AA100001 /* IosAudioSessionDatabase.swift in Sources */,
 				AA100002AA100002AA100002 /* IosRecordingSessionManager.swift in Sources */,
 				AA100003AA100003AA100003 /* IphoneAudioTransferManager.swift in Sources */,
@@ -283,8 +452,61 @@
 				E8B10C224A5F9177823B9011 /* ExecutiveCompanionView.swift in Sources */,
 				D54171E00B0099900F796AA1 /* SecondMindHubTab.swift in Sources */,
 				79C649BAC574B45BCA44D33D /* VaultAudioTab.swift in Sources */,
+				UCH00001A52B082132B04DFF /* UnifiedCaptureHubView.swift in Sources */,
 				D34521FC22FCDCF59D5A4371 /* VaultSettingsTab.swift in Sources */,
 				20EA315DF7DAFCFCCCBFF4F6 /* SunboTheme.swift in Sources */,
+				MAC92550951DB3CCC9C4F83D /* PlatformCompat.swift in Sources */,
+				A1B2C3D4E5F6010100000001 /* CompanionPrivacyLockManager.swift in Sources */,
+				A1B2C3D4E5F6010100000002 /* TranscriptEvidenceSheet.swift in Sources */,
+				A1B2C3D4E5F6010100000003 /* SessionExportHelper.swift in Sources */,
+				A1B2C3D4E5F6010100000004 /* SessionDetailView.swift in Sources */,
+				A1B2C3D4E5F6010100000007 /* TranscriptChatTimelineView.swift in Sources */,
+				A1B2C3D4E5F6010100000005 /* ActionsTriageTab.swift in Sources */,
+				A1B2C3D4E5F6010100000006 /* LiveActivityComponents.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		MAC1713F1FF0A7A7D9C1DC93 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				MAC577D97E9068C36CF33870 /* AppEnvironment.swift in Sources */,
+				MACDF6F0FE812D0103E0E906 /* RemoteAudioPlayer.swift in Sources */,
+				MACDOC01MACDOC01MACDOC01 /* AttachedDocumentExtractor.swift in Sources */,
+				MAC83A63E1D90C7C1DD2A220 /* IosAudioSessionDatabase.swift in Sources */,
+				MACBB4CE97C6444675EA240D /* IosRecordingSessionManager.swift in Sources */,
+				MAC141E9D7C1225BB0B87563 /* IphoneAudioTransferManager.swift in Sources */,
+				MACC493C024D234093D1ED76 /* RemoteSovereignController.swift in Sources */,
+				MACC4627BF4B19EB11C0192F /* SovereignBleCentralManager.swift in Sources */,
+				MAC60EC5C1B1ED5AD250A95A /* SovereignL2capClient.swift in Sources */,
+				MAC88FEE714DB50F9DC7F728 /* KeychainCredentialsStore.swift in Sources */,
+				MAC784ECFFFD6B14393B29CD /* RootShellView.swift in Sources */,
+				MAC108117633BC7E1D911EC2 /* SunboComponents.swift in Sources */,
+				MAC0300C8ADF5A52822BFA1A /* SovereignPairingScreen.swift in Sources */,
+				MAC94285C627C137AB91051A /* AskSunboTab.swift in Sources */,
+				MAC87C78C8D21E221AD67545 /* LiveControlTab.swift in Sources */,
+				MACF9F6A06010B7F926557BC /* JournalSpaceTab.swift in Sources */,
+				MACD324CBFF733D974DFB553 /* ExecutiveCompanionView.swift in Sources */,
+				MACECD3FA4C96BCE90FD223B /* SecondMindHubTab.swift in Sources */,
+				MAC10E726C8AF9FE1AAE6FD7 /* VaultAudioTab.swift in Sources */,
+				UCH00002FF0A7A7D9C1DC93A /* UnifiedCaptureHubView.swift in Sources */,
+				MAC265EA8A595FE954F29870 /* VaultSettingsTab.swift in Sources */,
+				MACA155F72CEF359F3792298 /* SunboTheme.swift in Sources */,
+				MACC347170AC640FC753BD7C /* CompanionPrivacyLockManager.swift in Sources */,
+				MACA8D54FF9049293469BF32 /* TranscriptEvidenceSheet.swift in Sources */,
+				MACD03DBF47AE0A3B258DA51 /* SessionExportHelper.swift in Sources */,
+				MAC6897440BC2530A9344A3F /* SessionDetailView.swift in Sources */,
+				MACF1301E0E2B5C25A2CC062 /* TranscriptChatTimelineView.swift in Sources */,
+				MAC1464A7CE207F9812EF1F6 /* ActionsTriageTab.swift in Sources */,
+				MAC8FB8D1A767382612DAB43 /* LiveActivityComponents.swift in Sources */,
+				MAC68D87CD2AB9DE0AF8E409 /* PlatformCompat.swift in Sources */,
+				MACB214DEDF0D92E3562E030 /* MacCompanionPreferences.swift in Sources */,
+				MAC13705BD4EEA592F6AE8B1 /* SystemMediaUsageMonitor.swift in Sources */,
+				MACMTG01BD4EEA592F6AE8B1 /* MacMeetingCaptureManager.swift in Sources */,
+				MACCBE052108BAA442169B67 /* MacNotificationManager.swift in Sources */,
+				MACABF94EDBAA111E6BAF867 /* MacMenuBarView.swift in Sources */,
+				MAC68CFAB92600234CEE4B94 /* MacRootShellView.swift in Sources */,
+				MAC9B506BA4457CA468C24D4 /* SunboMacApp.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -375,6 +597,62 @@
 			};
 			name = Release;
 		};
+		MAC9CC394D113970E731B69A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = SunboMac/SunboMac.entitlements;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_HARDENED_RUNTIME = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = SunboMac/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 1.0.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.personalai.sunbo.mac;
+				PRODUCT_NAME = Sunbo;
+				SDKROOT = macosx;
+				SUPPORTED_PLATFORMS = macosx;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		MAC3AD95438D68407ED4AA18 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = SunboMac/SunboMac.entitlements;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_HARDENED_RUNTIME = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = SunboMac/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 1.0.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.personalai.sunbo.mac;
+				PRODUCT_NAME = Sunbo;
+				SDKROOT = macosx;
+				SUPPORTED_PLATFORMS = macosx;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -396,6 +674,15 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
+		MACC03F94168421CEFF69EE9 /* Build configuration list for PBXNativeTarget "SunboMac" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				MAC9CC394D113970E731B69A /* Debug */,
+				MAC3AD95438D68407ED4AA18 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
@@ -407,6 +694,11 @@
 
 /* Begin XCSwiftPackageProductDependency section */
 		BA068D7A50BD99957446A957 /* SunboProtocol */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 34B6F004B3EAC621E882DFE7 /* XCLocalSwiftPackageReference "SunboProtocol" */;
+			productName = SunboProtocol;
+		};
+		MACFAAA8189E18F30E8D11EB /* SunboProtocol */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 34B6F004B3EAC621E882DFE7 /* XCLocalSwiftPackageReference "SunboProtocol" */;
 			productName = SunboProtocol;

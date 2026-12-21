@@ -1,7 +1,8 @@
 package com.personalai.primary
 
 import android.app.Application
-import android.content.ComponentCallbacks2
+import android.content.Context
+import com.google.android.play.core.splitcompat.SplitCompat
 import com.personalai.primary.ai.models.LocalModelRegistry
 import com.personalai.primary.ai.runtime.DeviceTierManager
 import com.personalai.primary.ai.runtime.NightBriefWorker
@@ -50,8 +51,14 @@ class PrimaryAiApplication : Application() {
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    override fun attachBaseContext(base: Context) {
+        super.attachBaseContext(base)
+        SplitCompat.install(this)
+    }
+
     override fun onCreate() {
         super.onCreate()
+        com.personalai.primary.security.BiometricAppLockManager.init(this)
         audioRetentionManager.schedulePeriodicCleanup()
         NightBriefWorker.schedule(this)
         appScope.launch {
@@ -61,7 +68,10 @@ class PrimaryAiApplication : Application() {
                 val settings = settingsRepo.getSettings()
                 RollingBatchExtractionWorker.schedule(this@PrimaryAiApplication, settings.rollingBatchIntervalMinutes)
                 deviceTierManager.refreshTelemetry()
-                when (kioskModeManager.effectiveRole(settingsRepo.getDeviceRole())) {
+                if (settings.autoLoadAllModels) {
+                    deviceTierManager.triggerAutoLoadAllAsync("App startup")
+                }
+                when (settingsRepo.getDeviceRole()) {
                     AppDeviceRole.PRIMARY -> {
                         audioRetentionManager.enforceRetentionPolicy()
                         PrimarySyncService.enqueueOfflineProcessingFallback(this@PrimaryAiApplication)

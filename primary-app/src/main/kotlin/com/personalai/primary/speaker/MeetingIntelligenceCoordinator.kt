@@ -21,6 +21,7 @@ import com.personalai.primary.data.db.VoiceVerificationStatus
 import com.personalai.primary.data.prefs.PrimarySettingsRepository
 import com.personalai.primary.executive.EntityResolutionEngine
 import com.personalai.primary.memory.MemoryCoordinator
+import com.personalai.primary.memory.TranscriptChunkAggregator
 import com.personalai.primary.security.PrimaryEncryptedAudioStorage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -44,7 +45,8 @@ class MeetingIntelligenceCoordinator @Inject constructor(
     private val speakerEmbeddingService: SpeakerEmbeddingService,
     private val voiceprintVault: VoiceprintCryptoVault,
     private val memoryCoordinator: MemoryCoordinator,
-    private val entityResolutionEngine: EntityResolutionEngine
+    private val entityResolutionEngine: EntityResolutionEngine,
+    private val chunkAggregator: TranscriptChunkAggregator
 ) {
     private val diarizeMutex = Mutex()
 
@@ -265,6 +267,11 @@ class MeetingIntelligenceCoordinator @Inject constructor(
                 }
 
             val allTurns = speakerMeetingDao.getTurnsForSession(sessionId)
+            val refreshedTranscripts = runCatching { transcriptDao.getBySession(sessionId) }.getOrDefault(emptyList())
+            if (refreshedTranscripts.isNotEmpty() && allTurns.isNotEmpty()) {
+                val turnsByTr = allTurns.filter { it.transcriptId != null }.groupBy { it.transcriptId!! }
+                runCatching { chunkAggregator.refreshSessionChunks(sessionId, refreshedTranscripts, turnsByTr) }
+            }
             val speakerCount = allTurns.map { it.matchedProfileId ?: it.matchedDisplayName ?: it.clusterSpeakerId }.distinct().size
             val identifiedCount = allTurns.count { it.matchState == SpeakerMatchState.IDENTIFIED }
             val overlapCount = allTurns.count { it.isOverlappingSpeech }
@@ -291,9 +298,16 @@ class MeetingIntelligenceCoordinator @Inject constructor(
         }
     }
 
-    suspend fun generateMeetingSummary(sessionId: String): Result<SummaryEntity> {
+    suspend fun generateMeetingSummary(
+        sessionId: String,
+        templateKey: String = "EXECUTIVE_BRIEF"
+    ): Result<SummaryEntity> {
         runCatching { memoryCoordinator.extractPendingTranscripts() }
-        val res = memoryCoordinator.generateSummary(SummaryType.MEETING, sessionId = sessionId)
+        val res = memoryCoordinator.generateSummary(
+            summaryType = SummaryType.MEETING,
+            sessionId = sessionId,
+            templateKey = templateKey
+        )
         res.onSuccess { summary ->
             executiveDao.updateConversationSessionSummaryId(
                 sessionId = sessionId,
@@ -421,6 +435,76 @@ class MeetingIntelligenceCoordinator @Inject constructor(
             affectedTurns.mapNotNull { it.transcriptId }.distinct().forEach { trId ->
                 transcriptDao.updateSpeakerLabel(trId, cleanName)
                 executiveDao.updateEvidenceSpeakerLabelForTranscript(trId, cleanName)
+            }
+
+            // Cascade rename across action-item owners, decisions, session summaries, and participant metadata.
+            val oldLabels = affectedTurns
+                .flatMap { listOfNotNull(it.matchedDisplayName, it.clusterSpeakerId) }
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.equals(cleanName, ignoreCase = true) }
+                .distinct()
+            if (oldLabels.isNotEmpty()) {
+                for (oldLabel in oldLabels) {
+                    runCatching { executiveDao.renameCommitmentOwnerForSession(turn.sessionId, oldLabel, cleanName, now) }
+                    runCatching { executiveDao.renameDecisionOwnerForSession(turn.sessionId, oldLabel, cleanName, now) }
+                }
+                runCatching { memoryCoordinator.cascadeRenameInSessionSummaries(turn.sessionId, oldLabels, cleanName) }
+                runCatching {
+                    val session = executiveDao.getConversationSession(turn.sessionId)
+                    if (session != null) {
+                        var csv = session.participantsCsv
+                        for (oldLabel in oldLabels) {
+                            csv = csv.replace(oldLabel, cleanName)
+                        }
+                        if (csv != session.participantsCsv) {
+                            executiveDao.updateConversationSessionMetadata(
+                                sessionId = session.sessionId,
+                                title = session.title,
+                                category = session.category,
+                                participantsCsv = csv,
+                                updatedAtMs = now
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun renameSpeakerInSession(
+        sessionId: String,
+        turnId: String? = null,
+        oldLabel: String? = null,
+        newDisplayName: String,
+        note: String = "Renamed via Companion"
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanNew = newDisplayName.trim()
+            require(cleanNew.isNotEmpty()) { "Speaker name cannot be empty." }
+            val turns = speakerMeetingDao.getTurnsForSession(sessionId)
+            val matchedTurn = (turnId?.let { id -> turns.firstOrNull { it.turnId == id } })
+                ?: oldLabel?.let { old ->
+                    turns.firstOrNull {
+                        it.clusterSpeakerId.equals(old, ignoreCase = true) ||
+                            it.matchedDisplayName.equals(old, ignoreCase = true)
+                    }
+                }
+            if (matchedTurn != null) {
+                correctSpeakerAttribution(
+                    turnId = matchedTurn.turnId,
+                    newDisplayName = cleanNew,
+                    newProfileId = null,
+                    applyToWholeCluster = true,
+                    note = note
+                ).getOrThrow()
+            } else {
+                val now = System.currentTimeMillis()
+                val oldClean = oldLabel?.trim().orEmpty()
+                require(oldClean.isNotEmpty()) { "Speaker label required when no turns exist." }
+                transcriptDao.renameSpeakerInSession(sessionId, oldClean, cleanNew)
+                executiveDao.renameCommitmentOwnerForSession(sessionId, oldClean, cleanNew, now)
+                executiveDao.renameDecisionOwnerForSession(sessionId, oldClean, cleanNew, now)
+                memoryCoordinator.cascadeRenameInSessionSummaries(sessionId, listOf(oldClean), cleanNew)
             }
         }
     }

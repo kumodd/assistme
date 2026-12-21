@@ -3,20 +3,30 @@ package com.personalai.primary.sovereign
 import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
+import android.os.StatFs
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.personalai.primary.ai.contracts.AsrBackendId
+import com.personalai.primary.ai.contracts.AsrEngine
 import com.personalai.primary.ai.contracts.AsrScriptMode
 import com.personalai.primary.ai.contracts.EmbeddingBackendId
+import com.personalai.primary.ai.contracts.EmbeddingEngine
+import com.personalai.primary.ai.contracts.LlmEngine
 import com.personalai.primary.ai.models.LocalModelRegistry
 import com.personalai.primary.ai.models.LocalModelStatus
+import com.personalai.primary.ai.models.ModelCategory
+import com.personalai.primary.speaker.SpeakerEmbeddingService
+import com.personalai.primary.ai.runtime.AiRuntimeInstallState
 import com.personalai.primary.ai.runtime.DeviceTierManager
+import com.personalai.primary.ai.runtime.DynamicAiRuntimeManager
 import com.personalai.primary.ai.runtime.RuntimeResidencySnapshot
 import com.personalai.primary.asr.AsrLanguageMode
 import com.personalai.primary.data.prefs.DeviceTierOverride
@@ -36,6 +46,8 @@ import com.personalai.primary.data.db.MemoryCategory
 import com.personalai.primary.data.db.MemoryDao
 import com.personalai.primary.data.db.MemoryItemEntity
 import com.personalai.primary.data.db.SegmentWithTranscript
+import com.personalai.primary.data.db.SessionBookmarkDao
+import com.personalai.primary.data.db.SessionBookmarkEntity
 import com.personalai.primary.data.db.SpeakerMeetingDao
 import com.personalai.primary.data.db.SummaryEntity
 import com.personalai.primary.data.db.SummaryType
@@ -116,7 +128,10 @@ data class SovereignVaultUiState(
     val storageNotice: String? = null,
     val highlightedTranscriptId: String? = null,
     val residencySnapshot: RuntimeResidencySnapshot = RuntimeResidencySnapshot(),
+    val aiRuntimeState: AiRuntimeInstallState = AiRuntimeInstallState.Checking,
     val localModels: List<LocalModelStatus> = emptyList(),
+    val busyModelIds: Set<String> = emptySet(),
+    val isLoadingAllModels: Boolean = false,
     val localAiNotice: String? = null,
     val insights: SecondMindInsightsSnapshot = SecondMindInsightsSnapshot(),
     val tasks: List<TaskReminderEntity> = emptyList(),
@@ -125,6 +140,7 @@ data class SovereignVaultUiState(
     val completedMeetingSessionId: String? = null,
     val recentMeetings: List<ConversationSessionEntity> = emptyList(),
     val recentJournalAndQuickSessions: List<ConversationSessionEntity> = emptyList(),
+    val allSessions: List<ConversationSessionEntity> = emptyList(),
     val voiceProfiles: List<VoiceProfileEntity> = emptyList(),
     val peopleCount: Int = 0,
     val companiesCount: Int = 0,
@@ -133,6 +149,14 @@ data class SovereignVaultUiState(
     val decisionsCount: Int = 0,
     val opportunitiesCount: Int = 0,
     val activeRisksCount: Int = 0,
+    val batteryPct: Int = -1,
+    val isBatteryCharging: Boolean = false,
+    val freeStorageBytes: Long = 0L,
+    val totalStorageBytes: Long = 0L,
+    val thermalStatus: Int = 0,
+    val askStageLabel: String? = null,
+    val askStartedAtMs: Long? = null,
+    val askError: String? = null,
     // Clean read-only adapter so Sovereign Vault reuses AskAiTab & MemoryHubTab with zero duplicated UI!
     val sharedMemoryUiState: PrimaryUiState = PrimaryUiState(
         permissions = PrimaryPermissionsSnapshot(canUseBle = true, items = emptyList())
@@ -160,11 +184,16 @@ class SovereignVaultViewModel @Inject constructor(
     private val audioExportManager: AudioExportManager,
     private val memoryCoordinator: MemoryCoordinator,
     private val deviceTierManager: DeviceTierManager,
+    private val aiRuntimeManager: DynamicAiRuntimeManager,
     private val localModelRegistry: LocalModelRegistry,
+    private val llmEngine: LlmEngine,
+    private val asrEngine: AsrEngine,
+    private val embeddingEngine: EmbeddingEngine,
+    private val speakerEmbeddingService: SpeakerEmbeddingService,
     private val bleHostManager: SovereignBleHostManager,
     private val syncExporter: SovereignVaultSyncExporter,
     private val sessionManager: AndroidRecordingSessionManager,
-    private val kioskModeManager: KioskModeManager
+    private val sessionBookmarkDao: SessionBookmarkDao
 ) : ViewModel() {
 
     val kioskRestrictions: StateFlow<KioskRestrictions> = kioskModeManager.restrictions
@@ -184,8 +213,15 @@ class SovereignVaultViewModel @Inject constructor(
     private val _latestAskAnswer = MutableStateFlow<AskAiAnswer?>(null)
     private val _askSessionTurns = MutableStateFlow<List<AskAiAnswer>>(emptyList())
     private val _streamingAskText = MutableStateFlow("")
+    private val _askStageLabel = MutableStateFlow<String?>(null)
+    private val _askStartedAtMs = MutableStateFlow<Long?>(null)
+    private val _askError = MutableStateFlow<String?>(null)
+    private val askTelemetryFlow = combine(_askStageLabel, _askStartedAtMs, _askError) { stage, started, err ->
+        Triple(stage, started, err)
+    }
     private val _highlightedTranscriptId = MutableStateFlow<String?>(null)
     private val _localAiNotice = MutableStateFlow<String?>(null)
+    private val _busyModelIds = MutableStateFlow<Set<String>>(emptySet())
     private val _aiBrief = MutableStateFlow<String?>(null)
     private val _isGeneratingBrief = MutableStateFlow<Boolean>(false)
     private val _exportingSegmentId = MutableStateFlow<String?>(null)
@@ -377,9 +413,11 @@ class SovereignVaultViewModel @Inject constructor(
         _latestAskAnswer,
         _askSessionTurns,
         memoryDao.observeAskAiHistory(40),
-        _streamingAskText
+        _streamingAskText,
+        askTelemetryFlow
     ) { v ->
         @Suppress("UNCHECKED_CAST")
+        val askMeta = v[18] as Triple<String?, Long?, String?>
         MemoryBundle(
             status = v[0] as MemoryEngineStatusSnapshot,
             memories = v[1] as List<MemoryItemEntity>,
@@ -398,16 +436,21 @@ class SovereignVaultViewModel @Inject constructor(
             latestAsk = v[14] as AskAiAnswer?,
             sessionTurns = v[15] as List<AskAiAnswer>,
             askHistory = v[16] as List<AskAiAuditEntity>,
-            streamingAsk = v[17] as String
+            streamingAsk = v[17] as String,
+            askStageLabel = askMeta.first,
+            askStartedAtMs = askMeta.second,
+            askError = askMeta.third
         )
     }
 
     private val runtimeBundleFlow = combine(
-        deviceTierManager.snapshot,
+        combine(deviceTierManager.snapshot, deviceTierManager.isLoadingAllModels) { s, loadingAll -> s to loadingAll },
+        aiRuntimeManager.state,
         localModelRegistry.models,
-        _localAiNotice
-    ) { snap, models, notice ->
-        RuntimeBundle(snap, models, notice)
+        _localAiNotice,
+        _busyModelIds
+    ) { (snap, loadingAll), runtimeState, models, notice, busyIds ->
+        RuntimeBundle(snap, runtimeState, models, notice, busyIds, loadingAll)
     }
 
     private val executiveSummaryCountsFlow = combine(
@@ -523,6 +566,8 @@ class SovereignVaultViewModel @Inject constructor(
             streamingAskText = memB.streamingAsk
         )
 
+        val hw = readHardwareTelemetry()
+
         SovereignVaultUiState(
             permissions = capB.permissions,
             capture = capB.capture,
@@ -548,7 +593,10 @@ class SovereignVaultViewModel @Inject constructor(
             storageNotice = audB.storageNotice,
             highlightedTranscriptId = audB.highlightedTrId,
             residencySnapshot = rtB.snapshot,
+            aiRuntimeState = rtB.aiRuntimeState,
             localModels = rtB.models,
+            busyModelIds = rtB.busyModelIds,
+            isLoadingAllModels = rtB.isLoadingAllModels,
             localAiNotice = rtB.notice,
             insights = memB.insights,
             tasks = memB.tasks,
@@ -557,6 +605,7 @@ class SovereignVaultViewModel @Inject constructor(
             completedMeetingSessionId = modeBundle.completedMeetingSessionId,
             recentMeetings = modeBundle.meetings,
             recentJournalAndQuickSessions = modeBundle.journals,
+            allSessions = audB.sessionMetadataById.values.sortedByDescending { maxOf(it.updatedAtMs, it.startTimestampMs) },
             voiceProfiles = modeBundle.profiles,
             peopleCount = modeBundle.peopleCount,
             companiesCount = modeBundle.companiesCount,
@@ -565,6 +614,14 @@ class SovereignVaultViewModel @Inject constructor(
             decisionsCount = modeBundle.execCounts.decisions,
             opportunitiesCount = modeBundle.execCounts.opportunities,
             activeRisksCount = modeBundle.execCounts.risks,
+            batteryPct = hw.batteryPct,
+            isBatteryCharging = hw.isCharging,
+            freeStorageBytes = hw.freeBytes,
+            totalStorageBytes = hw.totalBytes,
+            thermalStatus = hw.thermalStatus,
+            askStageLabel = memB.askStageLabel,
+            askStartedAtMs = memB.askStartedAtMs,
+            askError = memB.askError,
             sharedMemoryUiState = sharedPrimaryAdapter
         )
     }.stateIn(
@@ -581,7 +638,10 @@ class SovereignVaultViewModel @Inject constructor(
             if (sv.privacyKillSwitch) {
                 stateMachine.dispatch(SovereignCaptureEvent.PrivacyDisabledChanged(true))
             }
-            if (sv.remoteBleHostEnabled && bleHostManager.hasBleHostPermissions() && !SovereignBleHostService.isHostRunning) {
+            if ((sv.remoteBleHostEnabled || bleHostManager.pairingState.value.isPaired) &&
+                bleHostManager.hasBleHostPermissions() &&
+                !SovereignBleHostService.isHostRunning
+            ) {
                 SovereignBleHostService.start(context)
             }
         }
@@ -789,6 +849,159 @@ class SovereignVaultViewModel @Inject constructor(
         }
     }
 
+    fun renameSession(sessionId: String, newTitle: String) {
+        val clean = newTitle.trim().take(120)
+        if (sessionId.isBlank() || clean.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val existing = executiveDao.getConversationSession(sessionId) ?: run {
+                _storageNotice.value = "Session not found."
+                return@launch
+            }
+            executiveDao.upsertConversationSession(
+                existing.copy(
+                    title = clean,
+                    updatedAtMs = System.currentTimeMillis()
+                )
+            )
+            syncExporter.notifyVaultMutated("session_renamed")
+            _storageNotice.value = "Renamed session to \"$clean\"."
+        }
+    }
+
+    fun setVaultTabEnabledLocallyIfUnpaired(enabled: Boolean) {
+        if (bleHostManager.pairingState.value.isPaired && enabled) {
+            _storageNotice.value = "Re-enable Android Vault Tab Access from your paired iPhone or Mac."
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            sovereignSettingsRepo.setVaultTabEnabled(enabled)
+        }
+    }
+
+    fun loadAllModelsFromHome() {
+        if (deviceTierManager.isLoadingAllModels.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = deviceTierManager.ensureAllInstalledModelsLoaded(
+                reason = "Vault Home Load All",
+                isAutomatic = false
+            )
+            _storageNotice.value = when {
+                res.loadedCount > 0 && res.failedMessages.isNotEmpty() ->
+                    "Loaded ${res.loadedCount} model(s). Failed: ${res.failedMessages.first()}"
+                res.loadedCount > 0 ->
+                    "Loaded ${res.loadedCount} installed model(s) into Vault RAM."
+                res.failedMessages.isNotEmpty() ->
+                    "Load failed: ${res.failedMessages.first()}"
+                res.alreadyLoadedCount > 0 ->
+                    "All installed models are already loaded."
+                else ->
+                    "No local models downloaded yet."
+            }
+        }
+    }
+
+    fun setAutoLoadAllModels(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            primarySettingsRepo.setAutoLoadAllModels(enabled)
+            _storageNotice.value = if (enabled) {
+                "Auto-Load All Models enabled — unloaded models will reload automatically."
+            } else {
+                "Auto-Load All Models disabled."
+            }
+        }
+    }
+
+    fun loadModelFromHome(status: LocalModelStatus) {
+        val modelId = status.spec.id
+        if (modelId in _busyModelIds.value) return
+        val file = status.resolvedFile ?: run {
+            _storageNotice.value = "${status.spec.displayName} is not downloaded yet."
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _busyModelIds.value = _busyModelIds.value + modelId
+            try {
+                when (status.spec.category) {
+                    ModelCategory.LLM -> {
+                        val settings = primarySettingsRepo.getSettings()
+                        llmEngine.loadModel(
+                            modelId = modelId,
+                            modelFile = file,
+                            preferGpu = true,
+                            enableMtp = settings.enableMtp,
+                            maxTokens = status.spec.defaultContextTokens,
+                            enableAudioEncoder = status.spec.supportsAudioEncoder
+                        ).onSuccess { ms ->
+                            primarySettingsRepo.setPreferredLlmModelId(modelId)
+                            _storageNotice.value = "Loaded ${status.spec.displayName} in ${ms}ms."
+                        }.onFailure { err ->
+                            _storageNotice.value = "Failed loading ${status.spec.displayName}: ${err.message}"
+                        }
+                    }
+                    ModelCategory.ASR -> {
+                        val backend = AsrBackendId.fromWireId(modelId)
+                        asrEngine.preloadBackend(backend)
+                            .onSuccess { ms ->
+                                primarySettingsRepo.setAsrBackendId(backend)
+                                _storageNotice.value = "Loaded ${status.spec.displayName} in ${ms}ms."
+                            }
+                            .onFailure { err ->
+                                _storageNotice.value = "Failed loading ${status.spec.displayName}: ${err.message}"
+                            }
+                    }
+                    ModelCategory.EMBEDDINGS -> {
+                        val backend = EmbeddingBackendId.fromWireId(modelId)
+                        embeddingEngine.load(backend, file)
+                            .onSuccess { ms ->
+                                primarySettingsRepo.setEmbeddingBackendId(backend)
+                                _storageNotice.value = "Loaded ${status.spec.displayName} in ${ms}ms."
+                            }
+                            .onFailure { err ->
+                                _storageNotice.value = "Failed loading ${status.spec.displayName}: ${err.message}"
+                            }
+                    }
+                    ModelCategory.SPEAKER -> {
+                        if (modelId == SpeakerEmbeddingService.EMBEDDING_MODEL_ID) {
+                            speakerEmbeddingService.preload()
+                                .onSuccess { ms -> _storageNotice.value = "Loaded ${status.spec.displayName} in ${ms}ms." }
+                                .onFailure { err -> _storageNotice.value = "Failed loading ${status.spec.displayName}: ${err.message}" }
+                        } else {
+                            _storageNotice.value = "${status.spec.displayName} is ready for on-demand diarization."
+                        }
+                    }
+                }
+                deviceTierManager.refreshTelemetry()
+            } finally {
+                _busyModelIds.value = _busyModelIds.value - modelId
+            }
+        }
+    }
+
+    fun unloadModelFromHome(status: LocalModelStatus) {
+        val modelId = status.spec.id
+        if (modelId in _busyModelIds.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _busyModelIds.value = _busyModelIds.value + modelId
+            try {
+                when (status.spec.category) {
+                    ModelCategory.LLM -> {
+                        llmEngine.cancelActiveGeneration()
+                        if (llmEngine.isLoaded()) {
+                            llmEngine.unload()
+                        }
+                    }
+                    ModelCategory.ASR -> asrEngine.unloadStandbyBackends(except = null)
+                    ModelCategory.EMBEDDINGS -> embeddingEngine.unload()
+                    ModelCategory.SPEAKER -> speakerEmbeddingService.unload()
+                }
+                deviceTierManager.refreshTelemetry()
+                _storageNotice.value = "Unloaded ${status.spec.displayName} from Vault RAM."
+            } finally {
+                _busyModelIds.value = _busyModelIds.value - modelId
+            }
+        }
+    }
+
     fun runNightDeepBriefNow() {
         if (_isGeneratingBrief.value) return
         viewModelScope.launch(Dispatchers.IO) {
@@ -806,6 +1019,13 @@ class SovereignVaultViewModel @Inject constructor(
             _isGeneratingBrief.value = false
         }
     }
+
+    fun installAiRuntime() = aiRuntimeManager.installOnDemand()
+    fun cancelAiRuntimeInstall() = aiRuntimeManager.cancelDownload()
+    fun launchAiRuntimeConfirmation(
+        activity: android.app.Activity?,
+        launcher: androidx.activity.result.ActivityResultLauncher<androidx.activity.result.IntentSenderRequest>
+    ) = aiRuntimeManager.launchConfirmation(activity, launcher)
 
     fun runPendingAsrNow() = pipelineCoordinator.triggerDrainAsync()
     fun retrySegmentAsr(segmentId: String) = pipelineCoordinator.retrySegment(segmentId)
@@ -1046,16 +1266,31 @@ class SovereignVaultViewModel @Inject constructor(
         }
     }
 
-    fun askAi(question: String) {
+    fun askAi(question: String, sessionId: String? = null) {
         if (question.isBlank()) return
         activeAskJob?.cancel()
+        memoryCoordinator.cancelActiveGeneration()
         _streamingAskText.value = ""
-        val prior = _askSessionTurns.value.takeLast(3).map {
+        _askError.value = null
+        _askStageLabel.value = "Searching Vault…"
+        _askStartedAtMs.value = System.currentTimeMillis()
+        val prior = _askSessionTurns.value.takeLast(2).map {
             com.personalai.primary.memory.AskConversationTurn(it.question, it.answer)
         }
         activeAskJob = viewModelScope.launch(Dispatchers.IO) {
             try {
-                val ans = pipelineCoordinator.runInteractiveAsk(question, prior) { partial ->
+                val ans = pipelineCoordinator.runInteractiveAsk(
+                    question = question,
+                    priorTurns = prior,
+                    sessionId = sessionId,
+                    onActivityEvent = { ev ->
+                        _askStageLabel.value = if (ev.stageCode == "THINKING" && ev.thinkingTokens > 0) {
+                            "${ev.label} (${ev.thinkingTokens} tok)"
+                        } else {
+                            ev.label
+                        }
+                    }
+                ) { partial ->
                     _streamingAskText.value = partial
                 }
                 _latestAskAnswer.value = ans
@@ -1065,6 +1300,12 @@ class SovereignVaultViewModel @Inject constructor(
                 val partial = _streamingAskText.value
                 _streamingAskText.value = ""
                 if (partial.isNotBlank()) _localAiNotice.value = "Generation stopped."
+            } catch (t: Throwable) {
+                _streamingAskText.value = ""
+                _askError.value = t.message?.takeIf { it.isNotBlank() } ?: "Unable to complete AI request on Vault."
+            } finally {
+                _askStageLabel.value = null
+                _askStartedAtMs.value = null
             }
         }
     }
@@ -1073,6 +1314,18 @@ class SovereignVaultViewModel @Inject constructor(
         stopAskAi()
         _latestAskAnswer.value = null
         _askSessionTurns.value = emptyList()
+        _streamingAskText.value = ""
+        _askError.value = null
+        _askStageLabel.value = null
+        _askStartedAtMs.value = null
+    }
+
+    fun clearLatestAskAnswer() {
+        _latestAskAnswer.value = null
+        _streamingAskText.value = ""
+        _askError.value = null
+        _askStageLabel.value = null
+        _askStartedAtMs.value = null
     }
 
     fun deleteSummary(summaryId: String) {
@@ -1107,6 +1360,7 @@ class SovereignVaultViewModel @Inject constructor(
     fun stopAskAi() {
         activeAskJob?.cancel()
         activeAskJob = null
+        memoryCoordinator.cancelActiveGeneration()
     }
 
     fun updateTaskStatus(taskId: String, status: TaskReminderStatus) {
@@ -1169,6 +1423,54 @@ class SovereignVaultViewModel @Inject constructor(
         }
     }
 
+    fun addActiveBookmark(label: String = "Highlight") {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cap = stateMachine.captureSnapshot.value
+            val sid = cap.sessionId ?: return@launch
+            val now = System.currentTimeMillis()
+            val conv = runCatching { executiveDao.getConversationSession(sid) }.getOrNull()
+            val startMs = conv?.startTimestampMs?.takeIf { it > 0L } ?: cap.startedAtMs.takeIf { it > 0L } ?: now
+            val bm = SessionBookmarkEntity(
+                bookmarkId = java.util.UUID.randomUUID().toString(),
+                sessionId = sid,
+                timestampMs = now,
+                relativeMs = (now - startMs).coerceAtLeast(0L),
+                label = label.ifBlank { "Highlight" },
+                note = "",
+                createdAtMs = now
+            )
+            sessionBookmarkDao.insertBookmark(bm)
+            syncExporter.notifyVaultMutated("bookmark_added")
+            _storageNotice.value = "Bookmarked moment in active session."
+        }
+    }
+
+    private data class HardwareTelemetry(
+        val batteryPct: Int,
+        val isCharging: Boolean,
+        val freeBytes: Long,
+        val totalBytes: Long,
+        val thermalStatus: Int
+    )
+
+    private fun readHardwareTelemetry(): HardwareTelemetry {
+        val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = (intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100).coerceAtLeast(1)
+        val pct = if (level >= 0) (level * 100) / scale else -1
+        val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+        val stat = runCatching { StatFs(context.filesDir.absolutePath) }.getOrNull()
+        val thermal = deviceTierManager.readThermalStatus()
+        return HardwareTelemetry(
+            batteryPct = pct,
+            isCharging = charging,
+            freeBytes = stat?.availableBytes ?: 0L,
+            totalBytes = stat?.totalBytes ?: 0L,
+            thermalStatus = thermal
+        )
+    }
+
     fun prepareForRoleSwitch() {
         if (!kioskModeManager.canSwitchRole()) return
         activeAskJob?.cancel()
@@ -1225,13 +1527,19 @@ class SovereignVaultViewModel @Inject constructor(
         val latestAsk: AskAiAnswer?,
         val sessionTurns: List<AskAiAnswer>,
         val askHistory: List<AskAiAuditEntity>,
-        val streamingAsk: String
+        val streamingAsk: String,
+        val askStageLabel: String? = null,
+        val askStartedAtMs: Long? = null,
+        val askError: String? = null
     )
 
     private data class RuntimeBundle(
         val snapshot: RuntimeResidencySnapshot,
+        val aiRuntimeState: AiRuntimeInstallState,
         val models: List<LocalModelStatus>,
-        val notice: String?
+        val notice: String?,
+        val busyModelIds: Set<String> = emptySet(),
+        val isLoadingAllModels: Boolean = false
     )
 
     private data class ExecutiveCountsSnapshot(

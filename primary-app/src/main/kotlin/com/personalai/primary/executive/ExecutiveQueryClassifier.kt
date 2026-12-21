@@ -1,5 +1,6 @@
 package com.personalai.primary.executive
 
+import com.personalai.primary.data.db.CaptureMode
 import com.personalai.primary.data.db.FinancialMetricType
 import com.personalai.primary.memory.AskConversationTurn
 import com.personalai.primary.memory.DueTimeParser
@@ -53,7 +54,15 @@ data class ClassifiedExecutiveQuery(
     val dueDiligenceOnly: Boolean,
     val recurringProblemsQuery: Boolean,
     val latestMeetingQuery: Boolean,
-    val isBroadStructuredListing: Boolean
+    val isBroadStructuredListing: Boolean,
+    val targetCaptureModes: Set<CaptureMode> = emptySet(),
+    val includeManualNotesOnly: Boolean = false,
+    val summaryOverviewQuery: Boolean = false,
+    val isCalendarOrCatalogMetaQuery: Boolean = false,
+    val isFollowUpTurn: Boolean = false,
+    val carryOverSessionIds: Set<String> = emptySet(),
+    val carryOverTranscriptIds: Set<String> = emptySet(),
+    val pinnedSessionId: String? = null
 )
 
 /**
@@ -80,13 +89,23 @@ object ExecutiveQueryClassifier {
         "opportunities", "risk", "risks", "problem", "problems", "issue", "issues", "blocker",
         "blockers", "project", "projects", "meeting", "meetings", "unresolved", "postponed",
         "deferred", "recurring", "attention", "important", "waiting", "response", "kya", "kisne",
-        "kab", "kaha", "kaun", "kitna", "batao", "baat", "hui", "maine", "humne"
+        "kab", "kaha", "kaun", "kitna", "batao", "baat", "hui", "maine", "humne",
+        // Prompt-formatting & timeline-action words that must never trigger entity-constraint filtering
+        "all", "every", "everything", "key", "takeaway", "takeaways", "transcript", "transcripts",
+        "crisp", "concise", "brief", "detailed", "structured", "format", "formatted",
+        "markdown", "bullet", "bullets", "heading", "headings", "checklist", "table", "json", "csv",
+        "action", "actions", "item", "items", "owner", "owners", "deadline", "deadlines",
+        "email", "draft", "quote", "quotes", "verbatim", "timeline", "note", "notes", "session", "sessions",
+        "recap", "overview", "highlights", "highlight", "confirmed", "tentative", "idea", "ideas",
+        "objection", "objections", "next", "step", "steps", "follow", "up", "date", "dates", "time",
+        "separate", "extract", "pull", "focusing", "regarding", "explain", "context", "including"
     )
 
     private val PRONOUN_FOLLOW_UP_WORDS = setOf(
         "he", "him", "his", "she", "her", "they", "them", "their", "that", "those",
         "this", "these", "it", "its", "there", "first", "second", "third", "last",
-        "same", "also", "more", "company", "founder", "person", "deal",
+        "same", "also", "more", "else", "point", "agenda", "draft", "convert", "explain",
+        "elaborate", "company", "founder", "person", "deal", "again", "both",
         "उसने", "उनका", "उस", "वो", "यह", "इसके"
     )
 
@@ -106,17 +125,29 @@ object ExecutiveQueryClassifier {
     fun classify(
         question: String,
         nowMs: Long = System.currentTimeMillis(),
-        priorTurns: List<AskConversationTurn> = emptyList()
+        priorTurns: List<AskConversationTurn> = emptyList(),
+        sessionId: String? = null
     ): ClassifiedExecutiveQuery {
         val original = question.trim()
-        val expanded = expandFollowUpQuery(original, priorTurns)
+        val isFollowUp = isFollowUpQuestion(original, priorTurns)
+        val expanded = if (isFollowUp) expandFollowUpQuery(original, priorTurns) else original
         val qLower = original.lowercase()
         val expLower = expanded.lowercase()
 
-        val temporal = DueTimeParser.parseTemporalQueryWindowLabeled(original, nowMs)
+        var temporal = DueTimeParser.parseTemporalQueryWindowLabeled(original, nowMs)
             ?.let { TemporalWindow(it.first, it.second, it.third) }
-            ?: DueTimeParser.parseTemporalQueryWindowLabeled(expanded, nowMs)
+        if (temporal == null && isFollowUp) {
+            temporal = priorTurns.asReversed().firstNotNullOfOrNull { turn ->
+                val lbl = turn.temporalLabel?.takeIf { it.isNotBlank() }
+                (lbl?.let { DueTimeParser.parseTemporalQueryWindowLabeled(it, nowMs) }
+                    ?: DueTimeParser.parseTemporalQueryWindowLabeled(turn.question, nowMs))
+                    ?.let { TemporalWindow(it.first, it.second, it.third) }
+            }
+        }
+        if (temporal == null) {
+            temporal = DueTimeParser.parseTemporalQueryWindowLabeled(expanded, nowMs)
                 ?.let { TemporalWindow(it.first, it.second, it.third) }
+        }
 
         val financialHints = extractFinancialHints(expanded)
         val entityHints = extractEntityHints(original, expanded)
@@ -261,6 +292,42 @@ object ExecutiveQueryClassifier {
             .any { qLower.contains(it) }
         val latestMeetingQuery = listOf("previous meeting", "last meeting", "latest meeting", "most recent meeting")
             .any { qLower.contains(it) }
+        val summaryOverviewQuery = listOf(
+            "summarize", "summary", "recap", "overview", "highlights", "entire meeting",
+            "whole meeting", "full meeting", "everything discussed", "all points",
+            "what all happened", "list all", "brief me"
+        ).any { qLower.contains(it) } || latestMeetingQuery
+
+        val targetModes = linkedSetOf<CaptureMode>()
+        if (listOf("meeting", "meetings", "standup", "boardroom", "call with", "मीटिंग").any { qLower.contains(it) }) {
+            targetModes += CaptureMode.MEETING
+        }
+        if (listOf("voice journal", "journal", "diary", "personal reflection").any { qLower.contains(it) }) {
+            targetModes += CaptureMode.VOICE_JOURNAL
+        }
+        if (listOf("quick capture", "quick note", "voice memo").any { qLower.contains(it) }) {
+            targetModes += CaptureMode.QUICK_CAPTURE
+        }
+        if (listOf("ambient", "background recording", "background audio").any { qLower.contains(it) }) {
+            targetModes += CaptureMode.AMBIENT
+        }
+        val includeManualNotesOnly = listOf("manual note", "typed note", "written note", "text note").any { qLower.contains(it) }
+
+        val isCalendarOrCatalogMetaQuery = listOf(
+            "what day is today", "what day is it", "what day, date", "what's the date", "what is the date",
+            "what date is it", "what date is today", "what time is it", "date and time",
+            "which week", "which day", "how many meetings", "how many notes",
+            "how many recordings", "how many sessions", "list my meetings", "list all my meetings",
+            "list meetings", "list sessions", "list all sessions", "list all my sessions",
+            "which meetings did i", "what meetings did i"
+        ).any { qLower.contains(it) }
+
+        val carrySessions = if (isFollowUp) {
+            priorTurns.takeLast(4).flatMap { it.citedSessionIds }.filter { it.isNotBlank() }.toSet()
+        } else emptySet()
+        val carryTranscripts = if (isFollowUp) {
+            priorTurns.takeLast(4).flatMap { it.citedTranscriptIds }.filter { it.isNotBlank() }.toSet()
+        } else emptySet()
 
         val isBroadListing = primaryIntent in setOf(
             ExecutiveQueryIntent.EXECUTION_COMMITMENTS,
@@ -285,28 +352,46 @@ object ExecutiveQueryClassifier {
             dueDiligenceOnly = dueDiligenceOnly,
             recurringProblemsQuery = recurringProblemsQuery,
             latestMeetingQuery = latestMeetingQuery,
-            isBroadStructuredListing = isBroadListing
+            isBroadStructuredListing = isBroadListing,
+            targetCaptureModes = targetModes,
+            includeManualNotesOnly = includeManualNotesOnly,
+            summaryOverviewQuery = summaryOverviewQuery || (!sessionId.isNullOrBlank() && qLower.split(Regex("\\s+")).size <= 8),
+            isCalendarOrCatalogMetaQuery = isCalendarOrCatalogMetaQuery,
+            isFollowUpTurn = isFollowUp,
+            carryOverSessionIds = carrySessions,
+            carryOverTranscriptIds = carryTranscripts,
+            pinnedSessionId = sessionId?.takeIf { it.isNotBlank() }
         )
+    }
+
+    internal fun isFollowUpQuestion(
+        question: String,
+        priorTurns: List<AskConversationTurn>
+    ): Boolean {
+        if (priorTurns.isEmpty()) return false
+        val lower = question.trim().lowercase()
+        val words = lower.split(Regex("\\s+")).map { it.trim(',', '.', '?', '!', ':', ';') }.filter { it.isNotEmpty() }
+        val explicitCues = listOf("what about", "how about", "and what", "what else", "tell me more", "based on this", "from that")
+        return words.size <= 8 || words.any { it in PRONOUN_FOLLOW_UP_WORDS } || explicitCues.any { lower.contains(it) }
     }
 
     internal fun expandFollowUpQuery(
         question: String,
         priorTurns: List<AskConversationTurn>
     ): String {
-        if (priorTurns.isEmpty()) return question
-        val lower = question.trim().lowercase()
-        val words = lower.split(Regex("\\s+")).map { it.trim(',', '.', '?', '!', ':', ';') }.filter { it.isNotEmpty() }
-        val needsContext = words.size <= 7 || words.any { it in PRONOUN_FOLLOW_UP_WORDS }
-        if (!needsContext) return question
-        val prev = priorTurns.last()
-        val carryCapitalized = CAPITALIZED_ENTITY_REGEX.findAll("${prev.question} ${prev.answer.take(260)}")
-            .map { it.groupValues[1].trim() }
-            .filter { candidate -> !EntityNormalizer.isJunkName(candidate) && candidate.lowercase() !in QUERY_STOPWORDS }
-            .distinct()
-            .take(4)
-            .toList()
-        val carryTokens = tokenizeForRetrieval("${prev.question} ${prev.answer.take(220)}").take(6)
-        val extra = (carryCapitalized + carryTokens).distinct().joinToString(" ")
+        if (!isFollowUpQuestion(question, priorTurns)) return question
+        val recentTurns = priorTurns.takeLast(3).reversed()
+        val carryCapitalized = mutableListOf<String>()
+        val carryTokens = mutableListOf<String>()
+        for (turn in recentTurns) {
+            val snippet = "${turn.question} ${turn.answer.take(280)}"
+            CAPITALIZED_ENTITY_REGEX.findAll(snippet)
+                .map { it.groupValues[1].trim() }
+                .filter { candidate -> !EntityNormalizer.isJunkName(candidate) && candidate.lowercase() !in QUERY_STOPWORDS }
+                .forEach { if (it !in carryCapitalized) carryCapitalized += it }
+            tokenizeForRetrieval(snippet).forEach { if (it !in carryTokens) carryTokens += it }
+        }
+        val extra = (carryCapitalized.take(5) + carryTokens.take(7)).distinct().joinToString(" ")
         return if (extra.isBlank()) question else "$question ($extra)"
     }
 
@@ -372,12 +457,14 @@ object ExecutiveQueryClassifier {
         val candidates = linkedSetOf<String>()
 
         fun scanText(src: String) {
-            // Skip sentence-initial words like "What", "Which", "Who"
+            // Skip sentence-initial words like "What", "Which", "Who" and formatting/stopwords
             for (match in CAPITALIZED_ENTITY_REGEX.findAll(src)) {
                 val raw = match.groupValues[1].trim().trimEnd('.', ',', '?', '!', '\'', '"')
                 if (raw.length < 2) continue
                 val parts = raw.split(Regex("\\s+"))
-                val cleanedParts = parts.dropWhile { it.lowercase() in QUERY_STOPWORDS }
+                val cleanedParts = parts
+                    .dropWhile { it.lowercase() in QUERY_STOPWORDS }
+                    .dropLastWhile { it.lowercase() in QUERY_STOPWORDS }
                 val cleaned = cleanedParts.joinToString(" ")
                 if (cleaned.length >= 2 &&
                     cleaned.lowercase() !in QUERY_STOPWORDS &&
@@ -389,12 +476,14 @@ object ExecutiveQueryClassifier {
             for (match in PREP_ENTITY_REGEX.findAll(src)) {
                 val raw = match.groupValues[1].trim().trimEnd('.', ',', '?', '!', '\'', '"')
                 val lower = raw.lowercase()
+                val rawTokens = lower.split(Regex("\\s+"))
                 if (raw.length >= 2 &&
                     lower !in QUERY_STOPWORDS &&
+                    rawTokens.any { it !in QUERY_STOPWORDS } &&
                     !EntityNormalizer.isJunkName(raw)
                 ) {
                     // Preserve hints after prepositions when lowercase (e.g. "what did i promise rahul")
-                    val firstWord = raw.split(" ").firstOrNull()?.lowercase().orEmpty()
+                    val firstWord = rawTokens.firstOrNull().orEmpty()
                     if (firstWord !in QUERY_STOPWORDS) {
                         candidates += raw
                     }

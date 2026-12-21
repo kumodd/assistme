@@ -3,6 +3,7 @@ import Foundation
 public enum CaptureDeviceType: String, Codable, Sendable, Equatable {
     case android = "ANDROID"
     case iphone = "IPHONE"
+    case macos = "MACOS"
 }
 
 public enum UnifiedRecordingMode: String, Codable, Sendable, CaseIterable, Equatable {
@@ -92,6 +93,22 @@ public enum CaptureModePolicy {
     public static func canIphoneCapture(modeName: String?) -> Bool {
         UnifiedRecordingMode.fromWire(modeName)?.requiredDevice == .iphone
     }
+
+    public static func canMacosCapture(modeName: String?) -> Bool {
+        UnifiedRecordingMode.fromWire(modeName) == .meeting
+    }
+
+    public static func canCompanionPushAudio(
+        modeName: String?,
+        captureDeviceName: String? = nil,
+        sourceDeviceId: String? = nil
+    ) -> Bool {
+        if canIphoneCapture(modeName: modeName) { return true }
+        guard UnifiedRecordingMode.fromWire(modeName) == .meeting else { return false }
+        let isMacDevice = captureDeviceName?.caseInsensitiveCompare(CaptureDeviceType.macos.rawValue) == .orderedSame
+        let isMacSource = sourceDeviceId?.lowercased().hasPrefix("mac_") == true
+        return isMacDevice || isMacSource
+    }
 }
 
 public enum SovereignCaptureAction: String, Codable, Sendable {
@@ -177,6 +194,111 @@ public enum SovereignPipelineAction: String, Codable, Sendable {
     case refreshLocalAi = "REFRESH_LOCAL_AI"
 }
 
+public struct RemotePipelineQueueItemDto: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { sessionId }
+    public let sessionId: String
+    public let sessionTitle: String
+    public let stageName: String
+    public let queuePosition: Int
+    public let estimatedSecondsRemaining: Int
+    public let progressFraction: Float
+
+    public init(
+        sessionId: String,
+        sessionTitle: String = "",
+        stageName: String = "CAPTURED",
+        queuePosition: Int = 1,
+        estimatedSecondsRemaining: Int = 0,
+        progressFraction: Float = 0
+    ) {
+        self.sessionId = sessionId
+        self.sessionTitle = sessionTitle
+        self.stageName = stageName
+        self.queuePosition = queuePosition
+        self.estimatedSecondsRemaining = estimatedSecondsRemaining
+        self.progressFraction = progressFraction
+    }
+}
+
+public struct RemoteSpeakerTurnDto: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { turnId }
+    public let turnId: String
+    public let sessionId: String
+    public let segmentId: String?
+    public let speakerLabel: String
+    public let speakerDisplayName: String
+    public let speakerProfileId: String?
+    public let text: String
+    public let startTimeMs: Int64
+    public let endTimeMs: Int64
+    public let confidence: Float
+    public let sequenceIndex: Int
+    public let isUserCorrected: Bool
+
+    public init(
+        turnId: String,
+        sessionId: String,
+        segmentId: String? = nil,
+        speakerLabel: String,
+        speakerDisplayName: String = "",
+        speakerProfileId: String? = nil,
+        text: String = "",
+        startTimeMs: Int64 = 0,
+        endTimeMs: Int64 = 0,
+        confidence: Float = 0.8,
+        sequenceIndex: Int = 0,
+        isUserCorrected: Bool = false
+    ) {
+        self.turnId = turnId
+        self.sessionId = sessionId
+        self.segmentId = segmentId
+        self.speakerLabel = speakerLabel
+        self.speakerDisplayName = speakerDisplayName
+        self.speakerProfileId = speakerProfileId
+        self.text = text
+        self.startTimeMs = startTimeMs
+        self.endTimeMs = endTimeMs
+        self.confidence = confidence
+        self.sequenceIndex = sequenceIndex
+        self.isUserCorrected = isUserCorrected
+    }
+}
+
+public struct RemoteSessionBookmarkDto: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { bookmarkId }
+    public let bookmarkId: String
+    public let sessionId: String
+    public let timestampMs: Int64
+    public let relativeMs: Int64
+    public let label: String
+    public let note: String
+    public let createdAtMs: Int64
+
+    public init(
+        bookmarkId: String,
+        sessionId: String,
+        timestampMs: Int64 = 0,
+        relativeMs: Int64 = 0,
+        label: String = "Highlight",
+        note: String = "",
+        createdAtMs: Int64 = 0
+    ) {
+        self.bookmarkId = bookmarkId
+        self.sessionId = sessionId
+        self.timestampMs = timestampMs
+        self.relativeMs = relativeMs
+        self.label = label
+        self.note = note
+        self.createdAtMs = createdAtMs
+    }
+}
+
+public enum SovereignSyncTier: String, Codable, Sendable, Equatable {
+    case full = "FULL"
+    case tier1Exec = "TIER1_EXEC"
+    case tier2Transcripts = "TIER2_TRANSCRIPTS"
+}
+
 public struct SovereignPipelineTriggerPayload: Codable, Sendable, Equatable {
     public let action: SovereignPipelineAction
     public let segmentId: String?
@@ -241,6 +363,16 @@ public struct SovereignLiveStatusPayload: Codable, Sendable, Equatable {
     public let standbyReadyAfterStop: Bool
     public let lastFinalizedSessionId: String?
     public let importedIphonePendingCount: Int
+    public let pipelineStageName: String?
+    public let estimatedQueueSecondsRemaining: Int
+    public let thermalPaused: Bool
+    public let activeSessionBookmarkCount: Int
+    public let pipelineQueueItems: [RemotePipelineQueueItemDto]
+    public let textModelLoaded: Bool
+    public let loadedTextModelId: String?
+    public let asrModelLoaded: Bool
+    public let embeddingModelLoaded: Bool
+    public let vaultTabEnabled: Bool
 
     public init(
         captureStateName: String,
@@ -295,7 +427,17 @@ public struct SovereignLiveStatusPayload: Codable, Sendable, Equatable {
         micPermissionGranted: Bool = true,
         standbyReadyAfterStop: Bool = false,
         lastFinalizedSessionId: String? = nil,
-        importedIphonePendingCount: Int = 0
+        importedIphonePendingCount: Int = 0,
+        pipelineStageName: String? = nil,
+        estimatedQueueSecondsRemaining: Int = 0,
+        thermalPaused: Bool = false,
+        activeSessionBookmarkCount: Int = 0,
+        pipelineQueueItems: [RemotePipelineQueueItemDto] = [],
+        textModelLoaded: Bool = false,
+        loadedTextModelId: String? = nil,
+        asrModelLoaded: Bool = false,
+        embeddingModelLoaded: Bool = false,
+        vaultTabEnabled: Bool = true
     ) {
         self.captureStateName = captureStateName
         self.sessionId = sessionId
@@ -350,6 +492,16 @@ public struct SovereignLiveStatusPayload: Codable, Sendable, Equatable {
         self.standbyReadyAfterStop = standbyReadyAfterStop
         self.lastFinalizedSessionId = lastFinalizedSessionId
         self.importedIphonePendingCount = importedIphonePendingCount
+        self.pipelineStageName = pipelineStageName
+        self.estimatedQueueSecondsRemaining = estimatedQueueSecondsRemaining
+        self.thermalPaused = thermalPaused
+        self.activeSessionBookmarkCount = activeSessionBookmarkCount
+        self.pipelineQueueItems = pipelineQueueItems
+        self.textModelLoaded = textModelLoaded
+        self.loadedTextModelId = loadedTextModelId
+        self.asrModelLoaded = asrModelLoaded
+        self.embeddingModelLoaded = embeddingModelLoaded
+        self.vaultTabEnabled = vaultTabEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -407,6 +559,16 @@ public struct SovereignLiveStatusPayload: Codable, Sendable, Equatable {
         self.standbyReadyAfterStop = try c.decodeIfPresent(Bool.self, forKey: .standbyReadyAfterStop) ?? false
         self.lastFinalizedSessionId = try c.decodeIfPresent(String.self, forKey: .lastFinalizedSessionId)
         self.importedIphonePendingCount = try c.decodeIfPresent(Int.self, forKey: .importedIphonePendingCount) ?? 0
+        self.pipelineStageName = try c.decodeIfPresent(String.self, forKey: .pipelineStageName)
+        self.estimatedQueueSecondsRemaining = try c.decodeIfPresent(Int.self, forKey: .estimatedQueueSecondsRemaining) ?? 0
+        self.thermalPaused = try c.decodeIfPresent(Bool.self, forKey: .thermalPaused) ?? false
+        self.activeSessionBookmarkCount = try c.decodeIfPresent(Int.self, forKey: .activeSessionBookmarkCount) ?? 0
+        self.pipelineQueueItems = try c.decodeIfPresent([RemotePipelineQueueItemDto].self, forKey: .pipelineQueueItems) ?? []
+        self.textModelLoaded = try c.decodeIfPresent(Bool.self, forKey: .textModelLoaded) ?? false
+        self.loadedTextModelId = try c.decodeIfPresent(String.self, forKey: .loadedTextModelId)
+        self.asrModelLoaded = try c.decodeIfPresent(Bool.self, forKey: .asrModelLoaded) ?? false
+        self.embeddingModelLoaded = try c.decodeIfPresent(Bool.self, forKey: .embeddingModelLoaded) ?? false
+        self.vaultTabEnabled = try c.decodeIfPresent(Bool.self, forKey: .vaultTabEnabled) ?? true
     }
 
     public var isListening: Bool {
@@ -475,6 +637,16 @@ public struct SovereignLiveStatusPayload: Codable, Sendable, Equatable {
             && standbyReadyAfterStop == other.standbyReadyAfterStop
             && lastFinalizedSessionId == other.lastFinalizedSessionId
             && importedIphonePendingCount == other.importedIphonePendingCount
+            && pipelineStageName == other.pipelineStageName
+            && estimatedQueueSecondsRemaining == other.estimatedQueueSecondsRemaining
+            && thermalPaused == other.thermalPaused
+            && activeSessionBookmarkCount == other.activeSessionBookmarkCount
+            && pipelineQueueItems == other.pipelineQueueItems
+            && textModelLoaded == other.textModelLoaded
+            && loadedTextModelId == other.loadedTextModelId
+            && asrModelLoaded == other.asrModelLoaded
+            && embeddingModelLoaded == other.embeddingModelLoaded
+            && vaultTabEnabled == other.vaultTabEnabled
     }
 }
 
@@ -507,6 +679,7 @@ public struct SovereignConfigUpdatePayload: Codable, Sendable, Equatable {
     public var autoTranscribe: Bool?
     public var autoExtractMemory: Bool?
     public var audioRetentionPolicyName: String?
+    public var vaultTabEnabled: Bool?
 
     public init(
         vadThreshold: Float? = nil,
@@ -521,7 +694,8 @@ public struct SovereignConfigUpdatePayload: Codable, Sendable, Equatable {
         llmProviderName: String? = nil,
         autoTranscribe: Bool? = nil,
         autoExtractMemory: Bool? = nil,
-        audioRetentionPolicyName: String? = nil
+        audioRetentionPolicyName: String? = nil,
+        vaultTabEnabled: Bool? = nil
     ) {
         self.vadThreshold = vadThreshold
         self.silenceTimeoutMs = silenceTimeoutMs
@@ -536,16 +710,38 @@ public struct SovereignConfigUpdatePayload: Codable, Sendable, Equatable {
         self.autoTranscribe = autoTranscribe
         self.autoExtractMemory = autoExtractMemory
         self.audioRetentionPolicyName = audioRetentionPolicyName
+        self.vaultTabEnabled = vaultTabEnabled
     }
 }
 
 public struct AskPriorTurnDto: Codable, Sendable, Equatable {
     public let question: String
     public let answer: String
+    public let citedTranscriptIds: [String]
+    public let citedSessionIds: [String]
+    public let temporalLabel: String?
 
-    public init(question: String, answer: String) {
+    public init(
+        question: String,
+        answer: String,
+        citedTranscriptIds: [String] = [],
+        citedSessionIds: [String] = [],
+        temporalLabel: String? = nil
+    ) {
         self.question = question
         self.answer = answer
+        self.citedTranscriptIds = citedTranscriptIds
+        self.citedSessionIds = citedSessionIds
+        self.temporalLabel = temporalLabel
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.question = try c.decode(String.self, forKey: .question)
+        self.answer = try c.decode(String.self, forKey: .answer)
+        self.citedTranscriptIds = try c.decodeIfPresent([String].self, forKey: .citedTranscriptIds) ?? []
+        self.citedSessionIds = try c.decodeIfPresent([String].self, forKey: .citedSessionIds) ?? []
+        self.temporalLabel = try c.decodeIfPresent(String.self, forKey: .temporalLabel)
     }
 }
 
@@ -553,11 +749,36 @@ public struct SovereignAskRequestPayload: Codable, Sendable, Equatable {
     public let queryId: String
     public let question: String
     public let priorTurns: [AskPriorTurnDto]
+    public let sessionId: String?
+    public let customSystemPrompt: String?
+    public let toolPolicyMode: String?
+    public let thinkingBudget: Int?
+    public let preferredModelId: String?
+    public let generalChatMode: Bool
+    public let attachedDocumentsContext: String?
 
-    public init(queryId: String, question: String, priorTurns: [AskPriorTurnDto] = []) {
+    public init(
+        queryId: String,
+        question: String,
+        priorTurns: [AskPriorTurnDto] = [],
+        sessionId: String? = nil,
+        customSystemPrompt: String? = nil,
+        toolPolicyMode: String? = nil,
+        thinkingBudget: Int? = nil,
+        preferredModelId: String? = nil,
+        generalChatMode: Bool = false,
+        attachedDocumentsContext: String? = nil
+    ) {
         self.queryId = queryId
         self.question = question
         self.priorTurns = priorTurns
+        self.sessionId = sessionId
+        self.customSystemPrompt = customSystemPrompt
+        self.toolPolicyMode = toolPolicyMode
+        self.thinkingBudget = thinkingBudget
+        self.preferredModelId = preferredModelId
+        self.generalChatMode = generalChatMode
+        self.attachedDocumentsContext = attachedDocumentsContext
     }
 
     public init(from decoder: Decoder) throws {
@@ -565,6 +786,13 @@ public struct SovereignAskRequestPayload: Codable, Sendable, Equatable {
         self.queryId = try c.decode(String.self, forKey: .queryId)
         self.question = try c.decode(String.self, forKey: .question)
         self.priorTurns = try c.decodeIfPresent([AskPriorTurnDto].self, forKey: .priorTurns) ?? []
+        self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
+        self.customSystemPrompt = try c.decodeIfPresent(String.self, forKey: .customSystemPrompt)
+        self.toolPolicyMode = try c.decodeIfPresent(String.self, forKey: .toolPolicyMode)
+        self.thinkingBudget = try c.decodeIfPresent(Int.self, forKey: .thinkingBudget)
+        self.preferredModelId = try c.decodeIfPresent(String.self, forKey: .preferredModelId)
+        self.generalChatMode = try c.decodeIfPresent(Bool.self, forKey: .generalChatMode) ?? false
+        self.attachedDocumentsContext = try c.decodeIfPresent(String.self, forKey: .attachedDocumentsContext)
     }
 }
 
@@ -659,6 +887,13 @@ public struct SovereignAskStreamEventPayload: Codable, Sendable, Equatable {
     public let vaultRevision: Int64
     public let detectedIntentLabel: String?
     public let retrievalChannelsUsed: [String]
+    public let stageLabel: String?
+    public let stageCode: String?
+    public let activeModelId: String?
+    public let activeToolName: String?
+    public let thinkingTokens: Int
+    public let thinkingDurationMs: Int64
+    public let elapsedMs: Int64
 
     public init(
         queryId: String,
@@ -673,7 +908,14 @@ public struct SovereignAskStreamEventPayload: Codable, Sendable, Equatable {
         errorMessage: String? = nil,
         vaultRevision: Int64 = 0,
         detectedIntentLabel: String? = nil,
-        retrievalChannelsUsed: [String] = []
+        retrievalChannelsUsed: [String] = [],
+        stageLabel: String? = nil,
+        stageCode: String? = nil,
+        activeModelId: String? = nil,
+        activeToolName: String? = nil,
+        thinkingTokens: Int = 0,
+        thinkingDurationMs: Int64 = 0,
+        elapsedMs: Int64 = 0
     ) {
         self.queryId = queryId
         self.chunkSeq = chunkSeq
@@ -688,6 +930,13 @@ public struct SovereignAskStreamEventPayload: Codable, Sendable, Equatable {
         self.vaultRevision = vaultRevision
         self.detectedIntentLabel = detectedIntentLabel
         self.retrievalChannelsUsed = retrievalChannelsUsed
+        self.stageLabel = stageLabel
+        self.stageCode = stageCode
+        self.activeModelId = activeModelId
+        self.activeToolName = activeToolName
+        self.thinkingTokens = thinkingTokens
+        self.thinkingDurationMs = thinkingDurationMs
+        self.elapsedMs = elapsedMs
     }
 
     public init(from decoder: Decoder) throws {
@@ -705,6 +954,13 @@ public struct SovereignAskStreamEventPayload: Codable, Sendable, Equatable {
         self.vaultRevision = try c.decodeIfPresent(Int64.self, forKey: .vaultRevision) ?? 0
         self.detectedIntentLabel = try c.decodeIfPresent(String.self, forKey: .detectedIntentLabel)
         self.retrievalChannelsUsed = try c.decodeIfPresent([String].self, forKey: .retrievalChannelsUsed) ?? []
+        self.stageLabel = try c.decodeIfPresent(String.self, forKey: .stageLabel)
+        self.stageCode = try c.decodeIfPresent(String.self, forKey: .stageCode)
+        self.activeModelId = try c.decodeIfPresent(String.self, forKey: .activeModelId)
+        self.activeToolName = try c.decodeIfPresent(String.self, forKey: .activeToolName)
+        self.thinkingTokens = try c.decodeIfPresent(Int.self, forKey: .thinkingTokens) ?? 0
+        self.thinkingDurationMs = try c.decodeIfPresent(Int64.self, forKey: .thinkingDurationMs) ?? 0
+        self.elapsedMs = try c.decodeIfPresent(Int64.self, forKey: .elapsedMs) ?? 0
     }
 }
 
@@ -734,6 +990,11 @@ public enum SovereignMutationType: String, Codable, Sendable {
     case updateOpportunityStage = "UPDATE_OPPORTUNITY_STAGE"
     case markQuestionAnswered = "MARK_QUESTION_ANSWERED"
     case backfillExecutiveRecords = "BACKFILL_EXECUTIVE_RECORDS"
+    case addSessionBookmark = "ADD_SESSION_BOOKMARK"
+    case renameSpeakerCluster = "RENAME_SPEAKER_CLUSTER"
+    case editTranscriptText = "EDIT_TRANSCRIPT_TEXT"
+    case updateCommitmentOwner = "UPDATE_COMMITMENT_OWNER"
+    case renameSession = "RENAME_SESSION"
 }
 
 public struct SovereignVaultMutationPayload: Codable, Sendable, Equatable {
@@ -759,6 +1020,13 @@ public struct SovereignVaultMutationPayload: Codable, Sendable, Equatable {
     public let stageName: String?
     public let verificationStatusName: String?
     public let nextStep: String?
+    public let sessionId: String?
+    public let segmentId: String?
+    public let transcriptId: String?
+    public let turnId: String?
+    public let timestampMs: Int64?
+    public let speakerLabel: String?
+    public let ownerName: String?
 
     public init(
         mutationId: String = UUID().uuidString.lowercased(),
@@ -782,7 +1050,14 @@ public struct SovereignVaultMutationPayload: Codable, Sendable, Equatable {
         attributionName: String? = nil,
         stageName: String? = nil,
         verificationStatusName: String? = nil,
-        nextStep: String? = nil
+        nextStep: String? = nil,
+        sessionId: String? = nil,
+        segmentId: String? = nil,
+        transcriptId: String? = nil,
+        turnId: String? = nil,
+        timestampMs: Int64? = nil,
+        speakerLabel: String? = nil,
+        ownerName: String? = nil
     ) {
         self.mutationId = mutationId
         self.type = type
@@ -806,6 +1081,13 @@ public struct SovereignVaultMutationPayload: Codable, Sendable, Equatable {
         self.stageName = stageName
         self.verificationStatusName = verificationStatusName
         self.nextStep = nextStep
+        self.sessionId = sessionId
+        self.segmentId = segmentId
+        self.transcriptId = transcriptId
+        self.turnId = turnId
+        self.timestampMs = timestampMs
+        self.speakerLabel = speakerLabel
+        self.ownerName = ownerName
     }
 }
 
@@ -826,7 +1108,21 @@ public enum SovereignReportType: String, Codable, Sendable {
 
 public struct SovereignReportRequestPayload: Codable, Sendable, Equatable {
     public let reportType: SovereignReportType
-    public init(reportType: SovereignReportType) { self.reportType = reportType }
+    public let sessionId: String?
+    public let templateKey: String?
+
+    public init(reportType: SovereignReportType, sessionId: String? = nil, templateKey: String? = nil) {
+        self.reportType = reportType
+        self.sessionId = sessionId
+        self.templateKey = templateKey
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.reportType = try c.decode(SovereignReportType.self, forKey: .reportType)
+        self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
+        self.templateKey = try c.decodeIfPresent(String.self, forKey: .templateKey)
+    }
 }
 
 public struct SovereignReportResponsePayload: Codable, Sendable, Equatable {
@@ -840,11 +1136,30 @@ public struct SovereignSyncDeltaRequestPayload: Codable, Sendable, Equatable {
     public let sinceRevision: Int64
     public let sinceTimestampMs: Int64
     public let preferL2cap: Bool
+    public let syncTier: SovereignSyncTier
+    public let targetSessionId: String?
 
-    public init(sinceRevision: Int64 = 0, sinceTimestampMs: Int64 = 0, preferL2cap: Bool = true) {
+    public init(
+        sinceRevision: Int64 = 0,
+        sinceTimestampMs: Int64 = 0,
+        preferL2cap: Bool = true,
+        syncTier: SovereignSyncTier = .full,
+        targetSessionId: String? = nil
+    ) {
         self.sinceRevision = sinceRevision
         self.sinceTimestampMs = sinceTimestampMs
         self.preferL2cap = preferL2cap
+        self.syncTier = syncTier
+        self.targetSessionId = targetSessionId
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.sinceRevision = try c.decodeIfPresent(Int64.self, forKey: .sinceRevision) ?? 0
+        self.sinceTimestampMs = try c.decodeIfPresent(Int64.self, forKey: .sinceTimestampMs) ?? 0
+        self.preferL2cap = try c.decodeIfPresent(Bool.self, forKey: .preferL2cap) ?? true
+        self.syncTier = try c.decodeIfPresent(SovereignSyncTier.self, forKey: .syncTier) ?? .full
+        self.targetSessionId = try c.decodeIfPresent(String.self, forKey: .targetSessionId)
     }
 }
 
@@ -857,6 +1172,8 @@ public struct SovereignSyncDeltaResponsePayload: Codable, Sendable, Equatable {
     public let message: String
     public let protocolVersion: Int
     public let payloadSha256: String?
+    public let syncTier: SovereignSyncTier
+    public let hasMoreTranscripts: Bool
 
     public init(
         latestRevision: Int64,
@@ -866,7 +1183,9 @@ public struct SovereignSyncDeltaResponsePayload: Codable, Sendable, Equatable {
         totalItemCount: Int = 0,
         message: String = "OK",
         protocolVersion: Int = 2,
-        payloadSha256: String? = nil
+        payloadSha256: String? = nil,
+        syncTier: SovereignSyncTier = .full,
+        hasMoreTranscripts: Bool = false
     ) {
         self.latestRevision = latestRevision
         self.transportMode = transportMode
@@ -876,6 +1195,8 @@ public struct SovereignSyncDeltaResponsePayload: Codable, Sendable, Equatable {
         self.message = message
         self.protocolVersion = protocolVersion
         self.payloadSha256 = payloadSha256
+        self.syncTier = syncTier
+        self.hasMoreTranscripts = hasMoreTranscripts
     }
 
     public init(from decoder: Decoder) throws {
@@ -888,6 +1209,8 @@ public struct SovereignSyncDeltaResponsePayload: Codable, Sendable, Equatable {
         self.message = try c.decodeIfPresent(String.self, forKey: .message) ?? "OK"
         self.protocolVersion = try c.decodeIfPresent(Int.self, forKey: .protocolVersion) ?? 1
         self.payloadSha256 = try c.decodeIfPresent(String.self, forKey: .payloadSha256)
+        self.syncTier = try c.decodeIfPresent(SovereignSyncTier.self, forKey: .syncTier) ?? .full
+        self.hasMoreTranscripts = try c.decodeIfPresent(Bool.self, forKey: .hasMoreTranscripts) ?? false
     }
 }
 
@@ -1183,6 +1506,8 @@ public struct RemoteSummaryDto: Codable, Sendable, Equatable, Identifiable {
     public let followUpsJson: String
     public let sourceTranscriptIdsJson: String
     public let createdAtMs: Int64
+    public let tldr: String
+    public let templateKey: String
 
     public init(
         summaryId: String,
@@ -1196,7 +1521,9 @@ public struct RemoteSummaryDto: Codable, Sendable, Equatable, Identifiable {
         pendingTasksJson: String = "[]",
         followUpsJson: String = "[]",
         sourceTranscriptIdsJson: String = "[]",
-        createdAtMs: Int64
+        createdAtMs: Int64,
+        tldr: String = "",
+        templateKey: String = "EXECUTIVE_BRIEF"
     ) {
         self.summaryId = summaryId
         self.summaryTypeName = summaryTypeName
@@ -1210,6 +1537,26 @@ public struct RemoteSummaryDto: Codable, Sendable, Equatable, Identifiable {
         self.followUpsJson = followUpsJson
         self.sourceTranscriptIdsJson = sourceTranscriptIdsJson
         self.createdAtMs = createdAtMs
+        self.tldr = tldr
+        self.templateKey = templateKey
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.summaryId = try c.decode(String.self, forKey: .summaryId)
+        self.summaryTypeName = try c.decode(String.self, forKey: .summaryTypeName)
+        self.title = try c.decode(String.self, forKey: .title)
+        self.periodStartMs = try c.decode(Int64.self, forKey: .periodStartMs)
+        self.periodEndMs = try c.decode(Int64.self, forKey: .periodEndMs)
+        self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
+        self.markdownBody = try c.decode(String.self, forKey: .markdownBody)
+        self.keyDecisionsJson = try c.decodeIfPresent(String.self, forKey: .keyDecisionsJson) ?? "[]"
+        self.pendingTasksJson = try c.decodeIfPresent(String.self, forKey: .pendingTasksJson) ?? "[]"
+        self.followUpsJson = try c.decodeIfPresent(String.self, forKey: .followUpsJson) ?? "[]"
+        self.sourceTranscriptIdsJson = try c.decodeIfPresent(String.self, forKey: .sourceTranscriptIdsJson) ?? "[]"
+        self.createdAtMs = try c.decode(Int64.self, forKey: .createdAtMs)
+        self.tldr = try c.decodeIfPresent(String.self, forKey: .tldr) ?? ""
+        self.templateKey = try c.decodeIfPresent(String.self, forKey: .templateKey) ?? "EXECUTIVE_BRIEF"
     }
 }
 
@@ -1359,6 +1706,7 @@ public struct IphoneAudioSegmentDescriptor: Codable, Sendable, Equatable {
     public let durationMs: Int64
     public let wavSizeBytes: Int64
     public let sha256Checksum: String
+    public let audioStreamRole: String?
 
     public init(
         segmentId: String,
@@ -1368,7 +1716,8 @@ public struct IphoneAudioSegmentDescriptor: Codable, Sendable, Equatable {
         endTimestampMs: Int64,
         durationMs: Int64,
         wavSizeBytes: Int64,
-        sha256Checksum: String
+        sha256Checksum: String,
+        audioStreamRole: String? = nil
     ) {
         self.segmentId = segmentId
         self.sessionId = sessionId
@@ -1378,6 +1727,20 @@ public struct IphoneAudioSegmentDescriptor: Codable, Sendable, Equatable {
         self.durationMs = durationMs
         self.wavSizeBytes = wavSizeBytes
         self.sha256Checksum = sha256Checksum
+        self.audioStreamRole = audioStreamRole
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.segmentId = try c.decode(String.self, forKey: .segmentId)
+        self.sessionId = try c.decode(String.self, forKey: .sessionId)
+        self.sequenceNumber = try c.decode(Int64.self, forKey: .sequenceNumber)
+        self.startTimestampMs = try c.decode(Int64.self, forKey: .startTimestampMs)
+        self.endTimestampMs = try c.decode(Int64.self, forKey: .endTimestampMs)
+        self.durationMs = try c.decode(Int64.self, forKey: .durationMs)
+        self.wavSizeBytes = try c.decode(Int64.self, forKey: .wavSizeBytes)
+        self.sha256Checksum = try c.decode(String.self, forKey: .sha256Checksum)
+        self.audioStreamRole = try c.decodeIfPresent(String.self, forKey: .audioStreamRole)
     }
 }
 
@@ -1392,6 +1755,7 @@ public struct RegisterIphoneAudioSessionRequestPayload: Codable, Sendable, Equat
     public let segments: [IphoneAudioSegmentDescriptor]
     public let preferL2cap: Bool
     public let protocolVersion: Int
+    public let captureDeviceName: String?
 
     public init(
         sessionId: String,
@@ -1403,7 +1767,8 @@ public struct RegisterIphoneAudioSessionRequestPayload: Codable, Sendable, Equat
         endTimestampMs: Int64? = nil,
         segments: [IphoneAudioSegmentDescriptor] = [],
         preferL2cap: Bool = true,
-        protocolVersion: Int = 2
+        protocolVersion: Int = 2,
+        captureDeviceName: String? = nil
     ) {
         self.sessionId = sessionId
         self.captureModeName = captureModeName
@@ -1415,6 +1780,22 @@ public struct RegisterIphoneAudioSessionRequestPayload: Codable, Sendable, Equat
         self.segments = segments
         self.preferL2cap = preferL2cap
         self.protocolVersion = protocolVersion
+        self.captureDeviceName = captureDeviceName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.sessionId = try c.decode(String.self, forKey: .sessionId)
+        self.captureModeName = try c.decode(String.self, forKey: .captureModeName)
+        self.sourceDeviceId = try c.decode(String.self, forKey: .sourceDeviceId)
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        self.userContext = try c.decodeIfPresent(String.self, forKey: .userContext) ?? ""
+        self.startTimestampMs = try c.decode(Int64.self, forKey: .startTimestampMs)
+        self.endTimestampMs = try c.decodeIfPresent(Int64.self, forKey: .endTimestampMs)
+        self.segments = try c.decodeIfPresent([IphoneAudioSegmentDescriptor].self, forKey: .segments) ?? []
+        self.preferL2cap = try c.decodeIfPresent(Bool.self, forKey: .preferL2cap) ?? true
+        self.protocolVersion = try c.decodeIfPresent(Int.self, forKey: .protocolVersion) ?? 2
+        self.captureDeviceName = try c.decodeIfPresent(String.self, forKey: .captureDeviceName)
     }
 }
 
@@ -2050,6 +2431,10 @@ public struct SovereignSyncDeltaBundle: Codable, Sendable, Equatable {
     public let companies: [RemoteCompanyDto]
     public let relationships: [RemoteRelationshipDto]
     public let dailyBriefing: RemoteDailyBriefingDto?
+    public let syncTier: SovereignSyncTier
+    public let hasMoreTranscripts: Bool
+    public let speakerTurns: [RemoteSpeakerTurnDto]
+    public let bookmarks: [RemoteSessionBookmarkDto]
 
     public init(
         latestRevision: Int64,
@@ -2076,7 +2461,11 @@ public struct SovereignSyncDeltaBundle: Codable, Sendable, Equatable {
         people: [RemotePersonDto] = [],
         companies: [RemoteCompanyDto] = [],
         relationships: [RemoteRelationshipDto] = [],
-        dailyBriefing: RemoteDailyBriefingDto? = nil
+        dailyBriefing: RemoteDailyBriefingDto? = nil,
+        syncTier: SovereignSyncTier = .full,
+        hasMoreTranscripts: Bool = false,
+        speakerTurns: [RemoteSpeakerTurnDto] = [],
+        bookmarks: [RemoteSessionBookmarkDto] = []
     ) {
         self.latestRevision = latestRevision
         self.fullSnapshot = fullSnapshot
@@ -2103,6 +2492,10 @@ public struct SovereignSyncDeltaBundle: Codable, Sendable, Equatable {
         self.companies = companies
         self.relationships = relationships
         self.dailyBriefing = dailyBriefing
+        self.syncTier = syncTier
+        self.hasMoreTranscripts = hasMoreTranscripts
+        self.speakerTurns = speakerTurns
+        self.bookmarks = bookmarks
     }
 
     public init(from decoder: Decoder) throws {
@@ -2132,6 +2525,10 @@ public struct SovereignSyncDeltaBundle: Codable, Sendable, Equatable {
         self.companies = try c.decodeIfPresent([RemoteCompanyDto].self, forKey: .companies) ?? []
         self.relationships = try c.decodeIfPresent([RemoteRelationshipDto].self, forKey: .relationships) ?? []
         self.dailyBriefing = try c.decodeIfPresent(RemoteDailyBriefingDto.self, forKey: .dailyBriefing)
+        self.syncTier = try c.decodeIfPresent(SovereignSyncTier.self, forKey: .syncTier) ?? .full
+        self.hasMoreTranscripts = try c.decodeIfPresent(Bool.self, forKey: .hasMoreTranscripts) ?? false
+        self.speakerTurns = try c.decodeIfPresent([RemoteSpeakerTurnDto].self, forKey: .speakerTurns) ?? []
+        self.bookmarks = try c.decodeIfPresent([RemoteSessionBookmarkDto].self, forKey: .bookmarks) ?? []
     }
 }
 
@@ -2148,6 +2545,7 @@ public struct MirroredSegmentWithTranscript: Sendable, Equatable, Identifiable {
 
 public enum SovereignModelAction: String, Codable, Sendable {
     case loadModel = "LOAD_MODEL"
+    case loadAllModels = "LOAD_ALL_MODELS"
     case unloadModel = "UNLOAD_MODEL"
     case unloadAllTransient = "UNLOAD_ALL_TRANSIENT"
     case downloadModel = "DOWNLOAD_MODEL"
@@ -2159,6 +2557,7 @@ public enum SovereignModelAction: String, Codable, Sendable {
     case setEmbeddingBackend = "SET_EMBEDDING_BACKEND"
     case setDeviceTierOverride = "SET_DEVICE_TIER_OVERRIDE"
     case setHfToken = "SET_HF_TOKEN"
+    case setAutoLoadAllModels = "SET_AUTO_LOAD_ALL_MODELS"
 }
 
 public struct SovereignModelActionRequestPayload: Codable, Sendable, Equatable {
@@ -2197,6 +2596,7 @@ public struct RemoteModelItemDto: Codable, Sendable, Equatable, Identifiable {
     public let bytesDownloaded: Int64
     public let totalBytes: Int64
     public let errorMessage: String?
+    public let supportsThinking: Bool
 
     public init(
         modelId: String,
@@ -2213,7 +2613,8 @@ public struct RemoteModelItemDto: Codable, Sendable, Equatable, Identifiable {
         downloadProgress: Float = 0,
         bytesDownloaded: Int64 = 0,
         totalBytes: Int64 = 0,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        supportsThinking: Bool = false
     ) {
         self.modelId = modelId
         self.categoryName = categoryName
@@ -2230,6 +2631,27 @@ public struct RemoteModelItemDto: Codable, Sendable, Equatable, Identifiable {
         self.bytesDownloaded = bytesDownloaded
         self.totalBytes = totalBytes
         self.errorMessage = errorMessage
+        self.supportsThinking = supportsThinking
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.modelId = try c.decode(String.self, forKey: .modelId)
+        self.categoryName = try c.decode(String.self, forKey: .categoryName)
+        self.displayName = try c.decode(String.self, forKey: .displayName)
+        self.recommendedTier = try c.decode(String.self, forKey: .recommendedTier)
+        self.isPresent = try c.decode(Bool.self, forKey: .isPresent)
+        self.isLoaded = try c.decode(Bool.self, forKey: .isLoaded)
+        self.sizeBytes = try c.decode(Int64.self, forKey: .sizeBytes)
+        self.approxDownloadMb = try c.decode(Int.self, forKey: .approxDownloadMb)
+        self.requiresHfToken = try c.decodeIfPresent(Bool.self, forKey: .requiresHfToken) ?? false
+        self.isVirtualSharedLlm = try c.decodeIfPresent(Bool.self, forKey: .isVirtualSharedLlm) ?? false
+        self.downloadState = try c.decodeIfPresent(String.self, forKey: .downloadState) ?? "IDLE"
+        self.downloadProgress = try c.decodeIfPresent(Float.self, forKey: .downloadProgress) ?? 0
+        self.bytesDownloaded = try c.decodeIfPresent(Int64.self, forKey: .bytesDownloaded) ?? 0
+        self.totalBytes = try c.decodeIfPresent(Int64.self, forKey: .totalBytes) ?? 0
+        self.errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
+        self.supportsThinking = try c.decodeIfPresent(Bool.self, forKey: .supportsThinking) ?? false
     }
 }
 
@@ -2245,6 +2667,7 @@ public struct SovereignModelsStatePayload: Codable, Sendable, Equatable {
     public let activeEmbeddingBackendId: String
     public let hasHfToken: Bool
     public let activeDownloadCount: Int
+    public let autoLoadAllModels: Bool
     public let models: [RemoteModelItemDto]
     public let timestampMs: Int64
 
@@ -2260,6 +2683,7 @@ public struct SovereignModelsStatePayload: Codable, Sendable, Equatable {
         activeEmbeddingBackendId: String,
         hasHfToken: Bool = false,
         activeDownloadCount: Int = 0,
+        autoLoadAllModels: Bool = false,
         models: [RemoteModelItemDto] = [],
         timestampMs: Int64 = 0
     ) {
@@ -2274,7 +2698,40 @@ public struct SovereignModelsStatePayload: Codable, Sendable, Equatable {
         self.activeEmbeddingBackendId = activeEmbeddingBackendId
         self.hasHfToken = hasHfToken
         self.activeDownloadCount = activeDownloadCount
+        self.autoLoadAllModels = autoLoadAllModels
         self.models = models
         self.timestampMs = timestampMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.activeProfileLabel = try c.decode(String.self, forKey: .activeProfileLabel)
+        self.tierOverrideName = try c.decode(String.self, forKey: .tierOverrideName)
+        self.detectedRamGb = try c.decode(Float.self, forKey: .detectedRamGb)
+        self.totalPssMb = try c.decode(Int.self, forKey: .totalPssMb)
+        self.hardPssLimitMb = try c.decode(Int.self, forKey: .hardPssLimitMb)
+        self.freeStorageBytes = try c.decode(Int64.self, forKey: .freeStorageBytes)
+        self.preferredLlmModelId = try c.decode(String.self, forKey: .preferredLlmModelId)
+        self.activeAsrBackendId = try c.decode(String.self, forKey: .activeAsrBackendId)
+        self.activeEmbeddingBackendId = try c.decode(String.self, forKey: .activeEmbeddingBackendId)
+        self.hasHfToken = try c.decodeIfPresent(Bool.self, forKey: .hasHfToken) ?? false
+        self.activeDownloadCount = try c.decodeIfPresent(Int.self, forKey: .activeDownloadCount) ?? 0
+        self.autoLoadAllModels = try c.decodeIfPresent(Bool.self, forKey: .autoLoadAllModels) ?? false
+        self.models = try c.decodeIfPresent([RemoteModelItemDto].self, forKey: .models) ?? []
+        self.timestampMs = try c.decodeIfPresent(Int64.self, forKey: .timestampMs) ?? 0
+    }
+
+    public func isEquivalentIgnoringTelemetryNoise(to other: SovereignModelsStatePayload) -> Bool {
+        activeProfileLabel == other.activeProfileLabel
+            && tierOverrideName == other.tierOverrideName
+            && hardPssLimitMb == other.hardPssLimitMb
+            && preferredLlmModelId == other.preferredLlmModelId
+            && activeAsrBackendId == other.activeAsrBackendId
+            && activeEmbeddingBackendId == other.activeEmbeddingBackendId
+            && hasHfToken == other.hasHfToken
+            && activeDownloadCount == other.activeDownloadCount
+            && autoLoadAllModels == other.autoLoadAllModels
+            && models == other.models
+            && abs(totalPssMb - other.totalPssMb) < 32
     }
 }

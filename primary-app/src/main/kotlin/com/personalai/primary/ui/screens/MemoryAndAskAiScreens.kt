@@ -123,7 +123,13 @@ private fun decodeJsonStringList(raw: String): List<String> {
 
 private fun copyTextToClipboard(context: Context, label: String, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+    val clip = ClipData.newPlainText(label, text)
+    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+        clip.description.extras = android.os.PersistableBundle().apply {
+            putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
+        }
+    }
+    cm.setPrimaryClip(clip)
 }
 
 private fun sharePlainText(context: Context, subject: String, body: String) {
@@ -188,7 +194,7 @@ fun LocalAiRuntimeStatusCard(
                 label = if (isRemoteProxy) "Paired Sovereign Vault AI" else "100% Standalone In-Process AI"
             )
             StatusPill(
-                label = snapshot.activeProfile.label.substringBefore(" "),
+                label = snapshot.activeProfile.label.substringBefore(" •"),
                 dotColor = thermalColor,
                 containerColor = SecondMindColors.CardSurface
             )
@@ -1885,7 +1891,7 @@ private fun InsightsSubTab(
         // 2. Persisted Executive AI Productivity Brief Card
         item {
             MindSurfaceCard {
-                StarEyebrowBadge(label = "On-device Gemma synthesis • Persisted")
+                StarEyebrowBadge(label = "On-device AI synthesis • Persisted")
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),

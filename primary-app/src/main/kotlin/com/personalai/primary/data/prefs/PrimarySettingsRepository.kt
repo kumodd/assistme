@@ -70,7 +70,10 @@ data class PrimaryAppSettings(
     val speakerSuggestedThreshold: Float = 0.58f,
     val speakerClusterThreshold: Float = 0.50f,
     val appLockEnabled: Boolean = false,
-    val appLockTimeoutSeconds: Int = 60
+    val appLockTimeoutSeconds: Int = 60,
+    val customAskInstructions: String = "",
+    val askToolPolicyMode: String = "AUTO_ALL",
+    val autoLoadAllModels: Boolean = false
 )
 
 @Singleton
@@ -103,6 +106,9 @@ class PrimarySettingsRepository @Inject constructor(
         val SPEAKER_CLUSTER_THRESHOLD = floatPreferencesKey("speaker_cluster_threshold")
         val APP_LOCK_ENABLED = booleanPreferencesKey("app_lock_enabled")
         val APP_LOCK_TIMEOUT_SECONDS = intPreferencesKey("app_lock_timeout_seconds")
+        val CUSTOM_ASK_INSTRUCTIONS = stringPreferencesKey("custom_ask_instructions")
+        val ASK_TOOL_POLICY_MODE = stringPreferencesKey("ask_tool_policy_mode")
+        val AUTO_LOAD_ALL_MODELS = booleanPreferencesKey("auto_load_all_models")
     }
 
     val settingsFlow: Flow<PrimaryAppSettings> = context.primaryDataStore.data.map { prefs ->
@@ -149,7 +155,10 @@ class PrimarySettingsRepository @Inject constructor(
             speakerSuggestedThreshold = (prefs[Keys.SPEAKER_SUGGESTED_THRESHOLD] ?: 0.58f).coerceIn(0.40f, 0.85f),
             speakerClusterThreshold = (prefs[Keys.SPEAKER_CLUSTER_THRESHOLD] ?: 0.50f).coerceIn(0.30f, 0.80f),
             appLockEnabled = prefs[Keys.APP_LOCK_ENABLED] ?: false,
-            appLockTimeoutSeconds = (prefs[Keys.APP_LOCK_TIMEOUT_SECONDS] ?: 60).coerceIn(0, 3600)
+            appLockTimeoutSeconds = (prefs[Keys.APP_LOCK_TIMEOUT_SECONDS] ?: 60).coerceIn(0, 3600),
+            customAskInstructions = prefs[Keys.CUSTOM_ASK_INSTRUCTIONS].orEmpty(),
+            askToolPolicyMode = prefs[Keys.ASK_TOOL_POLICY_MODE]?.takeIf { it.isNotBlank() } ?: "AUTO_ALL",
+            autoLoadAllModels = prefs[Keys.AUTO_LOAD_ALL_MODELS] ?: false
         )
     }
 
@@ -268,5 +277,17 @@ class PrimarySettingsRepository @Inject constructor(
 
     suspend fun setAppLockTimeoutSeconds(seconds: Int) {
         context.primaryDataStore.edit { it[Keys.APP_LOCK_TIMEOUT_SECONDS] = seconds.coerceIn(0, 3600) }
+    }
+
+    suspend fun setCustomAskInstructions(instructions: String) {
+        context.primaryDataStore.edit { it[Keys.CUSTOM_ASK_INSTRUCTIONS] = instructions.trim().take(1_200) }
+    }
+
+    suspend fun setAskToolPolicyMode(mode: String) {
+        context.primaryDataStore.edit { it[Keys.ASK_TOOL_POLICY_MODE] = mode.trim().ifEmpty { "AUTO_ALL" } }
+    }
+
+    suspend fun setAutoLoadAllModels(enabled: Boolean) {
+        context.primaryDataStore.edit { it[Keys.AUTO_LOAD_ALL_MODELS] = enabled }
     }
 }

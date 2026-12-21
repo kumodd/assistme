@@ -222,8 +222,7 @@ class AudioRetentionManager @Inject constructor(
         ): Boolean {
             return !sessionPreserveAudio &&
                 !audioDeleted &&
-                asrStatus != AsrProcessingStatus.PENDING &&
-                asrStatus != AsrProcessingStatus.PROCESSING
+                asrStatus == AsrProcessingStatus.COMPLETED
         }
     }
 }

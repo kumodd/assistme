@@ -307,12 +307,22 @@ fun LocalModelManagerScreen(
                 onSelect = { selectedCategory = it }
             )
 
-            if (uiState.isImportingFile || uiState.isTestingModelLoad) {
-                LinearProgressIndicator(
+            if (uiState.isImportingFile || uiState.isTestingModelLoad || uiState.loadingStatusText != null) {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp)
-                )
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    uiState.loadingStatusText?.let { statusText ->
+                        Text(
+                            text = statusText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SecondMindColors.CyanAccent
+                        )
+                    }
+                }
             }
 
             val visibleModels = uiState.models.filter { it.spec.category == selectedCategory }
@@ -331,6 +341,7 @@ fun LocalModelManagerScreen(
                         isLoadedInRam = isModelLoadedInRam(status, res),
                         downloadProgress = uiState.downloads[status.spec.id],
                         isVerifying = uiState.verifyingModelIds.contains(status.spec.id),
+                        isLoadingThisModel = uiState.loadingModelIds.contains(status.spec.id),
                         isBusy = uiState.isImportingFile || uiState.isTestingModelLoad,
                         onDownload = {
                             if (canDownload) {
@@ -830,6 +841,7 @@ private fun LocalModelSlotCard(
     isLoadedInRam: Boolean,
     downloadProgress: ModelDownloadProgress?,
     isVerifying: Boolean,
+    isLoadingThisModel: Boolean = false,
     isBusy: Boolean,
     onDownload: () -> Unit,
     onDownloadCustomUrl: () -> Unit,
@@ -932,6 +944,16 @@ private fun LocalModelSlotCard(
                             containerColor = SecondMindColors.PrimaryInk,
                             contentColor = Color.White,
                             onClick = onDownload
+                        )
+                    }
+                    isLoadingThisModel -> {
+                        SoftPillButton(
+                            text = "Loading…",
+                            compact = true,
+                            enabled = false,
+                            containerColor = SecondMindColors.CardElevated,
+                            contentColor = SecondMindColors.MutedText,
+                            onClick = {}
                         )
                     }
                     isLoadedInRam -> {

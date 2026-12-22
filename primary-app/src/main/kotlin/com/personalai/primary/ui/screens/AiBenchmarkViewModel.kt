@@ -54,6 +54,8 @@ data class AiBenchmarkUiState(
     val verifyingModelIds: Set<String> = emptySet(),
     val isImportingFile: Boolean = false,
     val isTestingModelLoad: Boolean = false,
+    val loadingModelIds: Set<String> = emptySet(),
+    val loadingStatusText: String? = null,
     val notice: String? = null,
     // Benchmark Harness state
     val testAudioFiles: List<File> = emptyList(),
@@ -149,10 +151,17 @@ class AiBenchmarkViewModel @Inject constructor(
         )
     }
 
+    private val sharedLoadStateFlow = combine(
+        deviceTierManager.loadingModelIds,
+        deviceTierManager.loadingStatusText,
+        deviceTierManager.isLoadingAllModels
+    ) { ids, text, loadingAll -> Triple(ids, text, loadingAll) }
+
     private val savedAndRuntimeFlow = combine(
         _savedReports,
-        aiRuntimeManager.state
-    ) { saved, runtimeState -> saved to runtimeState }
+        aiRuntimeManager.state,
+        sharedLoadStateFlow
+    ) { saved, runtimeState, loadState -> Triple(saved, runtimeState, loadState) }
 
     val uiState: StateFlow<AiBenchmarkUiState> = combine(
         managerGroupFlow,
@@ -168,7 +177,8 @@ class AiBenchmarkViewModel @Inject constructor(
         val stage = vals[3] as String
         val report = vals[4] as AiBenchmarkReport?
         @Suppress("UNCHECKED_CAST")
-        val savedPair = vals[5] as Pair<List<SavedBenchmarkFile>, AiRuntimeInstallState>
+        val triple = vals[5] as Triple<List<SavedBenchmarkFile>, AiRuntimeInstallState, Triple<Set<String>, String?, Boolean>>
+        val loadState = triple.third
         AiBenchmarkUiState(
             models = mgr.models,
             residency = mgr.residency,
@@ -177,7 +187,9 @@ class AiBenchmarkViewModel @Inject constructor(
             hasHfToken = mgr.hasHfToken,
             verifyingModelIds = mgr.verifyingIds,
             isImportingFile = mgr.isImporting,
-            isTestingModelLoad = mgr.isTestingLoad,
+            isTestingModelLoad = mgr.isTestingLoad || loadState.third || loadState.first.isNotEmpty(),
+            loadingModelIds = loadState.first,
+            loadingStatusText = loadState.second,
             notice = mgr.notice,
             testAudioFiles = cfg.audioFiles,
             selectedAudioPath = cfg.selectedAudioPath,
@@ -189,8 +201,8 @@ class AiBenchmarkViewModel @Inject constructor(
             isRunningBenchmark = running,
             benchmarkStageText = stage,
             latestReport = report,
-            savedReports = savedPair.first,
-            aiRuntimeState = savedPair.second
+            savedReports = triple.first,
+            aiRuntimeState = triple.second
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), AiBenchmarkUiState())
 
@@ -367,29 +379,23 @@ class AiBenchmarkViewModel @Inject constructor(
     }
 
     fun unloadSpecificModel(status: LocalModelStatus) {
-        if (_isTestingLoad.value) return
+        if (_isTestingLoad.value || status.spec.id in deviceTierManager.loadingModelIds.value) return
         viewModelScope.launch(Dispatchers.IO) {
             _isTestingLoad.value = true
-            when (status.spec.category) {
-                ModelCategory.LLM -> {
-                    llmEngine.cancelActiveGeneration()
-                    if (llmEngine.isLoaded() && llmEngine.activeModelId().equals(status.spec.id, ignoreCase = true)) {
-                        llmEngine.unload()
+            try {
+                deviceTierManager.unloadSpecificModelSafely(status)
+                    .onSuccess {
+                        val autoHint = if (settingsRepo.getSettings().autoLoadAllModels) {
+                            " Auto-Load may reload it."
+                        } else ""
+                        _notice.value = "Unloaded ${status.spec.displayName} from RAM.$autoHint"
                     }
-                }
-                ModelCategory.ASR -> {
-                    asrEngine.unloadStandbyBackends(except = null)
-                }
-                ModelCategory.EMBEDDINGS -> {
-                    embeddingEngine.unload()
-                }
-                ModelCategory.SPEAKER -> {
-                    speakerEmbeddingService.unload()
-                }
+                    .onFailure { err ->
+                        _notice.value = "Failed unloading ${status.spec.displayName}: ${err.message}"
+                    }
+            } finally {
+                _isTestingLoad.value = false
             }
-            deviceTierManager.refreshTelemetry()
-            _notice.value = "Unloaded ${status.spec.displayName} from RAM."
-            _isTestingLoad.value = false
         }
     }
 

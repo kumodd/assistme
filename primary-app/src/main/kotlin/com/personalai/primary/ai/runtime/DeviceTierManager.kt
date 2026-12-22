@@ -177,6 +177,9 @@ object TierPolicyResolver {
     const val MODE_B_MAX_TOTAL_BYTES = 13L * 1024L * 1024L * 1024L
     const val MODE_A_16GB_MAX_TOTAL_BYTES = 20L * 1024L * 1024L * 1024L
 
+    fun minAutoLoadAvailRamMb(profile: DeviceTierProfile): Long =
+        if (profile.isLowRamCompact) 450L else 900L
+
     fun resolveProfile(totalMemBytes: Long, override: DeviceTierOverride): DeviceTierProfile {
         return when (override) {
             DeviceTierOverride.MODE_B_12GB -> DeviceTierProfile.MODE_B_12GB_VALIDATION
@@ -305,8 +308,32 @@ class DeviceTierManager @Inject constructor(
     private val _isLoadingAllModels = MutableStateFlow(false)
     val isLoadingAllModels: StateFlow<Boolean> = _isLoadingAllModels.asStateFlow()
 
+    private val _loadingModelIds = MutableStateFlow<Set<String>>(emptySet())
+    val loadingModelIds: StateFlow<Set<String>> = _loadingModelIds.asStateFlow()
+
+    private val _loadingStatusText = MutableStateFlow<String?>(null)
+    val loadingStatusText: StateFlow<String?> = _loadingStatusText.asStateFlow()
+
     private val _snapshot = MutableStateFlow(RuntimeResidencySnapshot())
     val snapshot: StateFlow<RuntimeResidencySnapshot> = _snapshot.asStateFlow()
+
+    private suspend fun <T> withLoadingModel(
+        modelId: String,
+        statusLabel: String,
+        block: suspend () -> T
+    ): T {
+        _loadingModelIds.value = _loadingModelIds.value + modelId
+        _loadingStatusText.value = statusLabel
+        return try {
+            block()
+        } finally {
+            val remaining = _loadingModelIds.value - modelId
+            _loadingModelIds.value = remaining
+            if (remaining.isEmpty()) {
+                _loadingStatusText.value = null
+            }
+        }
+    }
 
     init {
         scope.launch {
@@ -350,6 +377,23 @@ class DeviceTierManager @Inject constructor(
         settings: PrimaryAppSettings,
         snap: RuntimeResidencySnapshot
     ): Boolean {
+        if (snap.activeProfile.isLowRamCompact) {
+            if (snap.llmResident || snap.asrResident || snap.embeddingResident || snap.speakerResident) {
+                return false
+            }
+            val compactLlmAvailable = TierPolicyResolver.preferredLlmModelOrder(snap.activeProfile, settings, false).any {
+                val st = modelRegistry.getStatus(it) ?: return@any false
+                val file = st.resolvedFile ?: return@any false
+                val sizeMb = ((st.sizeBytes.takeIf { b -> b > 0L } ?: computePathSizeBytes(file)) / (1024L * 1024L)).coerceAtLeast(1L)
+                st.isPresent && sizeMb <= snap.activeProfile.maxSingleModelFileMb
+            } && !isInBackoff("LLM")
+
+            val compactAsrAvailable = hasInstalledCompactLocalAsr(settings, snap.activeProfile.maxSingleModelFileMb) &&
+                !isInBackoff("ASR")
+
+            return compactLlmAvailable || compactAsrAvailable
+        }
+
         val llmMissingLoad = !llmEngine.isLoaded() &&
             TierPolicyResolver.preferredLlmModelOrder(snap.activeProfile, settings, false).any {
                 modelRegistry.getStatus(it)?.let { st -> st.isPresent && st.resolvedFile != null } == true
@@ -370,6 +414,22 @@ class DeviceTierManager @Inject constructor(
             !isInBackoff("SPEAKER")
 
         return llmMissingLoad || asrMissingLoad || embMissingLoad || speakerMissingLoad
+    }
+
+    private fun hasInstalledCompactLocalAsr(settings: PrimaryAppSettings, maxFileMb: Int): Boolean {
+        val candidates = buildList {
+            if (settings.asrBackendId != AsrBackendId.ANDROID_ON_DEVICE_FALLBACK &&
+                settings.asrBackendId != AsrBackendId.GEMMA4_NATIVE_AUDIO
+            ) {
+                add(settings.asrBackendId)
+            }
+            addAll(AsrBackendId.LOCAL_PRIORITY_ORDER.filterNot { it == AsrBackendId.GEMMA4_NATIVE_AUDIO })
+        }.distinct()
+        return candidates.any { backend ->
+            val f = modelRegistry.resolveModelFile(backend.wireId) ?: return@any false
+            val sizeMb = (computePathSizeBytes(f) / (1024L * 1024L)).coerceAtLeast(1L)
+            sizeMb <= maxFileMb
+        }
     }
 
     private fun hasInstalledLocalAsr(settings: PrimaryAppSettings): Boolean {
@@ -450,8 +510,9 @@ class DeviceTierManager @Inject constructor(
                     Log.w(TAG, "Skipping auto-load ($reason): thermal=$thermal")
                     return LoadAllModelsResult(0, 0, emptyList())
                 }
-                if (availMemMb < MIN_AUTO_LOAD_AVAIL_RAM_MB) {
-                    Log.w(TAG, "Skipping auto-load ($reason): low avail RAM=${availMemMb}MB")
+                val minAvailMb = TierPolicyResolver.minAutoLoadAvailRamMb(profile)
+                if (availMemMb < minAvailMb) {
+                    Log.w(TAG, "Skipping auto-load ($reason): low avail RAM=${availMemMb}MB (need ${minAvailMb}MB)")
                     return LoadAllModelsResult(0, 0, emptyList())
                 }
             }
@@ -482,7 +543,7 @@ class DeviceTierManager @Inject constructor(
                                 failedMessages.add("Text LLM: ${err.message ?: "load failed"}")
                                 Log.w(TAG, "Compact auto-load LLM failed: ${err.message}")
                             }
-                    } else if (hasInstalledLocalAsr(settings) && (!isAutomatic || !isInBackoff("ASR"))) {
+                    } else if (hasInstalledCompactLocalAsr(settings, profile.maxSingleModelFileMb) && (!isAutomatic || !isInBackoff("ASR"))) {
                         ensureAsrResident()
                             .onSuccess {
                                 loadedCount++
@@ -700,54 +761,85 @@ class DeviceTierManager @Inject constructor(
             return@withLock Result.failure(IllegalStateException(runtimeCheck.reason))
         }
 
-        val result: Result<Long> = when (status.spec.category) {
-            ModelCategory.LLM -> {
-                val maxTokens = minOf(status.spec.defaultContextTokens, profile.maxLlmContextTokens)
-                llmEngine.loadModel(
-                    modelId = status.spec.id,
-                    modelFile = file,
-                    preferGpu = profile.preferGpuLlm,
-                    enableMtp = (enableMtpOverride ?: settings.enableMtp) && profile.allowMtp,
-                    maxTokens = maxTokens,
-                    enableAudioEncoder = profile.allowLlmAudioEncoder && status.spec.supportsAudioEncoder
-                ).onSuccess {
-                    settingsRepo.setPreferredLlmModelId(status.spec.id)
+        val result: Result<Long> = withLoadingModel(
+            modelId = status.spec.id,
+            statusLabel = "Loading ${status.spec.displayName}…"
+        ) {
+            when (status.spec.category) {
+                ModelCategory.LLM -> {
+                    val maxTokens = minOf(status.spec.defaultContextTokens, profile.maxLlmContextTokens)
+                    llmEngine.loadModel(
+                        modelId = status.spec.id,
+                        modelFile = file,
+                        preferGpu = profile.preferGpuLlm,
+                        enableMtp = (enableMtpOverride ?: settings.enableMtp) && profile.allowMtp,
+                        maxTokens = maxTokens,
+                        enableAudioEncoder = profile.allowLlmAudioEncoder && status.spec.supportsAudioEncoder
+                    ).onSuccess {
+                        settingsRepo.setPreferredLlmModelId(status.spec.id)
+                    }
                 }
-            }
-            ModelCategory.ASR -> {
-                val backend = AsrBackendId.fromWireId(status.spec.id)
-                if (backend == AsrBackendId.GEMMA4_NATIVE_AUDIO) {
-                    if (!profile.allowLlmAudioEncoder) {
-                        Result.failure(
-                            IllegalStateException("Gemma 4 Native Audio encoder is disabled on ${profile.label}. Use Whisper Base or Tiny instead.")
-                        )
+                ModelCategory.ASR -> {
+                    val backend = AsrBackendId.fromWireId(status.spec.id)
+                    if (backend == AsrBackendId.GEMMA4_NATIVE_AUDIO) {
+                        if (!profile.allowLlmAudioEncoder) {
+                            Result.failure(
+                                IllegalStateException("Gemma 4 Native Audio encoder is disabled on ${profile.label}. Use Whisper Base or Tiny instead.")
+                            )
+                        } else {
+                            ensureLlmLoadedLocked(settings = settings, isNightDeepBrief = false, requireAudioEncoder = true)
+                                .map { 0L }
+                                .onSuccess { settingsRepo.setAsrBackendId(backend) }
+                        }
                     } else {
-                        ensureLlmLoadedLocked(settings = settings, isNightDeepBrief = false, requireAudioEncoder = true)
-                            .map { 0L }
-                            .onSuccess { settingsRepo.setAsrBackendId(backend) }
-                    }
-                } else {
-                    asrEngine.preloadBackend(backend).onSuccess {
-                        settingsRepo.setAsrBackendId(backend)
+                        asrEngine.preloadBackend(backend).onSuccess {
+                            settingsRepo.setAsrBackendId(backend)
+                        }
                     }
                 }
-            }
-            ModelCategory.EMBEDDINGS -> {
-                val backend = EmbeddingBackendId.fromWireId(status.spec.id)
-                embeddingEngine.load(backend, file).onSuccess {
-                    settingsRepo.setEmbeddingBackendId(backend)
+                ModelCategory.EMBEDDINGS -> {
+                    val backend = EmbeddingBackendId.fromWireId(status.spec.id)
+                    embeddingEngine.load(backend, file).onSuccess {
+                        settingsRepo.setEmbeddingBackendId(backend)
+                    }
                 }
-            }
-            ModelCategory.SPEAKER -> {
-                if (status.spec.id == SpeakerEmbeddingService.EMBEDDING_MODEL_ID) {
-                    speakerEmbeddingService.preload()
-                } else {
-                    Result.success(0L)
+                ModelCategory.SPEAKER -> {
+                    if (status.spec.id == SpeakerEmbeddingService.EMBEDDING_MODEL_ID) {
+                        speakerEmbeddingService.preload()
+                    } else {
+                        Result.success(0L)
+                    }
                 }
             }
         }
         refreshTelemetry()
         result
+    }
+
+    /**
+     * Unloads a specific model category safely under [residencyMutex] so UI unloads never race loads.
+     */
+    suspend fun unloadSpecificModelSafely(status: LocalModelStatus): Result<Unit> = residencyMutex.withLock {
+        withLoadingModel(
+            modelId = status.spec.id,
+            statusLabel = "Unloading ${status.spec.displayName}…"
+        ) {
+            runCatching {
+                when (status.spec.category) {
+                    ModelCategory.LLM -> {
+                        llmEngine.cancelActiveGeneration()
+                        if (llmEngine.isLoaded()) {
+                            llmEngine.unload()
+                        }
+                    }
+                    ModelCategory.ASR -> asrEngine.unloadStandbyBackends(except = null)
+                    ModelCategory.EMBEDDINGS -> embeddingEngine.unload()
+                    ModelCategory.SPEAKER -> speakerEmbeddingService.unload()
+                }
+                refreshTelemetry()
+                Unit
+            }
+        }
     }
 
     private fun computePathSizeBytes(file: File): Long {
@@ -849,7 +941,12 @@ class DeviceTierManager @Inject constructor(
                 }
             }
         }
-        val res = asrEngine.preloadBackend(targetBackend)
+        val res = withLoadingModel(
+            modelId = targetBackend.wireId,
+            statusLabel = "Loading ${targetBackend.displayName}…"
+        ) {
+            asrEngine.preloadBackend(targetBackend)
+        }
         refreshTelemetry()
         res.map { Unit }
     }
@@ -912,7 +1009,12 @@ class DeviceTierManager @Inject constructor(
                 return@withLock Result.failure(IllegalStateException(runtimeCheck.reason))
             }
         }
-        val res = embeddingEngine.load(resolvedPair.first, resolvedPair.second)
+        val res = withLoadingModel(
+            modelId = resolvedPair.first.wireId,
+            statusLabel = "Loading ${resolvedPair.first.displayName}…"
+        ) {
+            embeddingEngine.load(resolvedPair.first, resolvedPair.second)
+        }
         refreshTelemetry()
         res.map { Unit }
     }
@@ -1099,14 +1201,19 @@ class DeviceTierManager @Inject constructor(
         }
         val ctxTokens = minOf(targetCtx, spec.defaultContextTokens, profile.maxLlmContextTokens)
 
-        return llmEngine.loadModel(
+        return withLoadingModel(
             modelId = spec.id,
-            modelFile = targetFile,
-            preferGpu = profile.preferGpuLlm,
-            enableMtp = settings.enableMtp && profile.allowMtp,
-            maxTokens = ctxTokens,
-            enableAudioEncoder = profile.allowLlmAudioEncoder && (requireAudioEncoder || spec.supportsAudioEncoder)
-        ).map { spec.id }
+            statusLabel = "Loading ${spec.displayName}…"
+        ) {
+            llmEngine.loadModel(
+                modelId = spec.id,
+                modelFile = targetFile,
+                preferGpu = profile.preferGpuLlm,
+                enableMtp = settings.enableMtp && profile.allowMtp,
+                maxTokens = ctxTokens,
+                enableAudioEncoder = profile.allowLlmAudioEncoder && (requireAudioEncoder || spec.supportsAudioEncoder)
+            ).map { spec.id }
+        }
     }
 
     private fun scheduleIdleLlmUnload(delayMs: Long) {
@@ -1122,6 +1229,7 @@ class DeviceTierManager @Inject constructor(
                     }
                 }
                 refreshTelemetry()
+                Unit
             }
         }
     }

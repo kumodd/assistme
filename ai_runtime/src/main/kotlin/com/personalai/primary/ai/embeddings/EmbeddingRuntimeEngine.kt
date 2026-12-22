@@ -19,7 +19,8 @@ class EmbeddingRuntimeEngine(
     private val modelRegistry: LocalModelRegistry,
     private val settingsRepo: PrimarySettingsRepository,
     private val liteRtEmbedder: LiteRtEmbeddingEngine,
-    private val onnxE5Embedder: OnnxMultilingualE5EmbeddingEngine
+    private val onnxE5Embedder: OnnxMultilingualE5EmbeddingEngine,
+    private val allowImplicitAutoLoad: () -> Boolean = { true }
 ) : EmbeddingEngine {
 
     private val mutex = Mutex()
@@ -124,6 +125,7 @@ class EmbeddingRuntimeEngine(
     }
 
     private suspend fun ensureConfiguredBackendReadyIfAvailable() {
+        if (!allowImplicitAutoLoad()) return
         val preferred = settingsRepo.getSettings().embeddingBackendId
         if (preferred == EmbeddingBackendId.LOCAL_HASH_FALLBACK) return
 

@@ -304,11 +304,16 @@ fun SovereignVaultShell(
         LaunchedEffect(uiState.storageNotice, uiState.lastExportedAudio) {
             val notice = uiState.storageNotice ?: return@LaunchedEffect
             val exported = uiState.lastExportedAudio
+            val isImportant = exported != null ||
+                notice.startsWith("Cannot") ||
+                notice.startsWith("Load failed") ||
+                notice.startsWith("Failed")
+            snackbarHostState.currentSnackbarData?.dismiss()
             val result = snackbarHostState.showSnackbar(
                 message = notice,
                 actionLabel = if (exported != null) "Share" else null,
                 withDismissAction = true,
-                duration = if (exported != null) SnackbarDuration.Long else SnackbarDuration.Short
+                duration = if (isImportant) SnackbarDuration.Long else SnackbarDuration.Short
             )
             if (result == SnackbarResult.ActionPerformed && exported != null) {
                 onShareExportedAudio(exported)
@@ -1364,10 +1369,16 @@ private fun SovereignApplianceDashboard(
             val asrDownloaded = downloadedModels.any { it.spec.category == AiModelCategory.ASR }
             val embDownloaded = downloadedModels.any { it.spec.category == AiModelCategory.EMBEDDINGS }
             val speakerDownloaded = downloadedModels.any { it.spec.category == AiModelCategory.SPEAKER }
-            val hasUnloadedCoreModel = (llmDownloaded && !res.llmResident) ||
-                (asrDownloaded && !res.asrResident) ||
-                (embDownloaded && !res.embeddingResident) ||
-                (speakerDownloaded && !res.speakerResident)
+            val isCompact4Gb = res.activeProfile.isLowRamCompact
+            val anyModelLoaded = res.llmResident || res.asrResident || res.embeddingResident || res.speakerResident
+            val hasUnloadedCoreModel = if (isCompact4Gb) {
+                !anyModelLoaded && downloadedModels.isNotEmpty()
+            } else {
+                (llmDownloaded && !res.llmResident) ||
+                    (asrDownloaded && !res.asrResident) ||
+                    (embDownloaded && !res.embeddingResident) ||
+                    (speakerDownloaded && !res.speakerResident)
+            }
 
             VaultSectionCard {
                 Row(
@@ -1381,9 +1392,9 @@ private fun SovereignApplianceDashboard(
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (downloadedModels.isNotEmpty()) {
-                            if (uiState.isLoadingAllModels) {
+                            if (uiState.isLoadingAllModels || uiState.busyModelIds.isNotEmpty()) {
                                 SoftPillButton(
-                                    text = "Loading All…",
+                                    text = if (uiState.isLoadingAllModels) "Loading All…" else "Loading…",
                                     compact = true,
                                     enabled = false,
                                     containerColor = SecondMindColors.CardElevated,
@@ -1392,7 +1403,7 @@ private fun SovereignApplianceDashboard(
                                 )
                             } else if (hasUnloadedCoreModel) {
                                 SoftPillButton(
-                                    text = "Load All",
+                                    text = if (isCompact4Gb) "Load Compact" else "Load All",
                                     icon = Icons.Default.PlayArrow,
                                     compact = true,
                                     containerColor = SecondMindColors.EmeraldPrivacy,
@@ -1400,8 +1411,14 @@ private fun SovereignApplianceDashboard(
                                     onClick = onLoadAllModels
                                 )
                             } else {
+                                val loadedPillLabel = when {
+                                    isCompact4Gb && uiState.primarySettings.autoLoadAllModels -> "4GB Solo · Auto"
+                                    isCompact4Gb -> "4GB Solo · Active"
+                                    uiState.primarySettings.autoLoadAllModels -> "All Loaded · Auto"
+                                    else -> "All Loaded"
+                                }
                                 StatusPill(
-                                    label = if (uiState.primarySettings.autoLoadAllModels) "All Loaded · Auto" else "All Loaded",
+                                    label = loadedPillLabel,
                                     dotColor = SecondMindColors.EmeraldPrivacy,
                                     containerColor = SecondMindColors.EmeraldContainer
                                 )
@@ -1414,6 +1431,26 @@ private fun SovereignApplianceDashboard(
                             contentColor = SecondMindColors.CyanAccent,
                             onClick = onOpenModelManager
                         )
+                    }
+                }
+
+                if (uiState.isLoadingAllModels || uiState.busyModelIds.isNotEmpty() || uiState.loadingStatusText != null) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(2.dp)),
+                            color = SecondMindColors.CyanAccent,
+                            trackColor = SecondMindColors.CardElevated
+                        )
+                        uiState.loadingStatusText?.let { statusText ->
+                            Text(
+                                text = statusText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SecondMindColors.CyanAccent
+                            )
+                        }
                     }
                 }
 
@@ -1433,7 +1470,11 @@ private fun SovereignApplianceDashboard(
                             color = SecondMindColors.PrimaryInk
                         )
                         Text(
-                            "Automatically load & recover models if unloaded",
+                            if (isCompact4Gb) {
+                                "4GB solo mode: keeps 1 compact model loaded at a time"
+                            } else {
+                                "Automatically load & recover models if unloaded"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = SecondMindColors.MutedText
                         )
@@ -1494,7 +1535,7 @@ private fun SovereignApplianceDashboard(
                         val isLoaded = when (model.spec.category) {
                             AiModelCategory.LLM -> res.llmResident && res.activeLlmModelId.equals(model.spec.id, ignoreCase = true)
                             AiModelCategory.ASR -> res.asrResident && res.activeAsrBackend?.wireId.equals(model.spec.id, ignoreCase = true)
-                            AiModelCategory.EMBEDDINGS -> res.embeddingResident && uiState.primarySettings.embeddingBackendId.wireId.equals(model.spec.id, ignoreCase = true)
+                            AiModelCategory.EMBEDDINGS -> res.embeddingResident && res.activeEmbeddingModelId.equals(model.spec.id, ignoreCase = true)
                             AiModelCategory.SPEAKER -> res.speakerResident && model.spec.id == SpeakerEmbeddingService.EMBEDDING_MODEL_ID
                         }
                         val isBusy = model.spec.id in uiState.busyModelIds

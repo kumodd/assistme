@@ -136,4 +136,12 @@ class DeviceTierManagerTest {
             ).first()
         )
     }
+
+    @Test
+    fun `minAutoLoadAvailRamMb uses lower threshold on 4GB compact profile`() {
+        assertEquals(450L, TierPolicyResolver.minAutoLoadAvailRamMb(DeviceTierProfile.LOW_RAM_4GB_COMPACT))
+        assertEquals(900L, TierPolicyResolver.minAutoLoadAvailRamMb(DeviceTierProfile.MODE_B_12GB_VALIDATION))
+        assertEquals(900L, TierPolicyResolver.minAutoLoadAvailRamMb(DeviceTierProfile.MODE_A_16GB_FLAGSHIP))
+        assertEquals(900L, TierPolicyResolver.minAutoLoadAvailRamMb(DeviceTierProfile.MODE_A_24GB_FLAGSHIP))
+    }
 }

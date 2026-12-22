@@ -111,7 +111,7 @@ class MemoryCoordinator @Inject constructor(
         val settings = settingsRepo.getSettings()
         val useLiteRt = settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM &&
             deviceTierManager.ensureLlmReady(isNightDeepBrief = false).isSuccess
-        if (useLiteRt) {
+        if (useLiteRt && !deviceTierManager.snapshot.value.activeProfile.isLowRamCompact) {
             deviceTierManager.ensureEmbeddingReady()
         }
 
@@ -692,10 +692,19 @@ class MemoryCoordinator @Inject constructor(
                         emitActivity("LOADING_MODEL", "Auto-loading $labelId into Vault RAM…", activeModelId = labelId)
                     }
                 }
-                val llmReady = settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM &&
-                    deviceTierManager.ensureLlmReady(isNightDeepBrief = false).isSuccess
+                val llmLoadResult = if (settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM) {
+                    deviceTierManager.ensureLlmReady(isNightDeepBrief = false)
+                } else {
+                    null
+                }
+                val llmReady = llmLoadResult?.isSuccess == true
                 if (!llmReady) {
-                    val errReply = "No local Text AI model is currently loaded or downloaded on your Sovereign Vault. Open Models to load or download a Text model matching your device RAM."
+                    val failureDetail = llmLoadResult?.exceptionOrNull()?.message
+                    val errReply = if (!failureDetail.isNullOrBlank()) {
+                        "Unable to load a local Text AI model: $failureDetail"
+                    } else {
+                        "No local Text AI model is currently loaded or downloaded on your Sovereign Vault. Open Models to load or download a Text model matching your device RAM."
+                    }
                     emitActivity("COMPLETED", "Text model required")
                     _status.value = _status.value.copy(isAnswering = false)
                     return AskAiAnswer(

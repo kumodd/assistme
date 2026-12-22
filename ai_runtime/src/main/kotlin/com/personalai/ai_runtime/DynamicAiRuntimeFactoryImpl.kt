@@ -1,5 +1,7 @@
 package com.personalai.ai_runtime
 
+import android.app.ActivityManager
+import android.content.Context
 import androidx.annotation.Keep
 import com.personalai.primary.ai.asr.AsrRuntimeEngine
 import com.personalai.primary.ai.asr.Gemma4NativeAudioBackend
@@ -32,7 +34,8 @@ class DynamicAiRuntimeFactoryImpl : DynamicAiRuntimeFactory {
             modelRegistry = deps.modelRegistry,
             settingsRepo = deps.settingsRepoSafe(),
             liteRtEmbedder = liteRtEmbedder,
-            onnxE5Embedder = onnxE5Embedder
+            onnxE5Embedder = onnxE5Embedder,
+            allowImplicitAutoLoad = { !llm.isLoaded() || !isCompactLowRamDevice(ctx) }
         )
 
         val maya = MayaTranscribeBackend()
@@ -62,4 +65,11 @@ class DynamicAiRuntimeFactoryImpl : DynamicAiRuntimeFactory {
     }
 
     private fun AiRuntimeDependencies.settingsRepoSafe() = settingsRepository
+
+    private fun isCompactLowRamDevice(ctx: Context): Boolean = runCatching {
+        val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+        val info = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(info)
+        info.totalMem in 1L..6_200_000_000L
+    }.getOrDefault(false)
 }

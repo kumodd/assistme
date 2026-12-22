@@ -9,6 +9,8 @@ import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -78,6 +80,7 @@ import com.personalai.kiosk.dpc.KioskDpcApp
 import com.personalai.kiosk.dpc.policy.KioskPolicyProfile
 import com.personalai.kiosk.dpc.policy.RebootSecurityMode
 import com.personalai.kiosk.dpc.security.AdminAuthResult
+import com.personalai.kiosk.dpc.security.TapSequenceGate
 
 private val SurfaceBg = Color(0xFFF5F6F8)
 private val CardBg = Color.White
@@ -394,6 +397,8 @@ private fun AdminMaintenanceConsole(
     var showAuditLog by remember { mutableStateOf(false) }
     var showProfileConfirm by remember { mutableStateOf<KioskPolicyProfile?>(null) }
     var showUnattendedConfirm by remember { mutableStateOf(false) }
+    var showSuperAdminSettingsDialog by remember { mutableStateOf(false) }
+    val superAdminGate = remember { TapSequenceGate(requiredTaps = 7, windowMs = 4_000L) }
 
     val caps = remember(refreshTick) { app.capabilities.inspect() }
     val sunboPkg = remember(refreshTick) { app.appLauncher.resolveInstalledSunboPackage() }
@@ -585,16 +590,6 @@ private fun AdminMaintenanceConsole(
                         }
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(
-                                onClick = onOpenSystemSettings,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Settings")
-                            }
-                        }
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
                                 onClick = onOpenSystemNetworkSettings,
                                 modifier = Modifier.weight(1f)
                             ) {
@@ -782,9 +777,40 @@ private fun AdminMaintenanceConsole(
                             Text("Audit Log (${auditEntries.size})")
                         }
                     }
+
+                    // Hidden 7-tap entry (within 4 seconds) requiring separate Super Admin PIN to open Android Settings.
+                    Text(
+                        text = "Sunbo Kiosk DPC v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = InkSecondary,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) {
+                                if (superAdminGate.registerTap()) {
+                                    showSuperAdminSettingsDialog = true
+                                }
+                            }
+                            .padding(vertical = 12.dp)
+                    )
                 }
             }
         }
+    }
+
+    if (showSuperAdminSettingsDialog) {
+        SuperAdminSettingsDialog(
+            app = app,
+            onDismiss = { showSuperAdminSettingsDialog = false },
+            onAuthorizedOpenSettings = {
+                showSuperAdminSettingsDialog = false
+                refreshTick++
+                onOpenSystemSettings()
+            }
+        )
     }
 
     showProfileConfirm?.let { target ->
@@ -905,6 +931,193 @@ private fun AdminMaintenanceConsole(
             confirmButton = { TextButton(onClick = { showAuditLog = false }) { Text("Close") } }
         )
     }
+}
+
+@Composable
+private fun SuperAdminSettingsDialog(
+    app: KioskDpcApp,
+    onDismiss: () -> Unit,
+    onAuthorizedOpenSettings: () -> Unit
+) {
+    val isConfigured = remember { app.adminManager.isSuperAdminPinConfigured() }
+    var pin by remember { mutableStateOf("") }
+    var confirmPin by remember { mutableStateOf("") }
+    var recoveryMode by remember { mutableStateOf(false) }
+    var recoveryInput by remember { mutableStateOf("") }
+    var issuedRecoveryCode by remember { mutableStateOf<String?>(null) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                when {
+                    issuedRecoveryCode != null -> "Super Admin Recovery Code"
+                    !isConfigured -> "Set Super Admin PIN"
+                    recoveryMode -> "Reset Super Admin PIN"
+                    else -> "Super Admin Verification"
+                }
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                when {
+                    issuedRecoveryCode != null -> {
+                        Text(
+                            "Save this one-time recovery code offline. It is required to reset the Super Admin PIN.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = InkSecondary
+                        )
+                        Surface(
+                            color = WarnAmberBg,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = issuedRecoveryCode!!,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                color = InkPrimary,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
+                    }
+                    !isConfigured -> {
+                        Text(
+                            "Create a separate 6–16 character Super Admin PIN to protect Android System Settings.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = InkSecondary
+                        )
+                        OutlinedTextField(
+                            value = pin,
+                            onValueChange = { pin = it },
+                            label = { Text("New Super Admin PIN (6–16 chars)") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = confirmPin,
+                            onValueChange = { confirmPin = it },
+                            label = { Text("Confirm PIN") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    recoveryMode -> {
+                        OutlinedTextField(
+                            value = recoveryInput,
+                            onValueChange = { recoveryInput = it },
+                            label = { Text("Super Admin Recovery Code") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = pin,
+                            onValueChange = { pin = it },
+                            label = { Text("New Super Admin PIN (6–16 chars)") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    else -> {
+                        Text(
+                            "Enter Super Admin PIN to unlock Android System Settings.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = InkSecondary
+                        )
+                        OutlinedTextField(
+                            value = pin,
+                            onValueChange = { pin = it },
+                            label = { Text("Super Admin PIN") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        TextButton(onClick = {
+                            recoveryMode = true
+                            errorMsg = null
+                            pin = ""
+                        }) { Text("Forgot PIN") }
+                    }
+                }
+                errorMsg?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = AlertRed)
+                }
+            }
+        },
+        confirmButton = {
+            when {
+                issuedRecoveryCode != null -> {
+                    TextButton(onClick = {
+                        app.diagnosticsManager.recordSafeEvent("SUPER_ADMIN_SETTINGS_OPENED", "initial_setup")
+                        onAuthorizedOpenSettings()
+                    }) { Text("Open Android Settings") }
+                }
+                !isConfigured -> {
+                    TextButton(onClick = {
+                        if (pin != confirmPin) {
+                            errorMsg = "PIN entries do not match."
+                            return@TextButton
+                        }
+                        app.adminManager.setupSuperAdminPin(pin)
+                            .onSuccess { code ->
+                                app.diagnosticsManager.recordSafeEvent("SUPER_ADMIN_PIN_CREATED", "settings_gate")
+                                issuedRecoveryCode = code
+                                pin = ""
+                                confirmPin = ""
+                                errorMsg = null
+                            }
+                            .onFailure { errorMsg = it.message }
+                    }) { Text("Save PIN") }
+                }
+                recoveryMode -> {
+                    TextButton(onClick = {
+                        app.adminManager.resetSuperAdminPinWithRecoveryCode(recoveryInput, pin)
+                            .onSuccess { code ->
+                                app.diagnosticsManager.recordSafeEvent("SUPER_ADMIN_PIN_RESET", "recovery_code")
+                                issuedRecoveryCode = code
+                                recoveryMode = false
+                                recoveryInput = ""
+                                pin = ""
+                                errorMsg = null
+                            }
+                            .onFailure { errorMsg = it.message }
+                    }) { Text("Reset PIN") }
+                }
+                else -> {
+                    TextButton(onClick = {
+                        when (val auth = app.adminManager.verifySuperAdminPin(pin)) {
+                            AdminAuthResult.Success -> {
+                                app.diagnosticsManager.recordSafeEvent("SUPER_ADMIN_SETTINGS_OPENED", "verified")
+                                onAuthorizedOpenSettings()
+                            }
+                            is AdminAuthResult.LockedOut -> {
+                                errorMsg = "Locked out for ${auth.remainingSeconds}s."
+                            }
+                            is AdminAuthResult.Invalid -> {
+                                errorMsg = if (auth.lockoutSeconds > 0L) {
+                                    "Invalid PIN. Locked out for ${auth.lockoutSeconds}s."
+                                } else {
+                                    "Invalid Super Admin PIN (attempt ${auth.failedAttempts})."
+                                }
+                            }
+                            AdminAuthResult.NotConfigured -> errorMsg = "Super Admin PIN is not configured."
+                            AdminAuthResult.StorageLocked -> errorMsg = "Secure storage is locked."
+                        }
+                    }) { Text("Unlock Settings") }
+                }
+            }
+        },
+        dismissButton = {
+            if (issuedRecoveryCode == null) {
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+            }
+        }
+    )
 }
 
 @Composable

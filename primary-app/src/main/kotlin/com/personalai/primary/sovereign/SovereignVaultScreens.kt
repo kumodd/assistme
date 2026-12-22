@@ -297,8 +297,10 @@ fun SovereignVaultShell(
             }
         }
 
-        BackHandler(enabled = selectedTab != TAB_HOME) {
-            selectedTab = TAB_HOME
+        BackHandler(enabled = selectedTab != TAB_HOME || kioskRestrictions.kioskModeEnabled) {
+            if (selectedTab != TAB_HOME) {
+                selectedTab = TAB_HOME
+            }
         }
 
         LaunchedEffect(uiState.storageNotice, uiState.lastExportedAudio) {
@@ -3561,34 +3563,6 @@ private fun SovereignSettingsTab(
                     Spacer(Modifier.width(8.dp))
                     Text("Delete All Local Data (Panic Wipe)", fontWeight = FontWeight.SemiBold)
                 }
-            }
-        }
-
-        if (kioskRestrictions.kioskModeEnabled &&
-            kioskRestrictions.adminMaintenanceEnabled &&
-            KioskPolicyRules.canLaunchExternalIntent(kioskRestrictions)
-        ) {
-            VaultSectionCard {
-                VaultSectionHeader(
-                    "Admin Maintenance Tools",
-                    subtitle = "Visible only during authenticated maintenance with external intents allowed."
-                )
-                SoftPillButton(
-                    text = "Open Android Settings",
-                    compact = true,
-                    containerColor = SecondMindColors.BlueSoftContainer,
-                    contentColor = SecondMindColors.CyanAccent,
-                    onClick = onOpenAndroidSettings,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                SoftPillButton(
-                    text = "Update Kiosk DPC (Browser)",
-                    compact = true,
-                    containerColor = SecondMindColors.CardElevated,
-                    contentColor = SecondMindColors.PrimaryInk,
-                    onClick = onOpenDpcUpdateLink,
-                    modifier = Modifier.fillMaxWidth()
-                )
             }
         }
 

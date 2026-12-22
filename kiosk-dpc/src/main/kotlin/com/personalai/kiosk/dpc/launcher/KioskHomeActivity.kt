@@ -9,6 +9,8 @@ import android.os.UserManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -59,6 +61,7 @@ import com.personalai.kiosk.dpc.device.KioskCapabilitiesSnapshot
 import com.personalai.kiosk.dpc.maintenance.KioskAdminActivity
 import com.personalai.kiosk.dpc.provisioning.EnrollmentStatus
 import com.personalai.kiosk.dpc.recovery.RecoverySnapshot
+import com.personalai.kiosk.dpc.security.TapSequenceGate
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -502,6 +505,7 @@ private fun LaunchingVaultScreen(
     message: String,
     onOpenAdmin: () -> Unit
 ) {
+    val emergencyGate = remember { TapSequenceGate(requiredTaps = 7, windowMs = 4_000L) }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -511,10 +515,19 @@ private fun LaunchingVaultScreen(
     ) {
         CircularProgressIndicator()
         Spacer(Modifier.height(16.dp))
-        Text(message, style = MaterialTheme.typography.bodyMedium, color = Color(0xFF4B5563), textAlign = TextAlign.Center)
-        Spacer(Modifier.height(24.dp))
-        TextButton(onClick = onOpenAdmin) {
-            Text("Admin", color = Color(0xFF6B7280))
-        }
+        Text(
+            text = message,
+            style = MaterialTheme.typography.bodyMedium,
+            color = Color(0xFF4B5563),
+            textAlign = TextAlign.Center,
+            modifier = Modifier.clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) {
+                if (emergencyGate.registerTap()) {
+                    onOpenAdmin()
+                }
+            }
+        )
     }
 }

@@ -105,6 +105,32 @@ class PinRateLimiter(
     fun onSuccess(): State = State(failedAttempts = 0, lockedUntilElapsedMs = 0L)
 }
 
+/**
+ * Pure JVM multi-tap gate (e.g., 7 taps within 4 seconds) for hidden admin/super-admin entries.
+ */
+class TapSequenceGate(
+    private val requiredTaps: Int = 7,
+    private val windowMs: Long = 4_000L
+) {
+    private var tapCount = 0
+    private var windowStartMs = 0L
+
+    fun registerTap(nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (tapCount == 0 || nowMs - windowStartMs > windowMs) {
+            windowStartMs = nowMs
+            tapCount = 1
+        } else {
+            tapCount++
+        }
+        if (tapCount >= requiredTaps) {
+            tapCount = 0
+            windowStartMs = 0L
+            return true
+        }
+        return false
+    }
+}
+
 sealed interface AdminAuthResult {
     data object Success : AdminAuthResult
     data class LockedOut(val remainingSeconds: Long) : AdminAuthResult
@@ -126,8 +152,33 @@ class KioskAdminManager(private val context: Context) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
 
-    fun isPinConfigured(): Boolean = runCatching {
-        prefs.getString(KEY_PIN_BLOB, null) != null
+    private data class CredentialSlot(
+        val pinBlobKey: String,
+        val recoveryBlobKey: String,
+        val failedAttemptsKey: String,
+        val lockedUntilMsKey: String
+    )
+
+    private val adminSlot = CredentialSlot(
+        pinBlobKey = KEY_PIN_BLOB,
+        recoveryBlobKey = KEY_RECOVERY_BLOB,
+        failedAttemptsKey = KEY_FAILED_ATTEMPTS,
+        lockedUntilMsKey = KEY_LOCKED_UNTIL_MS
+    )
+
+    private val superAdminSlot = CredentialSlot(
+        pinBlobKey = KEY_SUPER_PIN_BLOB,
+        recoveryBlobKey = KEY_SUPER_RECOVERY_BLOB,
+        failedAttemptsKey = KEY_SUPER_FAILED_ATTEMPTS,
+        lockedUntilMsKey = KEY_SUPER_LOCKED_UNTIL_MS
+    )
+
+    fun isPinConfigured(): Boolean = isSlotConfigured(adminSlot)
+
+    fun isSuperAdminPinConfigured(): Boolean = isSlotConfigured(superAdminSlot)
+
+    private fun isSlotConfigured(slot: CredentialSlot): Boolean = runCatching {
+        prefs.getString(slot.pinBlobKey, null) != null
     }.getOrDefault(false)
 
     /**
@@ -135,18 +186,31 @@ class KioskAdminManager(private val context: Context) {
      * Stored recovery code is PBKDF2-hashed and Keystore-wrapped, never stored in plaintext.
      */
     fun setupInitialPin(pin: String): Result<String> {
-        if (isPinConfigured()) {
+        if (isSlotConfigured(adminSlot)) {
             return Result.failure(IllegalStateException("Admin PIN is already configured. Use change or recovery flow."))
         }
-        return writeNewCredentials(pin)
+        return writeCredentialsForSlot(adminSlot, pin)
     }
 
-    fun verifyPin(pin: String, nowMs: Long = System.currentTimeMillis()): AdminAuthResult {
-        val encryptedBlob = runCatching { prefs.getString(KEY_PIN_BLOB, null) }
+    fun setupSuperAdminPin(pin: String): Result<String> {
+        if (isSlotConfigured(superAdminSlot)) {
+            return Result.failure(IllegalStateException("Super Admin PIN is already configured. Use recovery flow to reset."))
+        }
+        return writeCredentialsForSlot(superAdminSlot, pin)
+    }
+
+    fun verifyPin(pin: String, nowMs: Long = System.currentTimeMillis()): AdminAuthResult =
+        verifyPinForSlot(adminSlot, pin, nowMs)
+
+    fun verifySuperAdminPin(pin: String, nowMs: Long = System.currentTimeMillis()): AdminAuthResult =
+        verifyPinForSlot(superAdminSlot, pin, nowMs)
+
+    private fun verifyPinForSlot(slot: CredentialSlot, pin: String, nowMs: Long): AdminAuthResult {
+        val encryptedBlob = runCatching { prefs.getString(slot.pinBlobKey, null) }
             .getOrElse { return AdminAuthResult.StorageLocked }
             ?: return AdminAuthResult.NotConfigured
 
-        val limiterState = readLimiterState()
+        val limiterState = readLimiterState(slot)
         val remainingMs = rateLimiter.remainingLockoutMs(limiterState, nowMs)
         if (remainingMs > 0L) {
             return AdminAuthResult.LockedOut(remainingSeconds = (remainingMs + 999L) / 1_000L)
@@ -157,11 +221,11 @@ class KioskAdminManager(private val context: Context) {
             lockoutSeconds = 0L
         )
         return if (PinHasher.verifySecret(pin, record)) {
-            writeLimiterState(rateLimiter.onSuccess())
+            writeLimiterState(slot, rateLimiter.onSuccess())
             AdminAuthResult.Success
         } else {
             val updated = rateLimiter.onFailure(limiterState, nowMs)
-            writeLimiterState(updated)
+            writeLimiterState(slot, updated)
             val lockSec = (rateLimiter.remainingLockoutMs(updated, nowMs) + 999L) / 1_000L
             AdminAuthResult.Invalid(failedAttempts = updated.failedAttempts, lockoutSeconds = lockSec)
         }
@@ -173,15 +237,21 @@ class KioskAdminManager(private val context: Context) {
             is AdminAuthResult.LockedOut -> return Result.failure(IllegalStateException("Locked out for ${auth.remainingSeconds}s."))
             else -> return Result.failure(IllegalArgumentException("Current PIN is incorrect."))
         }
-        return writeNewCredentials(newPin)
+        return writeCredentialsForSlot(adminSlot, newPin)
     }
 
-    fun resetPinWithRecoveryCode(recoveryCode: String, newPin: String): Result<String> {
+    fun resetPinWithRecoveryCode(recoveryCode: String, newPin: String): Result<String> =
+        resetSlotWithRecoveryCode(adminSlot, recoveryCode, newPin)
+
+    fun resetSuperAdminPinWithRecoveryCode(recoveryCode: String, newPin: String): Result<String> =
+        resetSlotWithRecoveryCode(superAdminSlot, recoveryCode, newPin)
+
+    private fun resetSlotWithRecoveryCode(slot: CredentialSlot, recoveryCode: String, newPin: String): Result<String> {
         val normalized = recoveryCode.trim().uppercase()
-        val encryptedRecovery = runCatching { prefs.getString(KEY_RECOVERY_BLOB, null) }.getOrNull()
+        val encryptedRecovery = runCatching { prefs.getString(slot.recoveryBlobKey, null) }.getOrNull()
             ?: return Result.failure(IllegalStateException("No recovery code is stored."))
 
-        val limiterState = readLimiterState()
+        val limiterState = readLimiterState(slot)
         val nowMs = System.currentTimeMillis()
         val remainingMs = rateLimiter.remainingLockoutMs(limiterState, nowMs)
         if (remainingMs > 0L) {
@@ -191,20 +261,26 @@ class KioskAdminManager(private val context: Context) {
         val recoveryRecord = decryptRecord(encryptedRecovery)
             ?: return Result.failure(IllegalStateException("Recovery credential unreadable."))
         if (!PinHasher.verifySecret(normalized, recoveryRecord)) {
-            writeLimiterState(rateLimiter.onFailure(limiterState, nowMs))
+            writeLimiterState(slot, rateLimiter.onFailure(limiterState, nowMs))
             return Result.failure(IllegalArgumentException("Invalid recovery code."))
         }
-        return writeNewCredentials(newPin)
+        return writeCredentialsForSlot(slot, newPin)
     }
 
-    fun getLockoutRemainingSeconds(nowMs: Long = System.currentTimeMillis()): Long {
+    fun getLockoutRemainingSeconds(nowMs: Long = System.currentTimeMillis()): Long =
+        getSlotLockoutRemainingSeconds(adminSlot, nowMs)
+
+    fun getSuperAdminLockoutRemainingSeconds(nowMs: Long = System.currentTimeMillis()): Long =
+        getSlotLockoutRemainingSeconds(superAdminSlot, nowMs)
+
+    private fun getSlotLockoutRemainingSeconds(slot: CredentialSlot, nowMs: Long): Long {
         val ms = runCatching {
-            rateLimiter.remainingLockoutMs(readLimiterState(), nowMs)
+            rateLimiter.remainingLockoutMs(readLimiterState(slot), nowMs)
         }.getOrDefault(0L)
         return (ms + 999L) / 1_000L
     }
 
-    private fun writeNewCredentials(pin: String): Result<String> {
+    private fun writeCredentialsForSlot(slot: CredentialSlot, pin: String): Result<String> {
         PinHasher.validatePinFormat(pin).onFailure { return Result.failure(it) }
         return runCatching {
             val pinRecord = PinHasher.hashSecret(pin)
@@ -215,24 +291,24 @@ class KioskAdminManager(private val context: Context) {
             val encRecovery = encryptRecord(recoveryRecord)
 
             prefs.edit()
-                .putString(KEY_PIN_BLOB, encPin)
-                .putString(KEY_RECOVERY_BLOB, encRecovery)
-                .putInt(KEY_FAILED_ATTEMPTS, 0)
-                .putLong(KEY_LOCKED_UNTIL_MS, 0L)
+                .putString(slot.pinBlobKey, encPin)
+                .putString(slot.recoveryBlobKey, encRecovery)
+                .putInt(slot.failedAttemptsKey, 0)
+                .putLong(slot.lockedUntilMsKey, 0L)
                 .apply()
             recoveryCode
         }
     }
 
-    private fun readLimiterState(): PinRateLimiter.State = PinRateLimiter.State(
-        failedAttempts = prefs.getInt(KEY_FAILED_ATTEMPTS, 0),
-        lockedUntilElapsedMs = prefs.getLong(KEY_LOCKED_UNTIL_MS, 0L)
+    private fun readLimiterState(slot: CredentialSlot): PinRateLimiter.State = PinRateLimiter.State(
+        failedAttempts = prefs.getInt(slot.failedAttemptsKey, 0),
+        lockedUntilElapsedMs = prefs.getLong(slot.lockedUntilMsKey, 0L)
     )
 
-    private fun writeLimiterState(state: PinRateLimiter.State) {
+    private fun writeLimiterState(slot: CredentialSlot, state: PinRateLimiter.State) {
         prefs.edit()
-            .putInt(KEY_FAILED_ATTEMPTS, state.failedAttempts)
-            .putLong(KEY_LOCKED_UNTIL_MS, state.lockedUntilElapsedMs)
+            .putInt(slot.failedAttemptsKey, state.failedAttempts)
+            .putLong(slot.lockedUntilMsKey, state.lockedUntilElapsedMs)
             .apply()
     }
 
@@ -288,6 +364,10 @@ class KioskAdminManager(private val context: Context) {
         private const val KEY_RECOVERY_BLOB = "recovery_record_enc"
         private const val KEY_FAILED_ATTEMPTS = "failed_attempts"
         private const val KEY_LOCKED_UNTIL_MS = "locked_until_ms"
+        private const val KEY_SUPER_PIN_BLOB = "super_pin_record_enc"
+        private const val KEY_SUPER_RECOVERY_BLOB = "super_recovery_record_enc"
+        private const val KEY_SUPER_FAILED_ATTEMPTS = "super_failed_attempts"
+        private const val KEY_SUPER_LOCKED_UNTIL_MS = "super_locked_until_ms"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEYSTORE_ALIAS = "sunbo_kiosk_admin_master_key"
         private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"

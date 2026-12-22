@@ -3,6 +3,7 @@ package com.personalai.kiosk.dpc
 import com.personalai.kiosk.dpc.diagnostics.KioskDiagnosticsManager
 import com.personalai.kiosk.dpc.security.PinHasher
 import com.personalai.kiosk.dpc.security.PinRateLimiter
+import com.personalai.kiosk.dpc.security.TapSequenceGate
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -63,5 +64,22 @@ class KioskAdminSecurityTest {
         assertFalse(redacted.contains("123456"))
         assertFalse(redacted.contains("abc999"))
         assertFalse(redacted.contains("deadbeef"))
+    }
+
+    @Test
+    fun tapSequenceGateTriggersOnSeventhTapAndResetsAfterWindow() {
+        val gate = TapSequenceGate(requiredTaps = 7, windowMs = 4_000L)
+        repeat(6) { idx ->
+            assertFalse(gate.registerTap(nowMs = 1_000L + idx * 400L))
+        }
+        assertTrue(gate.registerTap(nowMs = 3_800L))
+        // Resets immediately after firing
+        assertFalse(gate.registerTap(nowMs = 3_900L))
+
+        // Window expiration resets sequence count
+        repeat(5) { idx ->
+            assertFalse(gate.registerTap(nowMs = 10_000L + idx * 200L))
+        }
+        assertFalse(gate.registerTap(nowMs = 15_500L))
     }
 }

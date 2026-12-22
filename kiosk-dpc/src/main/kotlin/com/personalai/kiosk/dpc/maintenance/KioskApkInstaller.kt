@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.PersistableBundle
 import android.util.Log
+import com.personalai.kiosk.dpc.BuildConfig
 import com.personalai.kiosk.dpc.KioskDpcApp
 import com.personalai.kiosk.dpc.device.KioskDeviceCapabilities
 import kotlinx.coroutines.CoroutineScope
@@ -380,10 +381,18 @@ class KioskApkInstaller(private val context: Context) {
         const val EXTRA_KEY_DPC_APK_URL = "kiosk_dpc_apk_url"
         const val EXTRA_KEY_DPC_APK_SHA256 = "kiosk_dpc_apk_sha256"
 
-        const val DEFAULT_SUNBO_APK_URL =
-            "https://github.com/kumodd/assistme/releases/download/sunbo-vault-latest/primary-app-debug.apk"
-        const val DEFAULT_DPC_APK_URL =
-            "https://github.com/kumodd/assistme/releases/download/kiosk-dpc-v1.0.0-debug/kiosk-dpc-debug.apk"
+        val DEFAULT_SUNBO_APK_URL: String
+            get() = if (BuildConfig.DEBUG) {
+                "https://github.com/kumodd/assistme/releases/download/sunbo-vault-latest/primary-app-debug.apk"
+            } else {
+                "https://github.com/kumodd/assistme/releases/download/sunbo-vault-latest/primary-app-release.apk"
+            }
+        val DEFAULT_DPC_APK_URL: String
+            get() = if (BuildConfig.DEBUG) {
+                "https://github.com/kumodd/assistme/releases/download/kiosk-dpc-v1.0.0-debug/kiosk-dpc-debug.apk"
+            } else {
+                "https://github.com/kumodd/assistme/releases/download/kiosk-dpc-v1.0.0-release/kiosk-dpc-release.apk"
+            }
     }
 }
 

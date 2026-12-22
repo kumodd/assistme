@@ -3,6 +3,7 @@ package com.personalai.kiosk.dpc.provisioning
 import android.content.Context
 import com.personalai.kiosk.dpc.admin.KioskDeviceAdminReceiver
 import com.personalai.kiosk.dpc.launcher.KioskAppLauncher
+import com.personalai.kiosk.dpc.maintenance.KioskApkInstaller
 import com.personalai.kiosk.dpc.policy.KioskPolicyManager
 import com.personalai.kiosk.dpc.recovery.KioskRecoveryManager
 import com.personalai.kiosk.dpc.security.KioskAdminManager
@@ -54,9 +55,9 @@ class KioskProvisioningManager(
      * Replace `downloadUrl` and `signatureChecksumBase64Url` with your hosted signed DPC APK metadata.
      */
     fun buildQrProvisioningJson(
-        downloadUrl: String = "https://github.com/kumodd/assistme/releases/download/kiosk-dpc-v1.0.0-debug/kiosk-dpc-debug.apk",
+        downloadUrl: String = KioskApkInstaller.DEFAULT_DPC_APK_URL,
         signatureChecksumBase64Url: String = "REPLACE_WITH_URL_SAFE_SHA256_SIGNATURE_CHECKSUM",
-        sunboApkUrl: String = "https://github.com/kumodd/assistme/releases/download/sunbo-vault-latest/primary-app-debug.apk",
+        sunboApkUrl: String = KioskApkInstaller.DEFAULT_SUNBO_APK_URL,
         leaveAllSystemAppsEnabled: Boolean = true
     ): String {
         val component = KioskDeviceAdminReceiver.componentName(context).flattenToShortString()

@@ -9,6 +9,9 @@
 -keep public class com.personalai.kiosk.dpc.recovery.KioskBootManager
 -keep public class com.personalai.kiosk.dpc.launcher.KioskHomeActivity
 -keep public class com.personalai.kiosk.dpc.maintenance.KioskAdminActivity
+-keep public class com.personalai.kiosk.dpc.provisioning.GetProvisioningModeActivity
+-keep public class com.personalai.kiosk.dpc.provisioning.PolicyComplianceActivity
+-keep public class com.personalai.kiosk.dpc.maintenance.KioskInstallResultReceiver
 
 # Keep kotlinx.serialization models.
 -keepattributes *Annotation*, InnerClasses

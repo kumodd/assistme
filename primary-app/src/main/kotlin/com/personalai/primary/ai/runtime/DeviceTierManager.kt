@@ -67,10 +67,10 @@ enum class DeviceTierProfile(
     val allowLlmAudioEncoder: Boolean = true
 ) {
     LOW_RAM_4GB_COMPACT(
-        label = "Compact • 4GB RAM (Solo CPU Models)",
+        label = "Compact • 4GB RAM (CPU · 1 Per Type)",
         isModeA = false,
-        softPssBudgetMb = 850,
-        hardPssLimitMb = 1_150,
+        softPssBudgetMb = 1_100,
+        hardPssLimitMb = 1_450,
         keepLlmResident = false,
         keepEmbeddingResident = false,
         allowsTrueSimultaneousGpuLlmAndCpuAsr = false,
@@ -205,13 +205,25 @@ object TierPolicyResolver {
         val fileMb = if (modelSizeBytes <= 0L) 1L else (modelSizeBytes / (1024L * 1024L)).coerceAtLeast(1L)
         val estimatedMb = when (category) {
             ModelCategory.LLM -> if (profile.isLowRamCompact) {
-                (fileMb * 1.45 + 160).toLong()
+                (fileMb * 1.35 + 120).toLong()
             } else {
                 (fileMb * 1.55 + 250).toLong()
             }
-            ModelCategory.ASR -> (fileMb * 1.4 + 90).toLong()
-            ModelCategory.EMBEDDINGS -> (fileMb * 1.35 + 100).toLong()
-            ModelCategory.SPEAKER -> (fileMb * 1.3 + 40).toLong()
+            ModelCategory.ASR -> if (profile.isLowRamCompact) {
+                (fileMb * 1.3 + 60).toLong()
+            } else {
+                (fileMb * 1.4 + 90).toLong()
+            }
+            ModelCategory.EMBEDDINGS -> if (profile.isLowRamCompact) {
+                (fileMb * 1.25 + 60).toLong()
+            } else {
+                (fileMb * 1.35 + 100).toLong()
+            }
+            ModelCategory.SPEAKER -> if (profile.isLowRamCompact) {
+                (fileMb * 1.2 + 30).toLong()
+            } else {
+                (fileMb * 1.3 + 40).toLong()
+            }
         }
         if (fileMb > profile.maxSingleModelFileMb) {
             return ModelMemoryCheck(
@@ -222,7 +234,7 @@ object TierPolicyResolver {
         }
         if (totalMemBytes > 0L && availMemBytes > 0L) {
             val availMb = availMemBytes / (1024L * 1024L)
-            val headroomMb = if (profile.isLowRamCompact) 220L else 350L
+            val headroomMb = if (profile.isLowRamCompact) 150L else 350L
             if (availMb - headroomMb < estimatedMb) {
                 return ModelMemoryCheck(
                     allowed = false,
@@ -377,36 +389,28 @@ class DeviceTierManager @Inject constructor(
         settings: PrimaryAppSettings,
         snap: RuntimeResidencySnapshot
     ): Boolean {
-        if (snap.activeProfile.isLowRamCompact) {
-            if (snap.llmResident || snap.asrResident || snap.embeddingResident || snap.speakerResident) {
-                return false
-            }
-            val compactLlmAvailable = TierPolicyResolver.preferredLlmModelOrder(snap.activeProfile, settings, false).any {
-                val st = modelRegistry.getStatus(it) ?: return@any false
-                val file = st.resolvedFile ?: return@any false
-                val sizeMb = ((st.sizeBytes.takeIf { b -> b > 0L } ?: computePathSizeBytes(file)) / (1024L * 1024L)).coerceAtLeast(1L)
-                st.isPresent && sizeMb <= snap.activeProfile.maxSingleModelFileMb
-            } && !isInBackoff("LLM")
-
-            val compactAsrAvailable = hasInstalledCompactLocalAsr(settings, snap.activeProfile.maxSingleModelFileMb) &&
-                !isInBackoff("ASR")
-
-            return compactLlmAvailable || compactAsrAvailable
-        }
+        val compact = snap.activeProfile.isLowRamCompact
+        val maxFileMb = snap.activeProfile.maxSingleModelFileMb
 
         val llmMissingLoad = !llmEngine.isLoaded() &&
             TierPolicyResolver.preferredLlmModelOrder(snap.activeProfile, settings, false).any {
-                modelRegistry.getStatus(it)?.let { st -> st.isPresent && st.resolvedFile != null } == true
+                val st = modelRegistry.getStatus(it) ?: return@any false
+                val file = st.resolvedFile ?: return@any false
+                if (!st.isPresent) return@any false
+                if (!compact) true else {
+                    val sizeMb = ((st.sizeBytes.takeIf { b -> b > 0L } ?: computePathSizeBytes(file)) / (1024L * 1024L)).coerceAtLeast(1L)
+                    sizeMb <= maxFileMb
+                }
             } &&
             !isInBackoff("LLM")
 
         val asrMissingLoad = !asrEngine.activeBackendLoaded() &&
-            hasInstalledLocalAsr(settings) &&
+            (if (compact) hasInstalledCompactLocalAsr(settings, maxFileMb) else hasInstalledLocalAsr(settings)) &&
             !isInBackoff("ASR")
 
         val embMissingLoad = settings.embeddingBackendId != EmbeddingBackendId.LOCAL_HASH_FALLBACK &&
             !(embeddingEngine.isLoaded() && embeddingEngine.activeBackendId != EmbeddingBackendId.LOCAL_HASH_FALLBACK) &&
-            hasInstalledNeuralEmbedding() &&
+            (if (compact) hasInstalledCompactNeuralEmbedding(maxFileMb) else hasInstalledNeuralEmbedding()) &&
             !isInBackoff("EMBEDDINGS")
 
         val speakerMissingLoad = !speakerEmbeddingService.isLoaded() &&
@@ -414,6 +418,15 @@ class DeviceTierManager @Inject constructor(
             !isInBackoff("SPEAKER")
 
         return llmMissingLoad || asrMissingLoad || embMissingLoad || speakerMissingLoad
+    }
+
+    private fun hasInstalledCompactNeuralEmbedding(maxFileMb: Int): Boolean = listOf(
+        EmbeddingBackendId.MULTILINGUAL_E5_SMALL,
+        EmbeddingBackendId.EMBEDDING_GEMMA_2
+    ).any { backend ->
+        val f = modelRegistry.resolveModelFile(backend.wireId) ?: return@any false
+        val sizeMb = (computePathSizeBytes(f) / (1024L * 1024L)).coerceAtLeast(1L)
+        sizeMb <= maxFileMb
     }
 
     private fun hasInstalledCompactLocalAsr(settings: PrimaryAppSettings, maxFileMb: Int): Boolean {
@@ -519,54 +532,18 @@ class DeviceTierManager @Inject constructor(
 
             Log.i(TAG, "ensureAllInstalledModelsLoaded(reason=$reason, auto=$isAutomatic, availRam=${availMemMb}MB, profile=${profile.name})")
 
-            if (profile.isLowRamCompact) {
-                val anyLoaded = llmEngine.isLoaded() ||
-                    asrEngine.activeBackendLoaded() ||
-                    (embeddingEngine.isLoaded() && embeddingEngine.activeBackendId != EmbeddingBackendId.LOCAL_HASH_FALLBACK) ||
-                    speakerEmbeddingService.isLoaded()
-                if (anyLoaded) {
-                    alreadyLoadedCount++
-                } else {
-                    val hasCompactLlm = TierPolicyResolver.preferredLlmModelOrder(profile, settings, false).any {
-                        val st = modelRegistry.getStatus(it) ?: return@any false
-                        val sizeMb = (st.sizeBytes / (1024L * 1024L)).coerceAtLeast(1L)
-                        st.isPresent && st.resolvedFile != null && sizeMb <= profile.maxSingleModelFileMb
-                    }
-                    if (hasCompactLlm && (!isAutomatic || !isInBackoff("LLM"))) {
-                        ensureLlmReady(isNightDeepBrief = false)
-                            .onSuccess {
-                                loadedCount++
-                                clearCategoryBackoff("LLM")
-                            }
-                            .onFailure { err ->
-                                recordCategoryFailure("LLM")
-                                failedMessages.add("Text LLM: ${err.message ?: "load failed"}")
-                                Log.w(TAG, "Compact auto-load LLM failed: ${err.message}")
-                            }
-                    } else if (hasInstalledCompactLocalAsr(settings, profile.maxSingleModelFileMb) && (!isAutomatic || !isInBackoff("ASR"))) {
-                        ensureAsrResident()
-                            .onSuccess {
-                                loadedCount++
-                                clearCategoryBackoff("ASR")
-                            }
-                            .onFailure { err ->
-                                recordCategoryFailure("ASR")
-                                failedMessages.add("Speech ASR: ${err.message ?: "load failed"}")
-                                Log.w(TAG, "Compact auto-load ASR failed: ${err.message}")
-                            }
-                    }
-                }
-                refreshTelemetry()
-                return LoadAllModelsResult(
-                    loadedCount = loadedCount,
-                    alreadyLoadedCount = alreadyLoadedCount,
-                    failedMessages = failedMessages
-                )
-            }
+            val compact = profile.isLowRamCompact
+            val maxFileMb = profile.maxSingleModelFileMb
 
             // 1. Text LLM first
             val hasInstalledLlm = TierPolicyResolver.preferredLlmModelOrder(profile, settings, false).any {
-                modelRegistry.getStatus(it)?.let { st -> st.isPresent && st.resolvedFile != null } == true
+                val st = modelRegistry.getStatus(it) ?: return@any false
+                val file = st.resolvedFile ?: return@any false
+                if (!st.isPresent) return@any false
+                if (!compact) true else {
+                    val sizeMb = ((st.sizeBytes.takeIf { b -> b > 0L } ?: computePathSizeBytes(file)) / (1024L * 1024L)).coerceAtLeast(1L)
+                    sizeMb <= maxFileMb
+                }
             }
             if (llmEngine.isLoaded()) {
                 alreadyLoadedCount++
@@ -585,10 +562,15 @@ class DeviceTierManager @Inject constructor(
             }
 
             // 2. Speech ASR
+            val hasInstalledAsr = if (compact) {
+                hasInstalledCompactLocalAsr(settings, maxFileMb)
+            } else {
+                hasInstalledLocalAsr(settings)
+            }
             if (asrEngine.activeBackendLoaded()) {
                 alreadyLoadedCount++
                 clearCategoryBackoff("ASR")
-            } else if (hasInstalledLocalAsr(settings) && (!isAutomatic || !isInBackoff("ASR"))) {
+            } else if (hasInstalledAsr && (!isAutomatic || !isInBackoff("ASR"))) {
                 ensureAsrResident()
                     .onSuccess {
                         loadedCount++
@@ -603,12 +585,17 @@ class DeviceTierManager @Inject constructor(
 
             // 3. Search Embeddings
             val embResident = embeddingEngine.isLoaded() && embeddingEngine.activeBackendId != EmbeddingBackendId.LOCAL_HASH_FALLBACK
+            val hasInstalledEmb = if (compact) {
+                hasInstalledCompactNeuralEmbedding(maxFileMb)
+            } else {
+                hasInstalledNeuralEmbedding()
+            }
             if (embResident) {
                 alreadyLoadedCount++
                 clearCategoryBackoff("EMBEDDINGS")
             } else if (
                 settings.embeddingBackendId != EmbeddingBackendId.LOCAL_HASH_FALLBACK &&
-                hasInstalledNeuralEmbedding() &&
+                hasInstalledEmb &&
                 (!isAutomatic || !isInBackoff("EMBEDDINGS"))
             ) {
                 ensureEmbeddingReady()
@@ -744,11 +731,6 @@ class DeviceTierManager @Inject constructor(
             return@withLock Result.failure(IllegalStateException(staticCheck.reason))
         }
 
-        if (profile.isLowRamCompact) {
-            unloadOtherCategoriesLocked(keep = status.spec.category)
-            memInfo = readActivityMemoryInfo()
-        }
-
         val runtimeCheck = TierPolicyResolver.checkModelFitsMemory(
             profile = profile,
             modelSizeBytes = modelSizeBytes,
@@ -848,42 +830,42 @@ class DeviceTierManager @Inject constructor(
         return file.walkTopDown().filter { it.isFile }.sumOf { it.length() }
     }
 
-    private suspend fun unloadOtherCategoriesLocked(keep: ModelCategory?) {
-        var unloadedAny = false
-        if (keep != ModelCategory.LLM && llmEngine.isLoaded()) {
-            llmEngine.cancelActiveGeneration()
-            llmEngine.unload()
-            unloadedAny = true
-        }
-        if (keep != ModelCategory.ASR && asrEngine.activeBackendLoaded()) {
-            asrEngine.unloadStandbyBackends(except = null)
-            unloadedAny = true
-        }
-        if (keep != ModelCategory.EMBEDDINGS &&
-            embeddingEngine.activeBackendId != EmbeddingBackendId.LOCAL_HASH_FALLBACK
-        ) {
-            embeddingEngine.unload()
-            unloadedAny = true
-        }
-        if (keep != ModelCategory.SPEAKER && speakerEmbeddingService.isLoaded()) {
-            speakerEmbeddingService.unload()
-            unloadedAny = true
-        }
-        if (unloadedAny) {
-            System.gc()
-        }
-    }
-
     suspend fun ensureAsrResident(): Result<Unit> = residencyMutex.withLock {
         val settings = settingsRepo.getSettings()
-        var memInfo = readActivityMemoryInfo()
+        val memInfo = readActivityMemoryInfo()
         val profile = TierPolicyResolver.resolveProfile(memInfo.totalMem, settings.deviceTierOverride)
         if (!profile.allowModelInference) {
             return@withLock Result.failure(
                 IllegalStateException("${profile.label} — local AI models are disabled to preserve stability.")
             )
         }
-        val targetBackend = if (settings.asrBackendId == AsrBackendId.ANDROID_ON_DEVICE_FALLBACK ||
+        val targetBackend = if (profile.isLowRamCompact) {
+            val preferred = settings.asrBackendId
+            val preferredFits = preferred == AsrBackendId.ANDROID_ON_DEVICE_FALLBACK ||
+                (preferred != AsrBackendId.GEMMA4_NATIVE_AUDIO &&
+                    modelRegistry.resolveModelFile(preferred.wireId)?.let { f ->
+                        val sizeMb = (computePathSizeBytes(f) / (1024L * 1024L)).coerceAtLeast(1L)
+                        sizeMb <= profile.maxSingleModelFileMb
+                    } == true)
+            if (preferredFits) {
+                preferred
+            } else {
+                val compactCandidate = AsrBackendId.LOCAL_PRIORITY_ORDER
+                    .filterNot { it == AsrBackendId.GEMMA4_NATIVE_AUDIO }
+                    .firstOrNull { backend ->
+                        val f = modelRegistry.resolveModelFile(backend.wireId) ?: return@firstOrNull false
+                        val sizeMb = (computePathSizeBytes(f) / (1024L * 1024L)).coerceAtLeast(1L)
+                        sizeMb <= profile.maxSingleModelFileMb
+                    }
+                    ?: return@withLock Result.failure(
+                        IllegalStateException(
+                            "No compact local ASR model (≤${profile.maxSingleModelFileMb} MB) installed. Download Whisper Small/Base/Tiny from Models → ASR."
+                        )
+                    )
+                settingsRepo.setAsrBackendId(compactCandidate)
+                compactCandidate
+            }
+        } else if (settings.asrBackendId == AsrBackendId.ANDROID_ON_DEVICE_FALLBACK ||
             modelRegistry.resolveModelFile(settings.asrBackendId.wireId) != null
         ) {
             settings.asrBackendId
@@ -915,19 +897,6 @@ class DeviceTierManager @Inject constructor(
             val modelFile = modelRegistry.resolveModelFile(targetBackend.wireId)
             if (modelFile != null) {
                 val sizeBytes = computePathSizeBytes(modelFile)
-                val staticCheck = TierPolicyResolver.checkModelFitsMemory(
-                    profile = profile,
-                    modelSizeBytes = sizeBytes,
-                    category = ModelCategory.ASR,
-                    availMemBytes = 0L,
-                    totalMemBytes = 0L,
-                    displayName = targetBackend.displayName
-                )
-                if (!staticCheck.allowed) {
-                    return@withLock Result.failure(IllegalStateException(staticCheck.reason))
-                }
-                unloadOtherCategoriesLocked(keep = ModelCategory.ASR)
-                memInfo = readActivityMemoryInfo()
                 val runtimeCheck = TierPolicyResolver.checkModelFitsMemory(
                     profile = profile,
                     modelSizeBytes = sizeBytes,
@@ -968,35 +937,38 @@ class DeviceTierManager @Inject constructor(
         if (preferred == EmbeddingBackendId.LOCAL_HASH_FALLBACK) {
             return@withLock Result.success(Unit)
         }
-        val resolvedPair = if (modelRegistry.resolveModelFile(preferred.wireId) != null) {
-            preferred to modelRegistry.resolveModelFile(preferred.wireId)!!
+        val memInfo = readActivityMemoryInfo()
+        val profile = TierPolicyResolver.resolveProfile(memInfo.totalMem, settings.deviceTierOverride)
+        val candidateOrder = if (profile.isLowRamCompact) {
+            listOf(
+                EmbeddingBackendId.MULTILINGUAL_E5_SMALL,
+                EmbeddingBackendId.EMBEDDING_GEMMA_2
+            )
         } else {
-            val fallback = listOf(
+            listOf(
                 EmbeddingBackendId.EMBEDDING_GEMMA_2,
                 EmbeddingBackendId.MULTILINGUAL_E5_SMALL
-            ).firstNotNullOfOrNull { candidate ->
-                modelRegistry.resolveModelFile(candidate.wireId)?.let { candidate to it }
-            } ?: return@withLock Result.success(Unit) // Clean hash fallback if no embedding model installed
+            )
+        }
+        val preferredFile = modelRegistry.resolveModelFile(preferred.wireId)
+        val preferredFits = preferredFile != null && (!profile.isLowRamCompact ||
+            (computePathSizeBytes(preferredFile) / (1024L * 1024L)).coerceAtLeast(1L) <= profile.maxSingleModelFileMb)
+        val resolvedPair = if (preferredFits) {
+            preferred to preferredFile!!
+        } else {
+            val fallback = candidateOrder.firstNotNullOfOrNull { candidate ->
+                val f = modelRegistry.resolveModelFile(candidate.wireId) ?: return@firstNotNullOfOrNull null
+                if (profile.isLowRamCompact) {
+                    val sizeMb = (computePathSizeBytes(f) / (1024L * 1024L)).coerceAtLeast(1L)
+                    if (sizeMb > profile.maxSingleModelFileMb) return@firstNotNullOfOrNull null
+                }
+                candidate to f
+            } ?: return@withLock Result.success(Unit) // Clean hash fallback if no compatible embedding model installed
             settingsRepo.setEmbeddingBackendId(fallback.first)
             fallback
         }
-        var memInfo = readActivityMemoryInfo()
-        val profile = TierPolicyResolver.resolveProfile(memInfo.totalMem, settings.deviceTierOverride)
         if (profile.isLowRamCompact) {
             val sizeBytes = computePathSizeBytes(resolvedPair.second)
-            val staticCheck = TierPolicyResolver.checkModelFitsMemory(
-                profile = profile,
-                modelSizeBytes = sizeBytes,
-                category = ModelCategory.EMBEDDINGS,
-                availMemBytes = 0L,
-                totalMemBytes = 0L,
-                displayName = resolvedPair.first.displayName
-            )
-            if (!staticCheck.allowed) {
-                return@withLock Result.failure(IllegalStateException(staticCheck.reason))
-            }
-            unloadOtherCategoriesLocked(keep = ModelCategory.EMBEDDINGS)
-            memInfo = readActivityMemoryInfo()
             val runtimeCheck = TierPolicyResolver.checkModelFitsMemory(
                 profile = profile,
                 modelSizeBytes = sizeBytes,
@@ -1178,10 +1150,6 @@ class DeviceTierManager @Inject constructor(
         }
 
         val modelSizeBytes = resolved.sizeBytes.takeIf { it > 0L } ?: computePathSizeBytes(targetFile)
-        if (profile.isLowRamCompact) {
-            unloadOtherCategoriesLocked(keep = ModelCategory.LLM)
-            memInfo = readActivityMemoryInfo()
-        }
         val memCheck = TierPolicyResolver.checkModelFitsMemory(
             profile = profile,
             modelSizeBytes = modelSizeBytes,

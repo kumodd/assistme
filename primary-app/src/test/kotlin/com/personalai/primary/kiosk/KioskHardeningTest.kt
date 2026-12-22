@@ -130,6 +130,20 @@ class KioskHardeningTest {
             ).allowed
         )
 
+        // All 4 compact categories (1 per type) pass memory check with realistic remaining free RAM
+        assertTrue(
+            TierPolicyResolver.checkModelFitsMemory(low4, 328L * mb, ModelCategory.LLM, 1_400L * mb, 4L * gb, "Qwen3 0.6B INT4").allowed
+        )
+        assertTrue(
+            TierPolicyResolver.checkModelFitsMemory(low4, 57L * mb, ModelCategory.ASR, 900L * mb, 4L * gb, "Whisper Base").allowed
+        )
+        assertTrue(
+            TierPolicyResolver.checkModelFitsMemory(low4, 129L * mb, ModelCategory.EMBEDDINGS, 760L * mb, 4L * gb, "Multilingual-E5-Small").allowed
+        )
+        assertTrue(
+            TierPolicyResolver.checkModelFitsMemory(low4, 28L * mb, ModelCategory.SPEAKER, 540L * mb, 4L * gb, "CAM++ Speaker").allowed
+        )
+
         val ram8 = TierPolicyResolver.resolveProfile(8L * gb, DeviceTierOverride.AUTO)
         assertEquals(DeviceTierProfile.MODE_B_12GB_VALIDATION, ram8)
         assertTrue(ram8.allowModelInference)

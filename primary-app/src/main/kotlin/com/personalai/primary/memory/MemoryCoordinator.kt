@@ -111,7 +111,7 @@ class MemoryCoordinator @Inject constructor(
         val settings = settingsRepo.getSettings()
         val useLiteRt = settings.llmProviderType == LlmProviderType.LOCAL_LITERT_LM &&
             deviceTierManager.ensureLlmReady(isNightDeepBrief = false).isSuccess
-        if (useLiteRt && !deviceTierManager.snapshot.value.activeProfile.isLowRamCompact) {
+        if (useLiteRt) {
             deviceTierManager.ensureEmbeddingReady()
         }
 

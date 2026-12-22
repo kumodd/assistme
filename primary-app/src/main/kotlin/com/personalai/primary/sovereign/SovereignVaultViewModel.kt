@@ -896,13 +896,13 @@ class SovereignVaultViewModel @Inject constructor(
                 res.loadedCount > 0 && res.failedMessages.isNotEmpty() ->
                     "Loaded ${res.loadedCount} model(s). Failed: ${res.failedMessages.first()}"
                 res.loadedCount > 0 && isCompact4Gb ->
-                    "Loaded 1 compact model (4GB solo mode keeps one model in RAM at a time)."
+                    "Loaded ${res.loadedCount} compact model(s) (1 per type: LLM, ASR, Emb, Speaker)."
                 res.loadedCount > 0 ->
                     "Loaded ${res.loadedCount} installed model(s) into Vault RAM."
                 res.failedMessages.isNotEmpty() ->
                     "Load failed: ${res.failedMessages.first()}"
                 res.alreadyLoadedCount > 0 && isCompact4Gb ->
-                    "A compact model is already loaded (4GB solo mode)."
+                    "All eligible compact models are already loaded (1 per type)."
                 res.alreadyLoadedCount > 0 ->
                     "All installed models are already loaded."
                 else ->
@@ -917,7 +917,7 @@ class SovereignVaultViewModel @Inject constructor(
             val isCompact4Gb = deviceTierManager.snapshot.value.activeProfile.isLowRamCompact
             _storageNotice.value = if (enabled) {
                 if (isCompact4Gb) {
-                    "Auto-Load enabled (4GB solo mode: keeps 1 compact model ready)."
+                    "Auto-Load enabled (4GB compact: keeps 1 model per type ready)."
                 } else {
                     "Auto-Load All Models enabled — unloaded models will reload automatically."
                 }

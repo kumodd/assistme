@@ -1365,20 +1365,18 @@ private fun SovereignApplianceDashboard(
                     .filter { it.isPresent && !it.spec.isVirtualSharedLlm }
                     .sortedWith(compareBy({ categoryOrder[it.spec.category] ?: 9 }, { it.spec.displayName }))
             }
-            val llmDownloaded = downloadedModels.any { it.spec.category == AiModelCategory.LLM }
-            val asrDownloaded = downloadedModels.any { it.spec.category == AiModelCategory.ASR }
-            val embDownloaded = downloadedModels.any { it.spec.category == AiModelCategory.EMBEDDINGS }
-            val speakerDownloaded = downloadedModels.any { it.spec.category == AiModelCategory.SPEAKER }
             val isCompact4Gb = res.activeProfile.isLowRamCompact
-            val anyModelLoaded = res.llmResident || res.asrResident || res.embeddingResident || res.speakerResident
-            val hasUnloadedCoreModel = if (isCompact4Gb) {
-                !anyModelLoaded && downloadedModels.isNotEmpty()
-            } else {
-                (llmDownloaded && !res.llmResident) ||
-                    (asrDownloaded && !res.asrResident) ||
-                    (embDownloaded && !res.embeddingResident) ||
-                    (speakerDownloaded && !res.speakerResident)
+            val eligibleModels = downloadedModels.filter {
+                !isCompact4Gb || ((it.sizeBytes / (1024L * 1024L)).coerceAtLeast(1L) <= res.activeProfile.maxSingleModelFileMb)
             }
+            val llmDownloaded = eligibleModels.any { it.spec.category == AiModelCategory.LLM }
+            val asrDownloaded = eligibleModels.any { it.spec.category == AiModelCategory.ASR }
+            val embDownloaded = eligibleModels.any { it.spec.category == AiModelCategory.EMBEDDINGS }
+            val speakerPreloadableDownloaded = eligibleModels.any { it.spec.id == SpeakerEmbeddingService.EMBEDDING_MODEL_ID }
+            val hasUnloadedCoreModel = (llmDownloaded && !res.llmResident) ||
+                (asrDownloaded && !res.asrResident) ||
+                (embDownloaded && !res.embeddingResident) ||
+                (speakerPreloadableDownloaded && !res.speakerResident)
 
             VaultSectionCard {
                 Row(
@@ -1403,7 +1401,7 @@ private fun SovereignApplianceDashboard(
                                 )
                             } else if (hasUnloadedCoreModel) {
                                 SoftPillButton(
-                                    text = if (isCompact4Gb) "Load Compact" else "Load All",
+                                    text = "Load All",
                                     icon = Icons.Default.PlayArrow,
                                     compact = true,
                                     containerColor = SecondMindColors.EmeraldPrivacy,
@@ -1411,14 +1409,8 @@ private fun SovereignApplianceDashboard(
                                     onClick = onLoadAllModels
                                 )
                             } else {
-                                val loadedPillLabel = when {
-                                    isCompact4Gb && uiState.primarySettings.autoLoadAllModels -> "4GB Solo · Auto"
-                                    isCompact4Gb -> "4GB Solo · Active"
-                                    uiState.primarySettings.autoLoadAllModels -> "All Loaded · Auto"
-                                    else -> "All Loaded"
-                                }
                                 StatusPill(
-                                    label = loadedPillLabel,
+                                    label = if (uiState.primarySettings.autoLoadAllModels) "All Loaded · Auto" else "All Loaded",
                                     dotColor = SecondMindColors.EmeraldPrivacy,
                                     containerColor = SecondMindColors.EmeraldContainer
                                 )
@@ -1471,7 +1463,7 @@ private fun SovereignApplianceDashboard(
                         )
                         Text(
                             if (isCompact4Gb) {
-                                "4GB solo mode: keeps 1 compact model loaded at a time"
+                                "4GB compact mode: loads 1 compact model per type (LLM, ASR, Emb, Speaker)"
                             } else {
                                 "Automatically load & recover models if unloaded"
                             },
@@ -1494,7 +1486,8 @@ private fun SovereignApplianceDashboard(
                     val catStatuses = listOf(
                         Triple("Text LLM", res.llmResident, llmDownloaded),
                         Triple("Speech ASR", res.asrResident, asrDownloaded),
-                        Triple("Search Emb", res.embeddingResident, embDownloaded)
+                        Triple("Search Emb", res.embeddingResident, embDownloaded),
+                        Triple("Speaker", res.speakerResident, speakerPreloadableDownloaded)
                     )
                     catStatuses.forEach { (label, loaded, downloaded) ->
                         val suffix = when {

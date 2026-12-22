@@ -202,6 +202,8 @@ class AiBenchmarkViewModel @Inject constructor(
             _enableMtp.value = s.enableMtp
             if (s.preferredLlmModelId != "auto") {
                 _selectedLlmModelId.value = s.preferredLlmModelId
+            } else if (deviceTierManager.snapshot.value.activeProfile.isLowRamCompact) {
+                _selectedLlmModelId.value = "qwen3-0.6b-int4"
             }
         }
     }
@@ -297,62 +299,30 @@ class AiBenchmarkViewModel @Inject constructor(
 
     fun testLoadModel(status: LocalModelStatus) {
         if (_isTestingLoad.value) return
-        val file = status.resolvedFile ?: run {
+        if (status.resolvedFile == null) {
             _notice.value = "Model ${status.spec.displayName} is not installed yet."
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
             _isTestingLoad.value = true
-            when (status.spec.category) {
-                ModelCategory.LLM -> {
-                    llmEngine.loadModel(
-                        modelId = status.spec.id,
-                        modelFile = file,
-                        preferGpu = true,
-                        enableMtp = _enableMtp.value,
-                        maxTokens = status.spec.defaultContextTokens,
-                        enableAudioEncoder = status.spec.supportsAudioEncoder
+            try {
+                if (status.spec.category == ModelCategory.SPEAKER &&
+                    status.spec.id != SpeakerEmbeddingService.EMBEDDING_MODEL_ID
+                ) {
+                    _notice.value = "${status.spec.displayName} is ready for on-demand meeting diarization."
+                } else {
+                    deviceTierManager.loadSpecificModelSafely(
+                        status = status,
+                        enableMtpOverride = _enableMtp.value
                     ).onSuccess { ms ->
-                        settingsRepo.setPreferredLlmModelId(status.spec.id)
                         _notice.value = "Loaded ${status.spec.displayName} in ${ms}ms"
                     }.onFailure { err ->
-                        _notice.value = "Failed loading ${status.spec.displayName}: ${err.message}"
+                        _notice.value = "Cannot load ${status.spec.displayName}: ${err.message}"
                     }
                 }
-                ModelCategory.ASR -> {
-                    val backend = AsrBackendId.fromWireId(status.spec.id)
-                    asrEngine.preloadBackend(backend)
-                        .onSuccess { ms ->
-                            settingsRepo.setAsrBackendId(backend)
-                            _notice.value = "Loaded ${status.spec.displayName} in ${ms}ms"
-                        }
-                        .onFailure { err ->
-                            _notice.value = "Failed loading ${status.spec.displayName}: ${err.message}"
-                        }
-                }
-                ModelCategory.EMBEDDINGS -> {
-                    val backend = EmbeddingBackendId.fromWireId(status.spec.id)
-                    embeddingEngine.load(backend, file)
-                        .onSuccess { ms ->
-                            settingsRepo.setEmbeddingBackendId(backend)
-                            _notice.value = "Loaded ${status.spec.displayName} in ${ms}ms"
-                        }
-                        .onFailure { err ->
-                            _notice.value = "Failed loading ${status.spec.displayName}: ${err.message}"
-                        }
-                }
-                ModelCategory.SPEAKER -> {
-                    if (status.spec.id == SpeakerEmbeddingService.EMBEDDING_MODEL_ID) {
-                        speakerEmbeddingService.preload()
-                            .onSuccess { ms -> _notice.value = "Loaded ${status.spec.displayName} in ${ms}ms" }
-                            .onFailure { err -> _notice.value = "Failed loading ${status.spec.displayName}: ${err.message}" }
-                    } else {
-                        _notice.value = "${status.spec.displayName} is ready for on-demand meeting diarization."
-                    }
-                }
+            } finally {
+                _isTestingLoad.value = false
             }
-            deviceTierManager.refreshTelemetry()
-            _isTestingLoad.value = false
         }
     }
 

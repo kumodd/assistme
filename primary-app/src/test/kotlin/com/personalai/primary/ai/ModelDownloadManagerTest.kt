@@ -142,5 +142,13 @@ class ModelDownloadManagerTest {
         assertEquals(listOf("qwen3-1.7b", "whisper_small", "multilingual-e5-small"), compact.items.map { it.modelId })
         assertEquals(listOf("gemma-4-e2b", "maya_transcribe", "embeddinggemma-2-740m"), balanced.items.map { it.modelId })
         assertEquals(listOf("gemma-4-e4b", "maya_transcribe", "embeddinggemma-2-740m"), flagship.items.map { it.modelId })
+
+        val low4 = RecommendedPackResolver.resolve(isModeA = false, detectedRamGb = 3.8f)
+        assertEquals(listOf("qwen3-0.6b-int4", "whisper_base", "multilingual-e5-small"), low4.items.map { it.modelId })
+        low4.items.forEach { item ->
+            val spec = catalogById[item.modelId]
+            assertTrue("Unknown model ${item.modelId}", spec != null)
+            assertEquals(item.category, spec!!.category)
+        }
     }
 }

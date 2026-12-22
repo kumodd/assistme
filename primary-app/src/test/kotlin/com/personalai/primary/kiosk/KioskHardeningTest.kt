@@ -2,6 +2,7 @@ package com.personalai.primary.kiosk
 
 import android.bluetooth.le.AdvertiseSettings
 import android.os.PowerManager
+import com.personalai.primary.ai.models.ModelCategory
 import com.personalai.primary.ai.models.ModelDownloadUtils
 import com.personalai.primary.ai.runtime.DeviceTierProfile
 import com.personalai.primary.ai.runtime.ThermalGovernor
@@ -71,19 +72,73 @@ class KioskHardeningTest {
     }
 
     @Test
-    fun tierResolverIncludesTemp4GbNoModelsProfile() {
-        val temp4 = TierPolicyResolver.resolveProfile(4L * 1024 * 1024 * 1024, DeviceTierOverride.AUTO)
-        assertEquals(DeviceTierProfile.TEMP_TEST_4GB_NO_MODELS, temp4)
-        assertFalse(temp4.allowModelInference)
+    fun tierResolverIncludesLowRam4GbCompactProfileAndMemoryChecks() {
+        val mb = 1024L * 1024L
+        val gb = 1024L * mb
+        val low4 = TierPolicyResolver.resolveProfile(4L * gb, DeviceTierOverride.AUTO)
+        assertEquals(DeviceTierProfile.LOW_RAM_4GB_COMPACT, low4)
+        assertTrue(low4.allowModelInference)
+        assertTrue(low4.isLowRamCompact)
+        assertFalse(low4.preferGpuLlm)
+        assertFalse(low4.allowMtp)
+        assertFalse(low4.allowLlmAudioEncoder)
+        assertEquals(2_048, low4.maxLlmContextTokens)
+        assertEquals(650, low4.maxSingleModelFileMb)
 
-        val ram8 = TierPolicyResolver.resolveProfile(8L * 1024 * 1024 * 1024, DeviceTierOverride.AUTO)
+        // Compact 328 MB model fits with 1,000 MB free
+        val okCheck = TierPolicyResolver.checkModelFitsMemory(
+            profile = low4,
+            modelSizeBytes = 328L * mb,
+            category = ModelCategory.LLM,
+            availMemBytes = 1_000L * mb,
+            totalMemBytes = 4L * gb,
+            displayName = "Qwen3 0.6B INT4"
+        )
+        assertTrue(okCheck.allowed)
+
+        // Oversized Gemma 4 E2B (2,468 MB) and Qwen3 1.7B (932 MB) are blocked
+        assertFalse(
+            TierPolicyResolver.checkModelFitsMemory(
+                profile = low4,
+                modelSizeBytes = 2_468L * mb,
+                category = ModelCategory.LLM,
+                availMemBytes = 1_800L * mb,
+                totalMemBytes = 4L * gb,
+                displayName = "Gemma 4 E2B"
+            ).allowed
+        )
+        assertFalse(
+            TierPolicyResolver.checkModelFitsMemory(
+                profile = low4,
+                modelSizeBytes = 932L * mb,
+                category = ModelCategory.LLM,
+                availMemBytes = 1_800L * mb,
+                totalMemBytes = 4L * gb,
+                displayName = "Qwen3 1.7B"
+            ).allowed
+        )
+
+        // 585 MB model blocked when only 500 MB free
+        assertFalse(
+            TierPolicyResolver.checkModelFitsMemory(
+                profile = low4,
+                modelSizeBytes = 585L * mb,
+                category = ModelCategory.LLM,
+                availMemBytes = 500L * mb,
+                totalMemBytes = 4L * gb,
+                displayName = "Qwen3 0.6B INT8"
+            ).allowed
+        )
+
+        val ram8 = TierPolicyResolver.resolveProfile(8L * gb, DeviceTierOverride.AUTO)
         assertEquals(DeviceTierProfile.MODE_B_12GB_VALIDATION, ram8)
         assertTrue(ram8.allowModelInference)
+        assertFalse(ram8.isLowRamCompact)
 
-        val ram16 = TierPolicyResolver.resolveProfile(16L * 1024 * 1024 * 1024, DeviceTierOverride.AUTO)
+        val ram16 = TierPolicyResolver.resolveProfile(16L * gb, DeviceTierOverride.AUTO)
         assertEquals(DeviceTierProfile.MODE_A_16GB_FLAGSHIP, ram16)
 
-        val ram24 = TierPolicyResolver.resolveProfile(24L * 1024 * 1024 * 1024, DeviceTierOverride.AUTO)
+        val ram24 = TierPolicyResolver.resolveProfile(24L * gb, DeviceTierOverride.AUTO)
         assertEquals(DeviceTierProfile.MODE_A_24GB_FLAGSHIP, ram24)
     }
 }

@@ -100,7 +100,28 @@ object RecommendedPackResolver {
                     )
                 )
             )
-            detectedRamGb in 0.1f..9.99f -> RecommendedPackPlan(
+            detectedRamGb in 0.1f..5.99f -> RecommendedPackPlan(
+                tierTitle = "Ultra-Compact 4GB Pack",
+                capabilitySummary = "$ramDisplay GB RAM · Compact CPU-only picks loaded one at a time",
+                items = listOf(
+                    RecommendedPackItem(
+                        category = ModelCategory.LLM,
+                        modelId = "qwen3-0.6b-int4",
+                        reason = "Ultra-compact ~328 MB INT4 multilingual LLM tailored for 4 GB phones"
+                    ),
+                    RecommendedPackItem(
+                        category = ModelCategory.ASR,
+                        modelId = "whisper_base",
+                        reason = "Lightweight ~57 MB multilingual Whisper for low-RAM CPU decode"
+                    ),
+                    RecommendedPackItem(
+                        category = ModelCategory.EMBEDDINGS,
+                        modelId = "multilingual-e5-small",
+                        reason = "Ultra-lightweight ONNX embeddings for local search"
+                    )
+                )
+            )
+            detectedRamGb in 6.0f..9.99f -> RecommendedPackPlan(
                 tierTitle = "Compact Starter Pack",
                 capabilitySummary = "$ramDisplay GB RAM · Lightweight picks sized to stay smooth on ≤8 GB devices",
                 items = listOf(
@@ -243,6 +264,80 @@ object LocalModelScanner {
                 )
             ),
             approxDownloadSizeMb = 300,
+            requiresHfToken = true
+        ),
+        ModelSlotSpec(
+            id = "qwen3-0.6b-int4",
+            category = ModelCategory.LLM,
+            displayName = "Qwen3 0.6B (INT4 · 4GB RAM)",
+            description = "Ultra-compact ~328 MB INT4 multilingual LLM built for 4 GB RAM phones (CPU, 2K ctx)",
+            relativePath = "Qwen3-0.6B-int4.litertlm",
+            alternateFileNames = listOf("Qwen3-0.6B_dynamic_wi4b32_afp32.litertlm", "qwen3-0.6b-int4.litertlm"),
+            recommendedTier = "Low RAM (4GB)",
+            defaultContextTokens = 2_048,
+            supportsThinking = true,
+            downloadFiles = listOf(
+                ModelDownloadFile(
+                    url = "https://huggingface.co/litert-community/Qwen3-0.6B/resolve/main/Qwen3-0.6B_dynamic_wi4b32_afp32.litertlm",
+                    targetFileName = "Qwen3-0.6B-int4.litertlm"
+                )
+            ),
+            approxDownloadSizeMb = 328,
+            requiresHfToken = false
+        ),
+        ModelSlotSpec(
+            id = "qwen3-0.6b-q8",
+            category = ModelCategory.LLM,
+            displayName = "Qwen3 0.6B (INT8 · 4–6GB RAM)",
+            description = "Compact ~585 MB INT8 multilingual LLM for 4–6 GB phones with higher accuracy",
+            relativePath = "Qwen3-0.6B.litertlm",
+            alternateFileNames = listOf("qwen3-0.6b-q8.litertlm", "qwen3-0.6b-int8.litertlm", "qwen3-0.6b.litertlm"),
+            recommendedTier = "Low RAM (4–6GB)",
+            defaultContextTokens = 2_048,
+            supportsThinking = true,
+            downloadFiles = listOf(
+                ModelDownloadFile(
+                    url = "https://huggingface.co/litert-community/Qwen3-0.6B/resolve/main/Qwen3-0.6B.litertlm",
+                    targetFileName = "Qwen3-0.6B.litertlm"
+                )
+            ),
+            approxDownloadSizeMb = 585,
+            requiresHfToken = false
+        ),
+        ModelSlotSpec(
+            id = "gemma-3-270m",
+            category = ModelCategory.LLM,
+            displayName = "Gemma 3 270M-IT (INT8)",
+            description = "Ultra-tiny ~290 MB instruction LLM for 4 GB RAM phones (gated HF repo)",
+            relativePath = "gemma3-270m-it-q8.litertlm",
+            alternateFileNames = listOf("gemma-3-270m-it.litertlm", "gemma3-270m.litertlm"),
+            recommendedTier = "Ultra-Light (4GB)",
+            defaultContextTokens = 2_048,
+            downloadFiles = listOf(
+                ModelDownloadFile(
+                    url = "https://huggingface.co/litert-community/gemma-3-270m-it/resolve/main/gemma3-270m-it-q8.litertlm",
+                    targetFileName = "gemma3-270m-it-q8.litertlm"
+                )
+            ),
+            approxDownloadSizeMb = 290,
+            requiresHfToken = true
+        ),
+        ModelSlotSpec(
+            id = "gemma-3-1b",
+            category = ModelCategory.LLM,
+            displayName = "Gemma 3 1B-IT (INT4)",
+            description = "Compact ~557 MB INT4 instruction LLM for 4–8 GB RAM phones (gated HF repo)",
+            relativePath = "gemma3-1b-it-int4.litertlm",
+            alternateFileNames = listOf("Gemma3-1B-IT_multi-prefill-seq_q4_ekv4096.litertlm", "gemma-3-1b-it.litertlm"),
+            recommendedTier = "Compact (4–8GB)",
+            defaultContextTokens = 2_048,
+            downloadFiles = listOf(
+                ModelDownloadFile(
+                    url = "https://huggingface.co/litert-community/Gemma3-1B-IT/resolve/main/gemma3-1b-it-int4.litertlm",
+                    targetFileName = "gemma3-1b-it-int4.litertlm"
+                )
+            ),
+            approxDownloadSizeMb = 557,
             requiresHfToken = true
         ),
 
@@ -642,9 +737,29 @@ class LocalModelRegistry @Inject constructor(
     fun resolvePreferredLlmForTier(isTier2OrNight: Boolean): LocalModelStatus? {
         val list = _models.value.ifEmpty { refreshSync() }
         val preferredOrder = if (isTier2OrNight) {
-            listOf("gemma-4-e4b", "gemma-4-e2b", "qwen3-1.7b", "lfm3-1.7b", "functiongemma-270m")
+            listOf(
+                "gemma-4-e4b",
+                "gemma-4-e2b",
+                "qwen3-1.7b",
+                "lfm3-1.7b",
+                "functiongemma-270m",
+                "qwen3-0.6b-q8",
+                "qwen3-0.6b-int4",
+                "gemma-3-1b",
+                "gemma-3-270m"
+            )
         } else {
-            listOf("gemma-4-e2b", "gemma-4-e4b", "qwen3-1.7b", "lfm3-1.7b", "functiongemma-270m")
+            listOf(
+                "gemma-4-e2b",
+                "gemma-4-e4b",
+                "qwen3-1.7b",
+                "lfm3-1.7b",
+                "functiongemma-270m",
+                "qwen3-0.6b-q8",
+                "qwen3-0.6b-int4",
+                "gemma-3-1b",
+                "gemma-3-270m"
+            )
         }
         for (id in preferredOrder) {
             val found = list.firstOrNull { it.spec.id == id && it.isPresent }

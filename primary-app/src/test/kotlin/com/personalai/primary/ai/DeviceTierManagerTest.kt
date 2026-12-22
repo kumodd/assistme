@@ -115,4 +115,25 @@ class DeviceTierManagerTest {
             ).first()
         )
     }
+
+    @Test
+    fun `preferredLlmModelOrder picks Qwen3 0_6B INT4 first for 4GB compact profile`() {
+        val defaultSettings = PrimaryAppSettings(preferredLlmModelId = "auto")
+        assertEquals(
+            "qwen3-0.6b-int4",
+            TierPolicyResolver.preferredLlmModelOrder(
+                DeviceTierProfile.LOW_RAM_4GB_COMPACT,
+                defaultSettings,
+                isNightDeepBrief = false
+            ).first()
+        )
+        assertEquals(
+            "qwen3-0.6b-int4",
+            TierPolicyResolver.preferredLlmModelOrder(
+                DeviceTierProfile.LOW_RAM_4GB_COMPACT,
+                defaultSettings,
+                isNightDeepBrief = true
+            ).first()
+        )
+    }
 }

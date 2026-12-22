@@ -915,63 +915,26 @@ class SovereignVaultViewModel @Inject constructor(
     fun loadModelFromHome(status: LocalModelStatus) {
         val modelId = status.spec.id
         if (modelId in _busyModelIds.value) return
-        val file = status.resolvedFile ?: run {
+        if (status.resolvedFile == null) {
             _storageNotice.value = "${status.spec.displayName} is not downloaded yet."
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
             _busyModelIds.value = _busyModelIds.value + modelId
             try {
-                when (status.spec.category) {
-                    ModelCategory.LLM -> {
-                        val settings = primarySettingsRepo.getSettings()
-                        llmEngine.loadModel(
-                            modelId = modelId,
-                            modelFile = file,
-                            preferGpu = true,
-                            enableMtp = settings.enableMtp,
-                            maxTokens = status.spec.defaultContextTokens,
-                            enableAudioEncoder = status.spec.supportsAudioEncoder
-                        ).onSuccess { ms ->
-                            primarySettingsRepo.setPreferredLlmModelId(modelId)
+                if (status.spec.category == ModelCategory.SPEAKER &&
+                    modelId != SpeakerEmbeddingService.EMBEDDING_MODEL_ID
+                ) {
+                    _storageNotice.value = "${status.spec.displayName} is ready for on-demand diarization."
+                } else {
+                    deviceTierManager.loadSpecificModelSafely(status)
+                        .onSuccess { ms ->
                             _storageNotice.value = "Loaded ${status.spec.displayName} in ${ms}ms."
-                        }.onFailure { err ->
-                            _storageNotice.value = "Failed loading ${status.spec.displayName}: ${err.message}"
                         }
-                    }
-                    ModelCategory.ASR -> {
-                        val backend = AsrBackendId.fromWireId(modelId)
-                        asrEngine.preloadBackend(backend)
-                            .onSuccess { ms ->
-                                primarySettingsRepo.setAsrBackendId(backend)
-                                _storageNotice.value = "Loaded ${status.spec.displayName} in ${ms}ms."
-                            }
-                            .onFailure { err ->
-                                _storageNotice.value = "Failed loading ${status.spec.displayName}: ${err.message}"
-                            }
-                    }
-                    ModelCategory.EMBEDDINGS -> {
-                        val backend = EmbeddingBackendId.fromWireId(modelId)
-                        embeddingEngine.load(backend, file)
-                            .onSuccess { ms ->
-                                primarySettingsRepo.setEmbeddingBackendId(backend)
-                                _storageNotice.value = "Loaded ${status.spec.displayName} in ${ms}ms."
-                            }
-                            .onFailure { err ->
-                                _storageNotice.value = "Failed loading ${status.spec.displayName}: ${err.message}"
-                            }
-                    }
-                    ModelCategory.SPEAKER -> {
-                        if (modelId == SpeakerEmbeddingService.EMBEDDING_MODEL_ID) {
-                            speakerEmbeddingService.preload()
-                                .onSuccess { ms -> _storageNotice.value = "Loaded ${status.spec.displayName} in ${ms}ms." }
-                                .onFailure { err -> _storageNotice.value = "Failed loading ${status.spec.displayName}: ${err.message}" }
-                        } else {
-                            _storageNotice.value = "${status.spec.displayName} is ready for on-demand diarization."
+                        .onFailure { err ->
+                            _storageNotice.value = "Cannot load ${status.spec.displayName}: ${err.message}"
                         }
-                    }
                 }
-                deviceTierManager.refreshTelemetry()
             } finally {
                 _busyModelIds.value = _busyModelIds.value - modelId
             }

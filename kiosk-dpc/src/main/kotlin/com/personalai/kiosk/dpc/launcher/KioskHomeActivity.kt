@@ -170,6 +170,7 @@ class KioskHomeActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        app.policyManager.enforceStatusBarLockdownIfOwner()
         uiRefreshTrigger.value++
         evaluateAndLaunchIfReady()
     }

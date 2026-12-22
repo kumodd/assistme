@@ -35,7 +35,6 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -100,9 +99,12 @@ private enum class AdminTab(val label: String) {
 
 /**
  * PIN-authenticated administrator console organized into 3 calm tabs:
- * - Home: compact status, quick Vault/Wi-Fi actions, and Maintenance Mode toggle
+ * - Home: compact status, Vault quick actions, and Vault-scoped Maintenance Mode toggle
  * - Updates: direct HTTPS Sunbo Vault install & in-place update
- * - Settings: kiosk behavior, security/reboot policies, and on-demand diagnostics tools
+ * - Settings: kiosk behavior, security/reboot policies, diagnostics tools, and hidden Super Admin Android Settings gate
+ *
+ * Notification panel pull-down and all Android System Settings (Wi-Fi, Bluetooth, System) are
+ * restricted exclusively to Super Admin via the hidden 7-tap version footer on the Settings tab.
  */
 class KioskAdminActivity : ComponentActivity() {
 
@@ -134,20 +136,11 @@ class KioskAdminActivity : ComponentActivity() {
                                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                 cm?.setPrimaryClip(ClipData.newPlainText(label, text))
                             },
-                            onOpenSystemNetworkSettings = {
-                                val pkg = app.appLauncher.resolveInstalledSunboPackage()
-                                app.policyManager.enterMaintenanceMode(sunboPackage = pkg)
-                                runCatching { stopLockTask() }
-                                runCatching { startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }
-                            },
                             onOpenSystemSettings = {
                                 val pkg = app.appLauncher.resolveInstalledSunboPackage()
-                                app.policyManager.enterMaintenanceMode(sunboPackage = pkg)
+                                app.policyManager.enterSuperAdminSystemAccess(sunboPackage = pkg)
                                 runCatching { stopLockTask() }
                                 runCatching { startActivity(Intent(Settings.ACTION_SETTINGS)) }
-                            },
-                            onStopLockTask = {
-                                runCatching { stopLockTask() }
                             },
                             onExitToKiosk = {
                                 val pkg = app.appLauncher.resolveInstalledSunboPackage()
@@ -382,9 +375,7 @@ private fun AdminPinGateScreen(
 private fun AdminMaintenanceConsole(
     app: KioskDpcApp,
     onCopyText: (String, String) -> Unit,
-    onOpenSystemNetworkSettings: () -> Unit,
     onOpenSystemSettings: () -> Unit,
-    onStopLockTask: () -> Unit,
     onExitToKiosk: () -> Unit,
     onLockConsole: () -> Unit
 ) {
@@ -576,7 +567,9 @@ private fun AdminMaintenanceConsole(
                                 enabled = sunboPkg != null,
                                 onClick = {
                                     app.recoveryManager.resetAfterAdminIntervention()
-                                    app.appLauncher.launchSunbo(lockTaskEnabled = !maintenance)
+                                    app.appLauncher.launchSunbo(
+                                        lockTaskEnabled = !app.policyManager.isSuperAdminSystemAccessActive()
+                                    )
                                     app.diagnosticsManager.recordSafeEvent("RESTART_SUNBO", "admin_triggered")
                                     notice = "Vault restarted."
                                     refreshTick++
@@ -588,26 +581,16 @@ private fun AdminMaintenanceConsole(
                                 Text("Restart")
                             }
                         }
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = onOpenSystemNetworkSettings,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(Icons.Default.Wifi, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Wi-Fi")
-                            }
-                            OutlinedButton(
-                                enabled = sunboPkg != null,
-                                onClick = {
-                                    val pkg = sunboPkg ?: return@OutlinedButton
-                                    val res = app.policyManager.provisionRuntimePermissions(pkg)
-                                    notice = "Permissions: ${res.count { it.granted }}/${res.size} granted."
-                                    refreshTick++
-                                },
-                                modifier = Modifier.weight(1f)
-                            ) { Text("Permissions") }
-                        }
+                        OutlinedButton(
+                            enabled = sunboPkg != null,
+                            onClick = {
+                                val pkg = sunboPkg ?: return@OutlinedButton
+                                val res = app.policyManager.provisionRuntimePermissions(pkg)
+                                notice = "Permissions: ${res.count { it.granted }}/${res.size} granted."
+                                refreshTick++
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Permissions") }
                     }
 
                     // Single Maintenance Mode switch; temporary overrides appear only when enabled
@@ -623,9 +606,8 @@ private fun AdminMaintenanceConsole(
                                         allowDestructiveActions = false,
                                         allowExternalIntents = false
                                     ).onSuccess {
-                                        onStopLockTask()
                                         app.diagnosticsManager.recordSafeEvent("MAINTENANCE_ENTER", "admin_toggle")
-                                        notice = "Maintenance enabled. Lock Task released."
+                                        notice = "Vault maintenance enabled. Notification bar & Android Settings remain Super Admin locked."
                                     }.onFailure { notice = it.message }
                                 } else {
                                     val pkg = sunboPkg
@@ -635,9 +617,11 @@ private fun AdminMaintenanceConsole(
                                             pinConfigured = app.adminManager.isPinConfigured()
                                         )
                                         app.diagnosticsManager.recordSafeEvent("MAINTENANCE_EXIT", "admin_toggle")
-                                        notice = "Kiosk policies restored."
+                                        notice = "Kiosk policies & notification bar lock restored."
                                     } else {
-                                        notice = "Install Sunbo Vault before restoring kiosk."
+                                        app.policyManager.exitMaintenanceWithoutSunbo()
+                                        app.diagnosticsManager.recordSafeEvent("MAINTENANCE_EXIT", "no_sunbo_base_lock")
+                                        notice = "Notification bar & launcher lock restored."
                                     }
                                 }
                                 refreshTick++
@@ -985,7 +969,7 @@ private fun SuperAdminSettingsDialog(
                     }
                     !isConfigured -> {
                         Text(
-                            "Create a separate 6–16 character Super Admin PIN to protect Android System Settings.",
+                            "Create a separate 6–16 character Super Admin PIN to protect Android System Settings (Wi-Fi, Bluetooth, System & Status Bar).",
                             style = MaterialTheme.typography.bodySmall,
                             color = InkSecondary
                         )
@@ -1025,7 +1009,7 @@ private fun SuperAdminSettingsDialog(
                     }
                     else -> {
                         Text(
-                            "Enter Super Admin PIN to unlock Android System Settings.",
+                            "Enter Super Admin PIN to unlock Android System Settings (Wi-Fi, Bluetooth, System & Status Bar).",
                             style = MaterialTheme.typography.bodySmall,
                             color = InkSecondary
                         )

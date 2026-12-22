@@ -38,6 +38,8 @@ class KioskProvisioningManager(
         if (!policyManager.isDeviceOwner()) {
             return Result.failure(IllegalStateException("Provisioning callback fired but DPC is not Device Owner."))
         }
+        val baseRes = policyManager.applyBaseDeviceLockdown()
+        if (baseRes.isFailure) return baseRes
         val sunboPkg = appLauncher.resolveInstalledSunboPackage() ?: return Result.success(Unit)
         return policyManager.applyProductionKioskPolicies(
             sunboPackage = sunboPkg,

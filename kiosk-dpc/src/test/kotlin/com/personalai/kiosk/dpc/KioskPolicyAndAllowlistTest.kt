@@ -1,6 +1,7 @@
 package com.personalai.kiosk.dpc
 
 import android.Manifest
+import android.app.admin.DevicePolicyManager
 import android.os.Build
 import android.os.UserManager
 import com.personalai.kiosk.dpc.policy.KioskPolicyPlanner
@@ -51,6 +52,16 @@ class KioskPolicyAndAllowlistTest {
 
         val api33 = KioskPolicyPlanner.requiredRuntimePermissionsForApi(Build.VERSION_CODES.TIRAMISU)
         assertTrue(api33.contains(Manifest.permission.POST_NOTIFICATIONS))
+    }
+
+    @Test
+    fun lockTaskFeaturesExcludeStatusBarAndNotifications() {
+        val features = KioskPolicyPlanner.lockTaskFeatures()
+        assertTrue((features and DevicePolicyManager.LOCK_TASK_FEATURE_GLOBAL_ACTIONS) != 0)
+        assertEquals(0, features and DevicePolicyManager.LOCK_TASK_FEATURE_NOTIFICATIONS)
+        assertEquals(0, features and DevicePolicyManager.LOCK_TASK_FEATURE_SYSTEM_INFO)
+        assertEquals(0, features and DevicePolicyManager.LOCK_TASK_FEATURE_HOME)
+        assertEquals(0, features and DevicePolicyManager.LOCK_TASK_FEATURE_OVERVIEW)
     }
 
     @Test

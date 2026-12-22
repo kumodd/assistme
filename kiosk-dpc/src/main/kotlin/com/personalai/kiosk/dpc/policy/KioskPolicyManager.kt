@@ -50,6 +50,12 @@ object KioskPolicyPlanner {
     }
 
     /**
+     * Lock Task features: keep ONLY Global Actions (power/emergency menu) and explicitly exclude
+     * HOME, OVERVIEW, NOTIFICATIONS, SYSTEM_INFO (status bar), and KEYGUARD bypass.
+     */
+    fun lockTaskFeatures(): Int = DevicePolicyManager.LOCK_TASK_FEATURE_GLOBAL_ACTIONS
+
+    /**
      * Never returns DISALLOW_BLUETOOTH or DISALLOW_CONFIG_BLUETOOTH so BLE recovery stays intact.
      */
     fun userRestrictionsForProfile(profile: KioskPolicyProfile): Set<String> = when (profile) {
@@ -91,6 +97,39 @@ class KioskPolicyManager(
 
     fun isMaintenanceMode(): Boolean = prefs.getBoolean(KEY_MAINTENANCE_MODE, false)
 
+    fun isSuperAdminSystemAccessActive(): Boolean =
+        prefs.getBoolean(KEY_SUPER_ADMIN_SYSTEM_ACCESS, false)
+
+    /**
+     * Applies baseline lockdown immediately upon Device Owner provisioning (even before Sunbo APK
+     * is installed): disables status bar / notification shade pull-down and sets DPC as HOME.
+     */
+    fun applyBaseDeviceLockdown(): Result<Unit> {
+        val manager = dpm ?: return Result.failure(IllegalStateException("DevicePolicyManager unavailable."))
+        if (!isDeviceOwner()) {
+            return Result.failure(IllegalStateException("DPC is not Device Owner. No device policies were changed."))
+        }
+        return runCatching {
+            runCatching { manager.setStatusBarDisabled(admin, true) }
+            val homeFilter = IntentFilter(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_HOME)
+                addCategory(Intent.CATEGORY_DEFAULT)
+            }
+            val homeComponent = ComponentName(context, KioskHomeActivity::class.java)
+            manager.addPersistentPreferredActivity(admin, homeFilter, homeComponent)
+            prefs.edit().putBoolean(KEY_SUPER_ADMIN_SYSTEM_ACCESS, false).apply()
+        }
+    }
+
+    /**
+     * Re-asserts status bar / notification shade lockdown whenever Super Admin system access is not active.
+     */
+    fun enforceStatusBarLockdownIfOwner() {
+        if (isDeviceOwner() && !isSuperAdminSystemAccessActive()) {
+            runCatching { dpm?.setStatusBarDisabled(admin, true) }
+        }
+    }
+
     fun getPolicyProfile(): KioskPolicyProfile {
         val raw = prefs.getString(KEY_POLICY_PROFILE, KioskPolicyProfile.STAGING_SAFE.name)
         return runCatching { KioskPolicyProfile.valueOf(raw.orEmpty()) }
@@ -118,11 +157,12 @@ class KioskPolicyManager(
             manager.setLockTaskPackages(admin, allowlist.toTypedArray())
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                // Keep global power/emergency actions accessible while blocking Home/Recents/Notifications/Keyguard bypass.
-                val features = DevicePolicyManager.LOCK_TASK_FEATURE_GLOBAL_ACTIONS or
-                    DevicePolicyManager.LOCK_TASK_FEATURE_SYSTEM_INFO
-                manager.setLockTaskFeatures(admin, features)
+                // Keep ONLY global power/emergency actions; block Home/Recents/Notifications/Status Bar/Keyguard bypass.
+                manager.setLockTaskFeatures(admin, KioskPolicyPlanner.lockTaskFeatures())
             }
+
+            // Explicitly disable status bar / notification shade / OEM Control Center pull-down.
+            runCatching { manager.setStatusBarDisabled(admin, true) }
 
             // Set DPC KioskHomeActivity as persistent HOME launcher.
             val homeFilter = IntentFilter(Intent.ACTION_MAIN).apply {
@@ -156,7 +196,10 @@ class KioskPolicyManager(
             val targetProfile = if (pinConfigured) getPolicyProfile() else KioskPolicyProfile.STAGING_SAFE
             applyUserRestrictions(manager, targetProfile)
 
-            prefs.edit().putBoolean(KEY_MAINTENANCE_MODE, false).apply()
+            prefs.edit()
+                .putBoolean(KEY_MAINTENANCE_MODE, false)
+                .putBoolean(KEY_SUPER_ADMIN_SYSTEM_ACCESS, false)
+                .apply()
         }
     }
 
@@ -228,6 +271,11 @@ class KioskPolicyManager(
         }
     }
 
+    /**
+     * Regular Admin maintenance mode for Vault-scoped operations (BLE pairing, model downloads,
+     * destructive Vault actions). Keeps status bar disabled, persistent HOME launcher, Lock Task Mode,
+     * and production hard user restrictions locked — Android Settings & status bar require Super Admin.
+     */
     fun enterMaintenanceMode(
         sunboPackage: String?,
         allowModelDownloads: Boolean = false,
@@ -241,13 +289,9 @@ class KioskPolicyManager(
         }
         return runCatching {
             prefs.edit().putBoolean(KEY_MAINTENANCE_MODE, true).apply()
-            // Relax ADB/USB/safe-boot/factory-reset restrictions during authenticated maintenance.
-            KioskPolicyPlanner.allManagedUserRestrictionKeys().forEach { key ->
-                runCatching { manager.clearUserRestriction(admin, key) }
+            if (!isSuperAdminSystemAccessActive()) {
+                runCatching { manager.setStatusBarDisabled(admin, true) }
             }
-            // Truly release kiosk lockdown so admin can open Android Settings, Wi-Fi, Developer Options, and launcher.
-            runCatching { manager.clearPackagePersistentPreferredActivities(admin, context.packageName) }
-            runCatching { manager.setLockTaskPackages(admin, emptyArray()) }
 
             if (!sunboPackage.isNullOrBlank()) {
                 val overlay = KioskManagedConfig.maintenanceOverlay(
@@ -262,12 +306,62 @@ class KioskPolicyManager(
         }
     }
 
+    /**
+     * Elevated Super Admin escape: callable ONLY after Super Admin PIN verification.
+     * Re-enables the status bar, relaxes managed user restrictions, and releases persistent HOME
+     * and Lock Task Mode so Android Settings (Wi-Fi, Bluetooth, Developer Options) can be accessed.
+     */
+    fun enterSuperAdminSystemAccess(sunboPackage: String?): Result<Unit> {
+        val manager = dpm ?: return Result.failure(IllegalStateException("DevicePolicyManager unavailable."))
+        if (!isDeviceOwner()) {
+            return Result.failure(IllegalStateException("DPC is not Device Owner."))
+        }
+        return runCatching {
+            prefs.edit()
+                .putBoolean(KEY_MAINTENANCE_MODE, true)
+                .putBoolean(KEY_SUPER_ADMIN_SYSTEM_ACCESS, true)
+                .apply()
+            runCatching { manager.setStatusBarDisabled(admin, false) }
+            KioskPolicyPlanner.allManagedUserRestrictionKeys().forEach { key ->
+                runCatching { manager.clearUserRestriction(admin, key) }
+            }
+            runCatching { manager.clearPackagePersistentPreferredActivities(admin, context.packageName) }
+            runCatching { manager.setLockTaskPackages(admin, emptyArray()) }
+
+            if (!sunboPackage.isNullOrBlank()) {
+                val overlay = KioskManagedConfig.maintenanceOverlay(
+                    base = managedConfigManager.getDesiredBaseConfig(),
+                    allowModelDownloads = true,
+                    allowDestructiveActions = true,
+                    allowExternalIntents = true,
+                    allowRoleSwitch = false
+                )
+                managedConfigManager.pushToSunbo(sunboPackage, overlay).getOrThrow()
+            }
+        }
+    }
+
     fun exitMaintenanceModeAndRestoreKiosk(
         sunboPackage: String,
         pinConfigured: Boolean
     ): Result<Unit> {
-        prefs.edit().putBoolean(KEY_MAINTENANCE_MODE, false).apply()
+        prefs.edit()
+            .putBoolean(KEY_MAINTENANCE_MODE, false)
+            .putBoolean(KEY_SUPER_ADMIN_SYSTEM_ACCESS, false)
+            .apply()
         return applyProductionKioskPolicies(sunboPackage, pinConfigured)
+    }
+
+    /**
+     * Exits maintenance/Super Admin access before Sunbo Vault is installed, re-locking the
+     * status bar / notification shade and persistent HOME launcher.
+     */
+    fun exitMaintenanceWithoutSunbo(): Result<Unit> {
+        prefs.edit()
+            .putBoolean(KEY_MAINTENANCE_MODE, false)
+            .putBoolean(KEY_SUPER_ADMIN_SYSTEM_ACCESS, false)
+            .apply()
+        return applyBaseDeviceLockdown()
     }
 
     private fun applyUserRestrictions(manager: DevicePolicyManager, profile: KioskPolicyProfile) {
@@ -295,6 +389,7 @@ class KioskPolicyManager(
     companion object {
         private const val PREFS_NAME = "kiosk_policy_prefs"
         private const val KEY_MAINTENANCE_MODE = "maintenance_mode_active"
+        private const val KEY_SUPER_ADMIN_SYSTEM_ACCESS = "super_admin_system_access_active"
         private const val KEY_POLICY_PROFILE = "policy_profile"
         private const val KEY_REBOOT_MODE = "reboot_security_mode"
         private const val KEY_STAY_ON_CHARGING = "stay_on_while_charging"

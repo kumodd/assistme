@@ -320,34 +320,49 @@ class MainActivity : FragmentActivity() {
                                 onAdminGestureTap = { kioskAdminBridge.onVersionLabelTap(this@MainActivity) },
                                 onForegroundResumeKiosk = { kioskLifecycleCoordinator.onSovereignForegroundResume() },
                                 onOpenAndroidSettings = {
-                                    if (kioskModeManager.isMaintenanceAuthorized() && kioskModeManager.canLaunchExternalIntent()) {
-                                        runCatching {
-                                            startActivity(
-                                                Intent(android.provider.Settings.ACTION_SETTINGS)
-                                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                            )
-                                        }
-                                    }
+                                    launchMaintenanceExternalIntent(
+                                        intent = Intent(android.provider.Settings.ACTION_SETTINGS)
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                        label = "Android Settings"
+                                    )
                                 },
                                 onOpenDpcUpdateLink = {
-                                    if (kioskModeManager.isMaintenanceAuthorized() && kioskModeManager.canLaunchExternalIntent()) {
-                                        runCatching {
-                                            startActivity(
-                                                Intent(
-                                                    Intent.ACTION_VIEW,
-                                                    android.net.Uri.parse(
-                                                        "https://github.com/kumodd/assistme/releases/download/kiosk-dpc-v1.0.0-debug/kiosk-dpc-debug.apk"
-                                                    )
-                                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    launchMaintenanceExternalIntent(
+                                        intent = Intent(
+                                            Intent.ACTION_VIEW,
+                                            android.net.Uri.parse(
+                                                "https://github.com/kumodd/assistme/releases/download/kiosk-dpc-v1.0.0-debug/kiosk-dpc-debug.apk"
                                             )
-                                        }
-                                    }
+                                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                        label = "Kiosk DPC update link"
+                                    )
                                 }
                             )
                         }
                     }
                 }
             }
+        }
+    }
+
+    private fun launchMaintenanceExternalIntent(intent: Intent, label: String) {
+        if (!kioskModeManager.isMaintenanceAuthorized() || !kioskModeManager.canLaunchExternalIntent()) return
+        runCatching { stopLockTask() }
+        val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+        if (activityManager != null && activityManager.lockTaskModeState != android.app.ActivityManager.LOCK_TASK_MODE_NONE) {
+            android.widget.Toast.makeText(
+                this,
+                "Lock Task Mode is still active. Reboot in Maintenance Mode, then retry.",
+                android.widget.Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        runCatching { startActivity(intent) }.onFailure { err ->
+            android.widget.Toast.makeText(
+                this,
+                "Unable to open $label: ${err.message ?: "no handler"}",
+                android.widget.Toast.LENGTH_LONG
+            ).show()
         }
     }
 

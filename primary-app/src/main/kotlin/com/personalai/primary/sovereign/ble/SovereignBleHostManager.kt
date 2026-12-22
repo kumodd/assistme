@@ -360,6 +360,19 @@ class SovereignBleHostManager @Inject constructor(
         }
     }
 
+    fun isBluetoothAvailable(): Boolean = bluetoothAdapter != null
+
+    fun isBluetoothEnabled(): Boolean = bluetoothAdapter?.isEnabled == true
+
+    fun reportHostError(message: String) {
+        _hostState.value = _hostState.value.copy(
+            isHosting = false,
+            isAdvertising = false,
+            bleState = BleConnectionState.DISCONNECTED,
+            lastHostError = message
+        )
+    }
+
     fun hasBleHostPermissions(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED &&
@@ -418,12 +431,12 @@ class SovereignBleHostManager @Inject constructor(
     }
 
     @SuppressLint("MissingPermission")
-    fun stopHosting() {
-        stopHostingInternal(keepHostingFlag = false)
+    fun stopHosting(preserveError: Boolean = false) {
+        stopHostingInternal(keepHostingFlag = false, preserveError = preserveError)
     }
 
     @SuppressLint("MissingPermission")
-    private fun stopHostingInternal(keepHostingFlag: Boolean) {
+    private fun stopHostingInternal(keepHostingFlag: Boolean, preserveError: Boolean = false) {
         advertiseRestartJob?.cancel()
         advertiseRestartJob = null
         statusPushJob?.cancel()
@@ -452,10 +465,12 @@ class SovereignBleHostManager @Inject constructor(
             unregisterBtReceiver()
         }
 
+        val keptError = if (preserveError) _hostState.value.lastHostError else null
         _hostState.value = SovereignBleHostRuntimeState(
             isHosting = keepHostingFlag,
             isAdvertising = false,
-            bleState = BleConnectionState.DISCONNECTED
+            bleState = BleConnectionState.DISCONNECTED,
+            lastHostError = keptError
         )
     }
 

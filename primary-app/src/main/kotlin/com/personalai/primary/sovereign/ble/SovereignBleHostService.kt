@@ -38,24 +38,27 @@ class SovereignBleHostService : LifecycleService() {
     @Inject lateinit var sovereignSettingsRepo: SovereignSettingsRepository
 
     private var notifObserverJob: Job? = null
+    private var failedDuringStartup = false
 
     override fun onCreate() {
         super.onCreate()
         isHostRunning = true
+        failedDuringStartup = false
         ensureNotificationChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         if (intent?.action == ACTION_STOP) {
+            failedDuringStartup = false
             lifecycleScope.launch { sovereignSettingsRepo.setRemoteBleHostEnabled(false) }
-            hostManager.stopHosting()
+            hostManager.stopHosting(preserveError = false)
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
 
-        lifecycleScope.launch { sovereignSettingsRepo.setRemoteBleHostEnabled(true) }
+        failedDuringStartup = false
         if (PrimarySyncService.isServiceRunning) {
             PrimarySyncService.stop(this)
         }
@@ -70,23 +73,31 @@ class SovereignBleHostService : LifecycleService() {
             } else 0
             ServiceCompat.startForeground(this, NOTIFICATION_ID, initial, fgsType)
         } catch (t: Throwable) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && t is ForegroundServiceStartNotAllowedException) {
-                Log.w(TAG, "Blocked starting SovereignBleHostService FGS: ${t.message}")
-            } else {
-                Log.w(TAG, "Error starting SovereignBleHostService: ${t.message}")
+            failedDuringStartup = true
+            val msg = when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && t is ForegroundServiceStartNotAllowedException ->
+                    "Android blocked background BLE service start — open Sunbo and retry."
+                t is SecurityException ->
+                    "Bluetooth foreground service permission denied (${t.message ?: "grant Nearby Devices"})."
+                else ->
+                    "Unable to start BLE service: ${t.message ?: t.javaClass.simpleName}"
             }
+            Log.w(TAG, msg)
+            hostManager.reportHostError(msg)
             stopSelf()
             return START_NOT_STICKY
         }
 
         val startRes = hostManager.startHosting()
         if (startRes.isFailure) {
+            failedDuringStartup = true
             Log.w(TAG, "SovereignBleHostManager failed to start: ${startRes.exceptionOrNull()?.message}")
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
 
+        lifecycleScope.launch { sovereignSettingsRepo.setRemoteBleHostEnabled(true) }
         observeNotifications()
         return START_STICKY
     }
@@ -164,7 +175,7 @@ class SovereignBleHostService : LifecycleService() {
     override fun onDestroy() {
         isHostRunning = false
         notifObserverJob?.cancel()
-        hostManager.stopHosting()
+        hostManager.stopHosting(preserveError = failedDuringStartup)
         super.onDestroy()
     }
 
@@ -180,12 +191,14 @@ class SovereignBleHostService : LifecycleService() {
         var isHostRunning: Boolean = false
             private set
 
-        fun start(context: Context) {
+        fun start(context: Context): Result<Unit> {
             val intent = Intent(context, SovereignBleHostService::class.java).apply {
                 action = ACTION_START
             }
-            runCatching { context.startForegroundService(intent) }
-                .onFailure { Log.w(TAG, "Failed starting SovereignBleHostService: ${it.message}") }
+            return runCatching {
+                context.startForegroundService(intent)
+                Unit
+            }.onFailure { Log.w(TAG, "Failed starting SovereignBleHostService: ${it.message}") }
         }
 
         fun stop(context: Context) {

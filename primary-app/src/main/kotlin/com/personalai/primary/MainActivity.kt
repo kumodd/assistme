@@ -747,6 +747,11 @@ private fun SovereignVaultHost(
             onStartActivity(viewModel.createAppDetailsIntent())
         }
     }
+    val blePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        viewModel.onBlePermissionsResult()
+    }
     var activeToolOverlay by rememberSaveable { mutableStateOf<String?>(null) }
 
     LaunchedEffect(uiState.sovereignSettings.vaultTabEnabled) {
@@ -1013,9 +1018,14 @@ private fun SovereignVaultHost(
             onOpenRolePicker()
         },
         onRequestBleHostPermissions = {
-            permissionLauncher.launch(viewModel.requiredBleHostPermissions())
+            blePermissionLauncher.launch(viewModel.requiredBleHostPermissions())
         },
-        onStartRemoteBleHost = viewModel::startRemoteBleHost,
+        onStartRemoteBleHost = {
+            if (!viewModel.isBluetoothEnabled() && viewModel.canPromptBluetoothEnable()) {
+                runCatching { onStartActivity(Intent(android.bluetooth.BluetoothAdapter.ACTION_REQUEST_ENABLE)) }
+            }
+            viewModel.startRemoteBleHost()
+        },
         onStopRemoteBleHost = viewModel::stopRemoteBleHost,
         onSetBlePairingWindow = viewModel::setBlePairingWindowOpen,
         onApproveBlePairing = viewModel::approvePendingBlePairing,

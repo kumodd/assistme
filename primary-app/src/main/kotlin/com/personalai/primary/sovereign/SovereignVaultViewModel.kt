@@ -92,6 +92,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -651,6 +652,30 @@ class SovereignVaultViewModel @Inject constructor(
                 SovereignBleHostService.start(context)
             }
         }
+        viewModelScope.launch {
+            bleHostManager.hostState
+                .map { it.lastHostError }
+                .distinctUntilChanged()
+                .collect { err ->
+                    if (!err.isNullOrBlank()) {
+                        _storageNotice.value = "BLE Server: $err"
+                    }
+                }
+        }
+    }
+
+    fun isBluetoothEnabled(): Boolean = bleHostManager.isBluetoothEnabled()
+
+    fun canPromptBluetoothEnable(): Boolean =
+        !kioskModeManager.isKioskMode() || kioskModeManager.canLaunchExternalIntent()
+
+    fun onBlePermissionsResult() {
+        refreshPermissions()
+        _storageNotice.value = if (bleHostManager.hasBleHostPermissions()) {
+            "Bluetooth permissions granted — you can now enable BLE Server."
+        } else {
+            "Bluetooth permissions denied. Grant Nearby Devices permission in Settings or Kiosk Admin."
+        }
     }
 
     fun requiredPermissions(): Array<String> {
@@ -664,6 +689,7 @@ class SovereignVaultViewModel @Inject constructor(
     fun requiredBleHostPermissions(): Array<String> {
         val perms = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            perms.add(Manifest.permission.BLUETOOTH_SCAN)
             perms.add(Manifest.permission.BLUETOOTH_CONNECT)
             perms.add(Manifest.permission.BLUETOOTH_ADVERTISE)
         }
@@ -676,14 +702,32 @@ class SovereignVaultViewModel @Inject constructor(
     fun startRemoteBleHost() {
         refreshPermissions()
         if (!bleHostManager.hasBleHostPermissions()) {
-            _storageNotice.value = "Grant Bluetooth permissions to enable Primary phone control."
+            _storageNotice.value = "Grant Bluetooth Connect & Advertise permissions first."
+            return
+        }
+        if (!bleHostManager.isBluetoothAvailable()) {
+            bleHostManager.reportHostError("Bluetooth hardware unavailable on this device.")
+            return
+        }
+        if (!bleHostManager.isBluetoothEnabled()) {
+            bleHostManager.reportHostError("Bluetooth is turned off. Turn on Bluetooth, then enable BLE Server.")
+            _storageNotice.value = "Bluetooth is turned off. Turn on Bluetooth in Quick Settings or Maintenance, then retry."
             return
         }
         SovereignBleHostService.start(context)
+            .onSuccess {
+                _storageNotice.value = "Starting Encrypted BLE Server…"
+            }
+            .onFailure { err ->
+                val msg = err.message ?: "Unable to start BLE foreground service."
+                bleHostManager.reportHostError(msg)
+                _storageNotice.value = "Cannot start BLE Server: $msg"
+            }
     }
 
     fun stopRemoteBleHost() {
         SovereignBleHostService.stop(context)
+        _storageNotice.value = "Stopped Encrypted BLE Server."
     }
 
     fun setBlePairingWindowOpen(open: Boolean) {

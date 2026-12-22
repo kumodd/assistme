@@ -307,7 +307,9 @@ fun SovereignVaultShell(
             val isImportant = exported != null ||
                 notice.startsWith("Cannot") ||
                 notice.startsWith("Load failed") ||
-                notice.startsWith("Failed")
+                notice.startsWith("Failed") ||
+                notice.startsWith("BLE Server:") ||
+                notice.startsWith("Bluetooth")
             snackbarHostState.currentSnackbarData?.dismiss()
             val result = snackbarHostState.showSnackbar(
                 message = notice,

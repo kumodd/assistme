@@ -43,6 +43,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -135,7 +136,12 @@ fun LocalModelManagerScreen(
 
     LaunchedEffect(uiState.notice) {
         val msg = uiState.notice ?: return@LaunchedEffect
-        snackbarHostState.showSnackbar(msg)
+        snackbarHostState.currentSnackbarData?.dismiss()
+        snackbarHostState.showSnackbar(
+            message = msg,
+            duration = SnackbarDuration.Long,
+            withDismissAction = true
+        )
         viewModel.clearNotice()
     }
 
@@ -171,7 +177,7 @@ fun LocalModelManagerScreen(
                     }
                 },
                 trailing = {
-                    IconButton(onClick = viewModel::refreshAll) {
+                    IconButton(onClick = { viewModel.refreshAll(showNotice = true) }) {
                         Icon(
                             imageVector = Icons.Default.Refresh,
                             contentDescription = "Refresh Models",
@@ -262,6 +268,28 @@ fun LocalModelManagerScreen(
                 onOpenStarterPack = { showRecommendedPackDialog = true }
             )
 
+            if (kioskRestrictions.kioskModeEnabled && (!canDownload || !canDestructive || !canExternal)) {
+                val activeLocks = buildList {
+                    if (!canDownload) add("Downloads locked")
+                    if (!canDestructive) add("Delete locked")
+                    if (!canExternal) add("Import locked")
+                }
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    color = SecondMindColors.HeroCoralSoft
+                ) {
+                    Text(
+                        text = "Kiosk locks active: ${activeLocks.joinToString(" · ")}. Enable in Kiosk Admin Maintenance (7-tap version in Settings).",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SecondMindColors.CoralAlert,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+            }
+
             AiRuntimePackCard(
                 state = uiState.aiRuntimeState,
                 isDarkVault = false,
@@ -305,12 +333,18 @@ fun LocalModelManagerScreen(
                         isVerifying = uiState.verifyingModelIds.contains(status.spec.id),
                         isBusy = uiState.isImportingFile || uiState.isTestingModelLoad,
                         onDownload = {
-                            if (canDownload) viewModel.downloadModel(status.spec.id)
+                            if (canDownload) {
+                                viewModel.downloadModel(status.spec.id)
+                            } else {
+                                viewModel.postNotice("Download blocked by Kiosk Mode. Open Kiosk Admin (7-tap version in Settings) → enable Allow Model Downloads.")
+                            }
                         },
                         onDownloadCustomUrl = {
                             if (canDownload) {
                                 customUrlInput = status.spec.downloadFiles.firstOrNull()?.url.orEmpty()
                                 customUrlSlot = status
+                            } else {
+                                viewModel.postNotice("Custom URL download blocked by Kiosk Mode. Enable Allow Model Downloads in Kiosk Admin Maintenance.")
                             }
                         },
                         onCancelDownload = { viewModel.cancelDownload(status.spec.id) },
@@ -318,6 +352,8 @@ fun LocalModelManagerScreen(
                             if (canExternal) {
                                 pendingImportSlot = status.spec
                                 filePickerLauncher.launch(arrayOf("*/*"))
+                            } else {
+                                viewModel.postNotice("Local file import blocked by Kiosk Mode. Enable Allow External Intents in Kiosk Admin Maintenance.")
                             }
                         },
                         onVerifySha256 = {
@@ -327,7 +363,11 @@ fun LocalModelManagerScreen(
                         onLoad = { viewModel.testLoadModel(status) },
                         onUnload = { viewModel.unloadSpecificModel(status) },
                         onDelete = {
-                            if (canDestructive) deleteConfirmSlot = status
+                            if (canDestructive) {
+                                deleteConfirmSlot = status
+                            } else {
+                                viewModel.postNotice("Delete blocked by Kiosk Mode. Open Kiosk Admin (7-tap version in Settings) → enable Allow Destructive Actions.")
+                            }
                         }
                     )
                 }

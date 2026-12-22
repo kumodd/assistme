@@ -110,6 +110,13 @@ class MainActivity : FragmentActivity() {
         handleArmMicIntent(intent)
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (::kioskModeManager.isInitialized) {
+            kioskModeManager.refresh()
+        }
+    }
+
     private fun handleArmMicIntent(intent: Intent?) {
         if (intent?.getBooleanExtra(EXTRA_ARM_SOVEREIGN_MIC, false) != true) return
         val token = intent.getStringExtra(EXTRA_ARM_SOVEREIGN_MIC_TOKEN)

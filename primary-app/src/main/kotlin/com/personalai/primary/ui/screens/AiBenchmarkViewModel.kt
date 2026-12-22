@@ -16,6 +16,7 @@ import com.personalai.primary.ai.models.LocalModelStatus
 import com.personalai.primary.ai.models.ModelCategory
 import com.personalai.primary.ai.models.ModelDownloadManager
 import com.personalai.primary.ai.models.ModelDownloadProgress
+import com.personalai.primary.ai.models.ModelDownloadState
 import com.personalai.primary.ai.models.ModelSlotSpec
 import com.personalai.primary.ai.runtime.AiRuntimeInstallState
 import com.personalai.primary.ai.runtime.DeviceTierManager
@@ -206,10 +207,33 @@ class AiBenchmarkViewModel @Inject constructor(
                 _selectedLlmModelId.value = "qwen3-0.6b-int4"
             }
         }
+        viewModelScope.launch {
+            var previousStates: Map<String, ModelDownloadState> = emptyMap()
+            downloadManager.downloads.collect { current ->
+                for ((modelId, progress) in current) {
+                    val prev = previousStates[modelId]
+                    if (prev == progress.state) continue
+                    val displayName = modelRegistry.getStatus(modelId)?.spec?.displayName ?: modelId
+                    if (prev != null && prev.isActive && progress.state == ModelDownloadState.COMPLETED) {
+                        val sizeBytes = progress.totalBytes.takeIf { it > 0L } ?: progress.bytesDownloaded
+                        val sizeLabel = if (sizeBytes >= 1024L * 1024L * 1024L) {
+                            "%.2f GB".format(sizeBytes / (1024.0 * 1024.0 * 1024.0))
+                        } else {
+                            "${(sizeBytes / (1024L * 1024L)).coerceAtLeast(1L)} MB"
+                        }
+                        _notice.value = "Downloaded $displayName ($sizeLabel) — tap Load to use."
+                    } else if (progress.state == ModelDownloadState.FAILED) {
+                        _notice.value = "Download failed ($displayName): ${progress.errorMessage ?: "check network or HF token"}"
+                    }
+                }
+                previousStates = current.mapValues { it.value.state }
+            }
+        }
     }
 
-    fun refreshAll() {
+    fun refreshAll(showNotice: Boolean = false) {
         viewModelScope.launch(Dispatchers.IO) {
+            kioskModeManager.refresh()
             modelRegistry.refresh()
             deviceTierManager.refreshTelemetry()
             val audioFiles = modelRegistry.listTestAudioFiles()
@@ -218,7 +242,15 @@ class AiBenchmarkViewModel @Inject constructor(
                 _selectedAudioPath.value = audioFiles.first().absolutePath
             }
             refreshSavedReports()
+            if (showNotice) {
+                val installedCount = modelRegistry.models.value.count { it.isPresent && !it.spec.isVirtualSharedLlm }
+                _notice.value = "Refreshed $installedCount installed model(s) and kiosk policy."
+            }
         }
+    }
+
+    fun postNotice(message: String) {
+        _notice.value = message
     }
 
     private fun refreshSavedReports() {
@@ -260,8 +292,9 @@ class AiBenchmarkViewModel @Inject constructor(
     }
 
     fun importModelFile(slot: ModelSlotSpec, uri: Uri) {
+        kioskModeManager.refresh()
         if (!kioskModeManager.canLaunchExternalIntent()) {
-            _notice.value = "Model import is disabled outside admin maintenance mode."
+            _notice.value = "Local file import blocked by Kiosk Mode. Enable Allow External Intents in Kiosk Admin Maintenance."
             return
         }
         if (_isImporting.value) return
@@ -361,8 +394,9 @@ class AiBenchmarkViewModel @Inject constructor(
     }
 
     fun deleteModel(status: LocalModelStatus) {
+        kioskModeManager.refresh()
         if (!kioskModeManager.canPerformDestructiveAction()) {
-            _notice.value = "Model deletion is disabled in kiosk mode. Enter admin maintenance to manage models."
+            _notice.value = "Delete blocked by Kiosk Mode. Open Kiosk Admin (7-tap version in Settings) → enable Allow Destructive Actions."
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -375,7 +409,12 @@ class AiBenchmarkViewModel @Inject constructor(
             modelRegistry.deleteModel(status.spec.id)
                 .onSuccess {
                     deviceTierManager.refreshTelemetry()
-                    _notice.value = "Deleted ${status.spec.displayName} from storage."
+                    val mb = status.sizeBytes / (1024L * 1024L)
+                    _notice.value = if (mb > 0L) {
+                        "Deleted ${status.spec.displayName} (~${mb} MB freed)."
+                    } else {
+                        "Deleted ${status.spec.displayName} from storage."
+                    }
                 }
                 .onFailure { err ->
                     _notice.value = "Delete failed: ${err.message}"
@@ -393,6 +432,11 @@ class AiBenchmarkViewModel @Inject constructor(
     ) = aiRuntimeManager.launchConfirmation(activity, launcher)
 
     fun downloadModel(modelId: String, customUrl: String? = null, forceRedownload: Boolean = false) {
+        kioskModeManager.refresh()
+        if (!kioskModeManager.canDownloadModels()) {
+            _notice.value = "Download blocked by Kiosk Mode. Open Kiosk Admin (7-tap version in Settings) → enable Maintenance & Allow Model Downloads."
+            return
+        }
         aiRuntimeManager.installOnDemand()
         downloadManager.enqueueDownload(modelId, customUrlOverride = customUrl, forceRedownload = forceRedownload)
             .onSuccess { msg -> _notice.value = msg }
@@ -400,6 +444,11 @@ class AiBenchmarkViewModel @Inject constructor(
     }
 
     fun downloadRecommendedPack() {
+        kioskModeManager.refresh()
+        if (!kioskModeManager.canDownloadModels()) {
+            _notice.value = "Starter Pack download blocked by Kiosk Mode. Enable Allow Model Downloads in Kiosk Admin Maintenance."
+            return
+        }
         aiRuntimeManager.installOnDemand()
         val snap = deviceTierManager.snapshot.value
         val count = downloadManager.enqueueRecommendedPack(
@@ -414,6 +463,11 @@ class AiBenchmarkViewModel @Inject constructor(
     }
 
     fun downloadAllMissing() {
+        kioskModeManager.refresh()
+        if (!kioskModeManager.canDownloadModels()) {
+            _notice.value = "Downloads blocked by Kiosk Mode. Enable Allow Model Downloads in Kiosk Admin Maintenance."
+            return
+        }
         aiRuntimeManager.installOnDemand()
         val count = downloadManager.enqueueDownloadAllMissing(includeGated = credentialsStore.hasHuggingFaceToken())
         _notice.value = if (count > 0) {
@@ -423,8 +477,19 @@ class AiBenchmarkViewModel @Inject constructor(
         }
     }
 
-    fun cancelDownload(modelId: String) = downloadManager.cancelDownload(modelId)
-    fun cancelAllDownloads() = downloadManager.cancelAllDownloads()
+    fun cancelDownload(modelId: String) {
+        downloadManager.cancelDownload(modelId)
+        val displayName = modelRegistry.getStatus(modelId)?.spec?.displayName ?: modelId
+        _notice.value = "Cancelled download: $displayName."
+    }
+
+    fun cancelAllDownloads() {
+        val active = downloadManager.downloads.value.values.count { it.state.isActive }
+        downloadManager.cancelAllDownloads()
+        if (active > 0) {
+            _notice.value = "Cancelled $active active download(s)."
+        }
+    }
 
     fun saveHuggingFaceToken(rawToken: String) {
         val clean = rawToken.trim().takeIf { it.isNotEmpty() }

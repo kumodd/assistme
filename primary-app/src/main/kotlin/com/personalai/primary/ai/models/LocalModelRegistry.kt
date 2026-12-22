@@ -851,16 +851,38 @@ class LocalModelRegistry @Inject constructor(
             require(!spec.isVirtualSharedLlm) { "Cannot delete virtual shared slot '$modelId'" }
             val names = listOf(spec.relativePath) + spec.alternateFileNames
             val roots = listOfNotNull(primaryModelsRoot, sideloadModelsRoot)
+            var deletedAny = false
+            val failedPaths = mutableListOf<String>()
             for (root in roots) {
                 val catDir = File(root, spec.category.folderName)
                 for (name in names) {
                     val target = File(catDir, name)
                     if (target.exists()) {
-                        target.deleteRecursively()
+                        val deleted = target.deleteRecursively() && !target.exists()
+                        if (deleted) {
+                            deletedAny = true
+                        } else {
+                            failedPaths += target.name
+                        }
                     }
                     val partTarget = File(catDir, "$name.part")
-                    if (partTarget.exists()) partTarget.delete()
+                    if (partTarget.exists()) {
+                        val deleted = partTarget.delete() && !partTarget.exists()
+                        if (deleted) {
+                            deletedAny = true
+                        } else {
+                            failedPaths += partTarget.name
+                        }
+                    }
                 }
+            }
+            if (failedPaths.isNotEmpty()) {
+                throw IllegalStateException(
+                    "Could not delete ${failedPaths.joinToString(", ")} (file in use or permission denied)."
+                )
+            }
+            if (!deletedAny) {
+                throw IllegalStateException("No installed files found on disk for ${spec.displayName}.")
             }
             cachedSha256.remove(spec.id)
             refreshSync()

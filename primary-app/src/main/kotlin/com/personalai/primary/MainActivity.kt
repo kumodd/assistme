@@ -318,7 +318,31 @@ class MainActivity : FragmentActivity() {
                                 },
                                 kioskRestrictions = kioskRestrictions,
                                 onAdminGestureTap = { kioskAdminBridge.onVersionLabelTap(this@MainActivity) },
-                                onForegroundResumeKiosk = { kioskLifecycleCoordinator.onSovereignForegroundResume() }
+                                onForegroundResumeKiosk = { kioskLifecycleCoordinator.onSovereignForegroundResume() },
+                                onOpenAndroidSettings = {
+                                    if (kioskModeManager.isMaintenanceAuthorized() && kioskModeManager.canLaunchExternalIntent()) {
+                                        runCatching {
+                                            startActivity(
+                                                Intent(android.provider.Settings.ACTION_SETTINGS)
+                                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            )
+                                        }
+                                    }
+                                },
+                                onOpenDpcUpdateLink = {
+                                    if (kioskModeManager.isMaintenanceAuthorized() && kioskModeManager.canLaunchExternalIntent()) {
+                                        runCatching {
+                                            startActivity(
+                                                Intent(
+                                                    Intent.ACTION_VIEW,
+                                                    android.net.Uri.parse(
+                                                        "https://github.com/kumodd/assistme/releases/download/kiosk-dpc-v1.0.0-debug/kiosk-dpc-debug.apk"
+                                                    )
+                                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            )
+                                        }
+                                    }
+                                }
                             )
                         }
                     }
@@ -682,6 +706,8 @@ private fun SovereignVaultHost(
     kioskRestrictions: KioskRestrictions = KioskRestrictions.standaloneDefaults(),
     onAdminGestureTap: () -> Unit = {},
     onForegroundResumeKiosk: suspend () -> Unit = {},
+    onOpenAndroidSettings: () -> Unit = {},
+    onOpenDpcUpdateLink: () -> Unit = {},
     viewModel: SovereignVaultViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -978,7 +1004,9 @@ private fun SovereignVaultHost(
         onCancelAiRuntimeInstall = viewModel::cancelAiRuntimeInstall,
         onConfirmAiRuntimeInstall = viewModel::launchAiRuntimeConfirmation,
         kioskRestrictions = kioskRestrictions,
-        onAdminGestureTap = onAdminGestureTap
+        onAdminGestureTap = onAdminGestureTap,
+        onOpenAndroidSettings = onOpenAndroidSettings,
+        onOpenDpcUpdateLink = onOpenDpcUpdateLink
     )
 }
 

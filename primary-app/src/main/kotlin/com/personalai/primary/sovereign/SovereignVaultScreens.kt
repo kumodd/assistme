@@ -272,7 +272,9 @@ fun SovereignVaultShell(
     onCancelAiRuntimeInstall: () -> Unit = {},
     onConfirmAiRuntimeInstall: (android.app.Activity?, androidx.activity.result.ActivityResultLauncher<androidx.activity.result.IntentSenderRequest>) -> Unit = { _, _ -> },
     kioskRestrictions: KioskRestrictions = KioskRestrictions.standaloneDefaults(),
-    onAdminGestureTap: () -> Unit = {}
+    onAdminGestureTap: () -> Unit = {},
+    onOpenAndroidSettings: () -> Unit = {},
+    onOpenDpcUpdateLink: () -> Unit = {}
 ) {
     PrimaryTheme {
         var selectedTab by rememberSaveable { mutableIntStateOf(TAB_HOME) }
@@ -677,7 +679,9 @@ fun SovereignVaultShell(
                         onSetBlePairingWindow = onSetBlePairingWindow,
                         onUnpairRemotePrimary = onUnpairRemotePrimary,
                         kioskRestrictions = kioskRestrictions,
-                        onAdminGestureTap = onAdminGestureTap
+                        onAdminGestureTap = onAdminGestureTap,
+                        onOpenAndroidSettings = onOpenAndroidSettings,
+                        onOpenDpcUpdateLink = onOpenDpcUpdateLink
                     )
                 }
             }
@@ -3243,7 +3247,9 @@ private fun SovereignSettingsTab(
     onSetBlePairingWindow: (Boolean) -> Unit,
     onUnpairRemotePrimary: () -> Unit,
     kioskRestrictions: KioskRestrictions = KioskRestrictions.standaloneDefaults(),
-    onAdminGestureTap: () -> Unit = {}
+    onAdminGestureTap: () -> Unit = {},
+    onOpenAndroidSettings: () -> Unit = {},
+    onOpenDpcUpdateLink: () -> Unit = {}
 ) {
     val sv = uiState.sovereignSettings
     val pri = uiState.primarySettings
@@ -3519,6 +3525,34 @@ private fun SovereignSettingsTab(
                     Spacer(Modifier.width(8.dp))
                     Text("Delete All Local Data (Panic Wipe)", fontWeight = FontWeight.SemiBold)
                 }
+            }
+        }
+
+        if (kioskRestrictions.kioskModeEnabled &&
+            kioskRestrictions.adminMaintenanceEnabled &&
+            KioskPolicyRules.canLaunchExternalIntent(kioskRestrictions)
+        ) {
+            VaultSectionCard {
+                VaultSectionHeader(
+                    "Admin Maintenance Tools",
+                    subtitle = "Visible only during authenticated maintenance with external intents allowed."
+                )
+                SoftPillButton(
+                    text = "Open Android Settings",
+                    compact = true,
+                    containerColor = SecondMindColors.BlueSoftContainer,
+                    contentColor = SecondMindColors.CyanAccent,
+                    onClick = onOpenAndroidSettings,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                SoftPillButton(
+                    text = "Update Kiosk DPC (Browser)",
+                    compact = true,
+                    containerColor = SecondMindColors.CardElevated,
+                    contentColor = SecondMindColors.PrimaryInk,
+                    onClick = onOpenDpcUpdateLink,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         }
 
